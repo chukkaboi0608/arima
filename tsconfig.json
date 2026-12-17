@@ -6,6 +6,7 @@
     "strict": true,
     "rootDir": ".",
     "outDir": "dist",
+    "sourceMap": true,
     "types": ["node"],
     "noEmitOnError": true
   },
