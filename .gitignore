@@ -1,0 +1,9 @@
+/dist/
+/node_modules/
+/coverage/
+/.nemesis/
+/.omega/
+.env
+*.tsbuildinfo
+*.log
+*.pid
