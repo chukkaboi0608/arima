@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readlinkSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readlinkSync, readSync } from 'node:fs';
 import { basename, dirname } from 'node:path/posix';
+import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from '../local/files.js';
 
 const REPOSITORY = 'pytransitions/transitions';
 const BASELINE = 'bd42b38f3627e6bca7274fb4d9af2e105f75da7c';
 const MAX_BYTES = 64 * 1024;
-const OPEN = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 export interface MissionConfig {
   readonly schemaVersion: 1;
@@ -65,12 +65,6 @@ function relativePaths(value: unknown): value is string[] {
       part.toLowerCase() !== '.git' && !part.startsWith('-')));
 }
 
-function absolute(value: unknown): value is string {
-  return typeof value === 'string' && value.startsWith('/') &&
-    !/[\x00-\x1f\x7f]/.test(value) && value.slice(1).split('/').every(part =>
-      part !== '' && part !== '.' && part !== '..');
-}
-
 function futureUtc(value: unknown, nowMs: number): value is string {
   if (!matches(value, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z(?![\s\S])/)) return false;
   const ms = Date.parse(value);
@@ -82,29 +76,8 @@ function positive(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max;
 }
 
-const fdPath = (fd: number): string => `/proc/self/fd/${fd}`;
-
-// Walk from an open root one component at a time so O_NOFOLLOW also applies to ancestors.
-function withDirectory<T>(path: string, use: (fd: number) => T, visit?: (fd: number) => void): T {
-  let fd = openSync('/', OPEN | constants.O_DIRECTORY);
-  try {
-    visit?.(fd);
-    for (const part of path === '/' ? [] : path.slice(1).split('/')) {
-      const next = openSync(`${fdPath(fd)}/${part}`, OPEN | constants.O_DIRECTORY);
-      const previous = fd;
-      fd = next;
-      closeSync(previous);
-      visit?.(fd);
-    }
-    if (readlinkSync(fdPath(fd)) !== path) reject();
-    return use(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
-
 function readBounded(parent: number, path: string, uid?: bigint): Buffer {
-  const fd = openSync(`${fdPath(parent)}/${basename(path)}`, OPEN);
+  const fd = openSync(`${fdPath(parent)}/${basename(path)}`, READ_LOCAL);
   try {
     const before = fstatSync(fd, { bigint: true });
     if (!before.isFile() || before.size > MAX_BYTES ||
@@ -127,23 +100,30 @@ function readBounded(parent: number, path: string, uid?: bigint): Buffer {
   }
 }
 
-/** Validate operator authorization only; a later broker verifies the actual checkout. */
+/** Validate operator authorization only, preserving the config-only API. */
 export function preflight(configPath: string, approvalPath: string, nowMs: number): MissionConfig {
+  return preflightWithPins(configPath, approvalPath, nowMs).config;
+}
+
+/** Return the digest of the exact bytes checked against approval, without reopening the config. */
+export function preflightWithPins(configPath: string, approvalPath: string, nowMs: number) {
   try {
-    if (process.platform !== 'linux' || !process.getuid || !absolute(configPath) || !absolute(approvalPath)) reject();
+    if (process.platform !== 'linux' || !process.getuid ||
+        !absoluteLocalPath(configPath) || !absoluteLocalPath(approvalPath)) reject();
     const uid = BigInt(process.getuid());
     const raw = withDirectory(dirname(configPath), fd => readBounded(fd, configPath));
+    const configSha256 = createHash('sha256').update(raw).digest('hex');
     const config = exact(raw, CONFIG_KEYS);
     const root = config.targetRoot;
     if (config.schemaVersion !== 1 || config.repository !== REPOSITORY || config.baselineSha !== BASELINE ||
-        !absolute(root) || !relativePaths(config.publicContractPaths) || !relativePaths(config.allowedPaths) ||
+        !absoluteLocalPath(root) || !relativePaths(config.publicContractPaths) || !relativePaths(config.allowedPaths) ||
         config.testProfile !== 'pytest' || !futureUtc(config.deadlineUtc, nowMs) ||
         !positive(config.requestLimit, 10_000) || !positive(config.concurrency, 2) ||
         !Object.is(config.paidInr, 0) || config.publish !== false || config.sonarRegion !== 'US' ||
         !matches(config.sonarProjectKey, /^(?=[A-Za-z0-9_.:-]*[A-Za-z_.:-])[A-Za-z0-9_.:-]{1,400}(?![\s\S])/) ||
         !matches(config.sonarOrganization, /^[a-z0-9](?:[a-z0-9-]{0,253}[a-z0-9])?(?![\s\S])/)) reject();
     if (approvalPath === root || approvalPath.startsWith(`${root}/`)) reject();
-    withDirectory(root, target => {
+    const checkout = withDirectory(root, target => {
       const { dev, ino } = fstatSync(target, { bigint: true });
       const approval = withDirectory(dirname(approvalPath), parent => {
         const dir = fstatSync(parent, { bigint: true });
@@ -155,10 +135,10 @@ export function preflight(configPath: string, approvalPath: string, nowMs: numbe
         if (stat.dev === dev && stat.ino === ino) reject();
       });
       if (approval.schemaVersion !== 1 || approval.baselineSha !== BASELINE || approval.authorized !== true ||
-          approval.configSha256 !== createHash('sha256').update(raw).digest('hex') ||
-          readlinkSync(fdPath(target)) !== root) reject();
+          approval.configSha256 !== configSha256 || readlinkSync(fdPath(target)) !== root) reject();
+      return { dev, ino };
     });
-    return config as unknown as MissionConfig;
+    return { config: config as unknown as MissionConfig, configSha256, checkout };
   } catch {
     return reject();
   }

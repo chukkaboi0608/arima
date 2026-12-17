@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, syml
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { preflight, type MissionConfig } from '../src/contracts/mission.js';
+import { preflight, preflightWithPins, type MissionConfig } from '../src/contracts/mission.js';
 
 const now = Date.parse('2030-01-01T00:00:00Z');
 const linux = { skip: process.platform !== 'linux' };
@@ -46,8 +46,13 @@ function fixture(t: TestContext) {
 }
 
 test('preflights an authorized configuration without inspecting the checkout', linux, t => {
-  const { config, configPath, approvalPath } = fixture(t);
+  const { config, raw, configPath, approvalPath } = fixture(t);
   assert.deepEqual(preflight(configPath, approvalPath, now), config);
+  const approved = preflightWithPins(configPath, approvalPath, now);
+  writeFileSync(configPath, JSON.stringify(config));
+  assert.deepEqual(approved.config, config);
+  assert.equal(approved.configSha256, createHash('sha256').update(raw).digest('hex'));
+  assert.throws(() => preflightWithPins(configPath, approvalPath, now), failure);
 });
 
 test('rejects deviations from the mission policy even when the bytes are approved', linux, t => {

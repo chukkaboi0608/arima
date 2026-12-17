@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
-  console.log('Usage: arima [--help | --version]');
+  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS');
 } else if (args.length === 1 && args[0] === '--version') {
   try {
     const manifest = new URL('../../../package.json', import.meta.url);
@@ -20,6 +20,15 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
     console.log(data.version);
   } catch {
     console.error('Unable to determine package version.');
+    process.exitCode = 1;
+  }
+} else if (args[0] === 'preflight') {
+  try {
+    const { runPreflight } = await import('./preflight.js');
+    const { configSha256, baselineSha } = runPreflight(args.slice(1));
+    console.log(`PREFLIGHT: configSha256=${configSha256} baselineSha=${baselineSha}`);
+  } catch {
+    console.error('Mission preflight failed.');
     process.exitCode = 1;
   }
 } else {
