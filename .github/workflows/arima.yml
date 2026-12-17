@@ -29,7 +29,8 @@ jobs:
       - run: npm test
 
   sonar:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'chukkaboi0608/arima'
+    environment: sonar-analysis
     needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20

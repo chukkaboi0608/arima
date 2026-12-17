@@ -5,9 +5,10 @@ import { pathToFileURL } from 'node:url';
 const project = 'chukkaboi0608_arima';
 const api = 'https://sonarqube.us/api/';
 const reportLimit = 16 * 1024;
+const responseLimit = 256 * 1024;
 const requestTimeout = 10_000;
 const pollInterval = 15_000;
-const pollLimit = 10 * 60_000;
+const verificationLimit = 10 * 60_000;
 
 type Runtime = {
   transport?: typeof fetch;
@@ -75,6 +76,35 @@ async function readReport(): Promise<string> {
   }
 }
 
+async function readJson(body: ReadableStream<Uint8Array>, signal: AbortSignal, checkTime: () => void) {
+  const reader = body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  let done = false;
+  try {
+    const buffer = new Uint8Array(responseLimit);
+    let length = 0;
+    for (;;) {
+      const chunk = await reader.read();
+      checkTime();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      if (chunk.value.byteLength > responseLimit - length) blocked();
+      buffer.set(chunk.value, length);
+      length += chunk.value.byteLength;
+    }
+    const data: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length)));
+    checkTime();
+    return object(data);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    if (!done && !signal.aborted) cancel();
+    reader.releaseLock();
+  }
+}
+
 export async function verifySubmission(
   env: Readonly<Record<string, string | undefined>>,
   report: string,
@@ -83,26 +113,57 @@ export async function verifySubmission(
   const sha = trustedSha(env);
   const ceTaskId = reportTaskId(report);
 
-  async function get(path: string, params: Record<string, string>, timeout = requestTimeout) {
+  const deadline = now() + verificationLimit;
+
+  async function get(path: string, params: Record<string, string>) {
+    const started = now();
+    const requestDeadline = Math.min(deadline, started + requestTimeout);
+    const timeout = Math.floor(requestDeadline - started);
+    if (timeout < 1) blocked();
+
     const url = new URL(path, api);
     url.search = new URLSearchParams(params).toString();
-    const signal = AbortSignal.timeout(Math.floor(timeout));
-    const response = await transport(url, {
-      method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
-    });
-    if (response.status !== 200 || response.redirected) blocked();
-    const data: unknown = await response.json();
-    signal.throwIfAborted();
-    return object(data);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const checkTime = () => {
+      if (signal.aborted || now() >= requestDeadline) blocked();
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Submission verification blocked'));
+        }, timeout);
+      });
+      const request = (async () => {
+        checkTime();
+        const response = await transport(url, {
+          method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+        });
+        const { body } = response;
+        try {
+          checkTime();
+          if (response.status !== 200 || response.redirected || !body) blocked();
+        } catch {
+          void body?.cancel().catch(() => {});
+          blocked();
+        }
+        return readJson(body, signal, checkTime);
+      })();
+      const data = await Promise.race([request, expired]);
+      checkTime();
+      return data;
+    } catch {
+      blocked();
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  const deadline = now() + pollLimit;
   let analysisId: string;
   for (;;) {
-    const remaining = deadline - now();
-    if (remaining < 1) blocked();
-    const { task: value } = await get('ce/task', { id: ceTaskId }, Math.min(requestTimeout, remaining));
-    if (now() >= deadline) blocked();
+    const { task: value } = await get('ce/task', { id: ceTaskId });
     const task = object(value);
     if (task.id !== ceTaskId || task.componentKey !== project || task.type !== 'REPORT') blocked();
     if (task.status === 'SUCCESS') {

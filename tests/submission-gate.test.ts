@@ -109,3 +109,69 @@ test('pending CE polling stops at ten minutes without issuing another request', 
   assert.equal(time, 600_000);
   assert.equal(calls.length, 40);
 });
+
+function paddedTaskBody(size: number) {
+  const bytes = new Uint8Array(size).fill(0x20);
+  bytes.set(new TextEncoder().encode(JSON.stringify({ task, note: 'é' })));
+  return bytes;
+}
+
+test('accepts a REST JSON body of exactly 256 KiB', async () => {
+  const { transport } = script(new Response(paddedTaskBody(256 * 1024)), latest, ok, latest);
+  const result = await verifySubmission(env, report, { transport });
+  assert.equal(result.status, 'OK');
+});
+
+test('blocks and cancels a streamed REST JSON body one byte over 256 KiB', async () => {
+  const bytes = paddedTaskBody(256 * 1024 + 1);
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, 256 * 1024));
+      controller.enqueue(bytes.subarray(256 * 1024));
+    },
+    cancel() { cancelled = true; },
+  });
+  const { calls, transport } = script(new Response(body), latest, ok, latest);
+  await assert.rejects(verifySubmission(env, report, { transport }), /blocked/);
+  assert.equal(calls.length, 1);
+  assert.equal(cancelled, true);
+});
+
+for (const [label, beforeFollowups, endTime] of [
+  ['the ten-minute verification deadline', 595_000, 600_000],
+  ['the ten-second request deadline', 15_000, 25_000],
+] as const) {
+  test(`blocks when the final recheck body arrives at ${label}`, async () => {
+    let time = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        time = endTime;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(latest)));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const { calls, transport } = script({ task: { ...task, status: 'PENDING' } },
+      { task }, latest, ok, new Response(body));
+    await assert.rejects(verifySubmission(env, report, {
+      transport, now: () => time, wait: async () => { time = beforeFollowups; },
+    }), /blocked/);
+    assert.equal(time, endTime);
+    assert.equal(calls.length, 5);
+  });
+}
+
+test('aborts a stalled follow-up body using the remaining verification budget', { timeout: 2_000 }, async () => {
+  let time = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    cancel() { cancelled = true; },
+  });
+  const { calls, transport } = script({ task: { ...task, status: 'PENDING' } }, { task }, new Response(body));
+  await assert.rejects(verifySubmission(env, report, {
+    transport, now: () => time, wait: async () => { time = 599_995; },
+  }), /blocked/);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].init?.signal?.aborted, true);
+  assert.equal(cancelled, true);
+});
