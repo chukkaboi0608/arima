@@ -1,0 +1,112 @@
+import { createHash } from 'node:crypto';
+import {
+  closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readlinkSync, readSync,
+  type BigIntStats,
+} from 'node:fs';
+import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
+
+// Root tree of the approved PyTransitions commit bd42b38f3627e6bca7274fb4d9af2e105f75da7c.
+export const APPROVED_BASELINE_TREE = '6c6ca86a938b6ee92345325d831437372528ac2d';
+const MiB = 1024 * 1024;
+const maxEntries = 4096;
+const maxDepth = 32;
+const maxFileBytes = 8 * MiB;
+const maxTotalBytes = 32 * MiB;
+const slash = Buffer.from('/');
+
+class SnapshotError extends Error {}
+
+function reject(reason = 'invalid or unstable source entry'): never {
+  throw new SnapshotError(`Baseline snapshot verification failed: ${reason}.`);
+}
+
+function objectHash(type: 'blob' | 'tree', size: number) {
+  return createHash('sha1').update(`${type} ${size}\0`);
+}
+
+function requireUnchanged(before: BigIntStats, after: BigIntStats): void {
+  if (before.dev !== after.dev || before.ino !== after.ino || before.mode !== after.mode ||
+      before.nlink !== after.nlink || before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) reject();
+}
+
+/** Verify only the existing private source tree, without running Git or the workload. */
+export function verifyApprovedSnapshot(workspace: string): void {
+  verifySnapshotTree(workspace, APPROVED_BASELINE_TREE);
+}
+
+/** The expected digest must be trusted, never taken from the snapshot. The operator must
+ * keep the staging tree private and immutable through verification and any later use. */
+export function verifySnapshotTree(workspace: string, expectedTree: string): void {
+  if (process.platform !== 'linux' || !absoluteLocalPath(workspace) ||
+      !/^[0-9a-f]{40}(?![\s\S])/.test(expectedTree)) reject('invalid verification inputs');
+  const source = `${workspace}/.nemesis/baseline/source`;
+  const chunk = Buffer.alloc(64 * 1024);
+  let entriesLeft = maxEntries;
+  let bytesLeft = maxTotalBytes;
+
+  function blob(fd: number, stat: BigIntStats): Buffer {
+    if (!stat.isFile() || stat.nlink !== 1n) reject();
+    if (stat.size > BigInt(maxFileBytes)) reject('file size limit exceeded');
+    const size = Number(stat.size);
+    bytesLeft -= size;
+    if (bytesLeft < 0) reject('total file size limit exceeded');
+    const hash = objectHash('blob', size);
+    for (let pos = 0; pos < size;) {
+      const n = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+      if (!n) reject();
+      hash.update(chunk.subarray(0, n));
+      pos += n;
+    }
+    return hash.digest();
+  }
+
+  function tree(fd: number, stat: BigIntStats, depth: number): Buffer {
+    if (depth > maxDepth) reject('directory depth limit exceeded');
+    const entries: { sortKey: Buffer; data: Buffer }[] = [];
+    const dir = opendirSync(fdPath(fd), { encoding: 'utf8' });
+    try {
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        if (--entriesLeft < 0) reject('entry count limit exceeded');
+        const name = entry.name;
+        // Reject lossy UTF-8 decoding before using the name in a filesystem lookup.
+        if (!name || name === '.' || name === '..' || name.toLowerCase() === '.git' ||
+            /[/\\\x00-\x1f\x7f\ufffd]/.test(name) || Buffer.byteLength(name) > 255) reject();
+        const path = `${fdPath(fd)}/${name}`;
+        const listed = lstatSync(path, { bigint: true });
+        const directory = listed.isDirectory();
+        if (listed.dev !== stat.dev || (!directory && !listed.isFile())) reject();
+        const child = openSync(path, READ_LOCAL | (directory ? constants.O_DIRECTORY : 0));
+        try {
+          const opened = fstatSync(child, { bigint: true });
+          requireUnchanged(listed, opened);
+          const digest = directory ? tree(child, opened, depth + 1) : blob(child, opened);
+          requireUnchanged(opened, fstatSync(child, { bigint: true }));
+          requireUnchanged(opened, lstatSync(path, { bigint: true }));
+          const mode = directory ? '40000' : (opened.mode & 0o100n) !== 0n ? '100755' : '100644';
+          const bytes = Buffer.from(name);
+          // Git orders a directory as though its name ends in a slash.
+          entries.push({ sortKey: directory ? Buffer.concat([bytes, slash]) : bytes,
+            data: Buffer.concat([Buffer.from(`${mode} `), bytes, Buffer.from([0]), digest]) });
+        } finally { closeSync(child); }
+      }
+    } finally { dir.closeSync(); }
+    if (depth !== 0 && entries.length === 0) reject('empty directory');
+    entries.sort((a, b) => Buffer.compare(a.sortKey, b.sortKey));
+    const payload = Buffer.concat(entries.map(entry => entry.data));
+    return objectHash('tree', payload.length).update(payload).digest();
+  }
+
+  try {
+    withDirectory(source, fd => {
+      const before = fstatSync(fd, { bigint: true });
+      const digest = tree(fd, before, 0).toString('hex');
+      requireUnchanged(before, fstatSync(fd, { bigint: true }));
+      if (readlinkSync(fdPath(fd)) !== source) reject();
+      if (digest !== expectedTree) reject('tree digest mismatch');
+    });
+  } catch (error) {
+    if (error instanceof SnapshotError) throw error;
+    reject('source could not be read safely');
+  }
+}

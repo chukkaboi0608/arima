@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync,
+  symlinkSync, truncateSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { APPROVED_BASELINE_TREE, verifyApprovedSnapshot, verifySnapshotTree } from '../src/local/snapshot-baseline.js';
+
+const linux = { skip: process.platform !== 'linux' };
+const binary = Buffer.from([0xff, 0x00, 0x0d, 0x0a]);
+
+function gitObject(type: string, payload: Buffer) {
+  return createHash('sha1').update(Buffer.concat([Buffer.from(`${type} ${payload.length}\0`), payload])).digest();
+}
+
+function gitEntry(prefix: string, oid: Buffer) {
+  return Buffer.concat([Buffer.from(`${prefix}\0`), oid]);
+}
+
+// Explicit Git serialization in on-disk tree order, independent of the walker.
+// In particular dir.txt sorts before dir/, and UTF-8 é sorts after ASCII z.
+const nested = gitObject('tree', gitEntry('100755 run', gitObject('blob', binary)));
+const syntheticTree = gitObject('tree', Buffer.concat([
+  gitEntry('100644 .hidden', gitObject('blob', Buffer.from('hidden\n'))),
+  gitEntry('100644 dir.txt', gitObject('blob', Buffer.from('abcd'))),
+  gitEntry('40000 dir', nested),
+  gitEntry('100644 z', Buffer.from('e69de29bb2d1d6434b8b29ae775ad8c2e48c5391', 'hex')),
+  gitEntry('100644 é', gitObject('blob', Buffer.from('utf8\n'))),
+])).toString('hex');
+
+type Fixture = ReturnType<typeof fixture>;
+function fixture(t: TestContext) {
+  const workspace = mkdtempSync(join(realpathSync(tmpdir()), 'nemesis-snapshot-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const source = join(workspace, '.nemesis', 'baseline', 'source');
+  mkdirSync(join(source, 'dir'), { recursive: true });
+  writeFileSync(join(source, 'dir', 'run'), binary);
+  chmodSync(join(source, 'dir', 'run'), 0o755);
+  writeFileSync(join(source, 'dir.txt'), 'abcd');
+  writeFileSync(join(source, 'é'), 'utf8\n');
+  writeFileSync(join(source, 'z'), '');
+  writeFileSync(join(source, '.hidden'), 'hidden\n');
+  return { workspace, source };
+}
+
+test('checks the git tree digest including modes, raw bytes, dotfiles and Git ordering', linux, t => {
+  const { workspace } = fixture(t);
+  assert.doesNotThrow(() => verifySnapshotTree(workspace, syntheticTree));
+  assert.equal(APPROVED_BASELINE_TREE, '6c6ca86a938b6ee92345325d831437372528ac2d');
+  assert.throws(() => verifyApprovedSnapshot(workspace), /tree digest mismatch/);
+  assert.throws(() => verifySnapshotTree(workspace, `${syntheticTree}\n`), /invalid verification inputs/);
+});
+
+test('rejects content and membership changes', linux, async t => {
+  const mutations: [string, (f: Fixture) => void, RegExp][] = [
+    ['same-length change', ({ source }) => writeFileSync(join(source, 'dir.txt'), 'abce'), /tree digest mismatch/],
+    ['removed file', ({ source }) => rmSync(join(source, 'z')), /tree digest mismatch/],
+    ['added file', ({ source }) => writeFileSync(join(source, 'extra'), ''), /tree digest mismatch/],
+    ['changed mode', ({ source }) => chmodSync(join(source, 'dir', 'run'), 0o644), /tree digest mismatch/],
+    ['empty directory', ({ source }) => mkdirSync(join(source, 'extra')), /empty directory/],
+  ];
+  for (const [name, mutate, error] of mutations) {
+    await t.test(name, t => {
+      const f = fixture(t);
+      mutate(f);
+      assert.throws(() => verifySnapshotTree(f.workspace, syntheticTree), error);
+    });
+  }
+});
+
+test('rejects symlinked entries and staging ancestors even with matching content', linux, async t => {
+  for (const scope of ['file', 'directory', 'source', 'baseline', 'private', 'workspace']) {
+    await t.test(scope, t => {
+      const f = fixture(t);
+      const paths: Record<string, string> = {
+        file: join(f.source, 'dir.txt'), directory: join(f.source, 'dir'), source: f.source,
+        baseline: dirname(f.source), private: dirname(dirname(f.source)), workspace: f.workspace,
+      };
+      const path = paths[scope];
+      const moved = `${path}-moved`;
+      t.after(() => rmSync(moved, { recursive: true, force: true }));
+      renameSync(path, moved);
+      symlinkSync(moved, path);
+      assert.throws(() => verifySnapshotTree(f.workspace, syntheticTree), /verification failed/);
+    });
+  }
+});
+
+test('rejects noncanonical workspaces, linked files and unsafe or undecodable names', linux, async t => {
+  const { workspace } = fixture(t);
+  assert.throws(() => verifySnapshotTree(`${workspace}/../${workspace.split('/').pop()}`, syntheticTree),
+    /invalid verification inputs/);
+  await t.test('hard link to same bytes', t => {
+    const { workspace, source } = fixture(t);
+    const outside = join(workspace, 'outside');
+    renameSync(join(source, 'dir.txt'), outside);
+    linkSync(outside, join(source, 'dir.txt'));
+    assert.throws(() => verifySnapshotTree(workspace, syntheticTree), /invalid or unstable source entry/);
+  });
+  for (const [name, suffix] of [['backslash', Buffer.from('..\\escape')], ['invalid UTF-8', Buffer.from([0xff])]] as const) {
+    await t.test(name, t => {
+      const { workspace, source } = fixture(t);
+      writeFileSync(Buffer.concat([Buffer.from(`${source}/`), suffix]), '');
+      assert.throws(() => verifySnapshotTree(workspace, syntheticTree), /invalid or unstable source entry/);
+    });
+  }
+});
+
+test('enforces resource bounds before accepting a digest', linux, async t => {
+  const MiB = 1024 * 1024;
+  const cases: [string, (source: string) => void][] = [
+    ['file size', source => truncateSync(join(source, 'dir.txt'), 8 * MiB + 1)],
+    ['total file size', source => {
+      for (let i = 0; i < 5; i++) {
+        const path = join(source, `large-${i}`);
+        writeFileSync(path, '');
+        truncateSync(path, 8 * MiB);
+      }
+    }],
+    ['entry count', source => {
+      for (let i = 0; i <= 4096; i++) writeFileSync(join(source, `file-${i}`), '');
+    }],
+    ['directory depth', source => mkdirSync(join(source, ...Array<string>(33).fill('d')), { recursive: true })],
+  ];
+  for (const [bound, exceed] of cases) {
+    await t.test(bound, t => {
+      const { workspace, source } = fixture(t);
+      exceed(source);
+      assert.throws(() => verifySnapshotTree(workspace, syntheticTree), new RegExp(`${bound} limit exceeded`));
+    });
+  }
+});
