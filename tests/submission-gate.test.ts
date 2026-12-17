@@ -4,7 +4,10 @@ import { verifySubmission } from '../src/adapters/submission-gate.js';
 
 const project = 'chukkaboi0608_arima';
 const sha = 'a'.repeat(40);
+const token = 'synthetic-verifier-token';
+const taskUrl = 'https://sonarqube.us/api/ce/task?id=task_1';
 const env = {
+  ARIMA_SONAR_TOKEN: token,
   GITHUB_REPOSITORY: 'chukkaboi0608/arima', GITHUB_REF: 'refs/heads/main',
   GITHUB_EVENT_NAME: 'push', GITHUB_SHA: sha,
 };
@@ -23,7 +26,7 @@ function script(...responses: unknown[]) {
   return { calls, transport };
 }
 
-test('synthetic success: anonymous public verification pins and rechecks latest (no network)', async () => {
+test('synthetic success: authenticates task polling and rechecks latest publicly (no network)', async () => {
   const { calls, transport } = script({ task: { ...task, status: 'PENDING' } },
     { task: { ...task, status: 'IN_PROGRESS' } }, { task }, latest, ok, latest);
   const waits: number[] = [];
@@ -39,14 +42,50 @@ test('synthetic success: anonymous public verification pins and rechecks latest 
     'ce/task?id=task_1', 'ce/task?id=task_1', 'ce/task?id=task_1', search,
     'qualitygates/project_status?analysisId=analysis-1', search,
   ].map((path) => `https://sonarqube.us/api/${path}`));
-  for (const { init } of calls) {
+  for (const { url, init } of calls) {
     assert.equal(init?.method, 'GET');
     assert.equal(init?.credentials, 'omit');
     assert.equal(init?.redirect, 'error');
     assert.equal(init?.cache, 'no-store');
-    assert.equal(init?.headers, undefined);
+    assert.deepEqual(init?.headers, url === taskUrl ? { Authorization: `Bearer ${token}` } : undefined);
     assert.ok(init?.signal instanceof AbortSignal);
   }
+});
+
+test('accepts a one-character token and Bearer punctuation, with a maximum-length task ID', async () => {
+  const maxId = 'a_0-'.repeat(32);
+  for (const bearer of ['x', 'AZaz09-._~+/==']) {
+    const { calls, transport } = script({ task: { ...task, id: maxId } }, latest, ok, latest);
+    const result = await verifySubmission({ ...env, ARIMA_SONAR_TOKEN: bearer },
+      report.replace('task_1', maxId), { transport });
+    assert.equal(result.ceTaskId, maxId);
+    assert.equal(calls[0].url, `https://sonarqube.us/api/ce/task?id=${maxId}`);
+    assert.deepEqual(calls.map(({ init }) => init?.headers), [
+      { Authorization: `Bearer ${bearer}` }, undefined, undefined, undefined,
+    ]);
+  }
+});
+
+test('missing or unsafe verifier tokens block before HTTP even with a scanner token', async () => {
+  const { calls, transport } = script();
+  for (const invalid of [undefined, '', ' ', ' token', 'token ', 'token\n', 'token\r\nX-Test: injected',
+    'to\tken', 'to\0ken', 'tokén', 'to,ken', 'to=ken', '=']) {
+    await assert.rejects(verifySubmission({ ...env, ARIMA_SONAR_TOKEN: invalid, SONAR_TOKEN: token },
+      report, { transport }), { message: 'Submission verification blocked' });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('blocks a task redirect without following it or exposing the transport error', async () => {
+  const redirectTransportCalls: { url: string; init: RequestInit | undefined }[] = [];
+  const transport: typeof fetch = async (url, init) => {
+    redirectTransportCalls.push({ url: String(url), init });
+    throw new TypeError(`Redirect blocked for Bearer ${token}`);
+  };
+  await assert.rejects(verifySubmission(env, report, { transport }), { message: 'Submission verification blocked' });
+  assert.deepEqual(redirectTransportCalls.map(({ url }) => url), [taskUrl]);
+  assert.equal(redirectTransportCalls[0].init?.redirect, 'error');
+  assert.deepEqual(redirectTransportCalls[0].init?.headers, { Authorization: `Bearer ${token}` });
 });
 
 test('untrusted environment and invalid scanner reports never reach the transport', async () => {
@@ -61,6 +100,7 @@ test('untrusted environment and invalid scanner reports never reach the transpor
   for (const invalid of [
     '', `projectKey=${project} `, report.replace(project, 'other'),
     report.replace('task_1', 'x&id=other'), report.replace('task_1', '%2F'),
+    report.replace('task_1', 'a'.repeat(129)),
     report + 'ceTaskId=task_1', report + `projectKey=${project}`, report + 'x'.repeat(16_384),
   ]) {
     await assert.rejects(verifySubmission(env, invalid, { transport }), /blocked/);

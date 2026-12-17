@@ -112,6 +112,10 @@ export async function verifySubmission(
 ) {
   const sha = trustedSha(env);
   const ceTaskId = reportTaskId(report);
+  const token = env.ARIMA_SONAR_TOKEN;
+  // RFC 6750 Bearer token syntax, with no whitespace or trailing newline.
+  if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*(?![\s\S])/.test(token)) blocked();
+  const taskUrl = `https://sonarqube.us/api/ce/task?id=${ceTaskId}`;
 
   const deadline = now() + verificationLimit;
 
@@ -140,6 +144,7 @@ export async function verifySubmission(
         checkTime();
         const response = await transport(url, {
           method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+          ...(url.href === taskUrl ? { headers: { Authorization: `Bearer ${token}` } } : {}),
         });
         const { body } = response;
         try {

@@ -56,3 +56,5 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.ARIMA_SONAR_TOKEN }}
       - run: node dist/src/adapters/submission-gate.js
+        env:
+          ARIMA_SONAR_TOKEN: ${{ secrets.ARIMA_SONAR_TOKEN }}
