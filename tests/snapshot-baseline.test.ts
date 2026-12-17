@@ -7,10 +7,13 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { APPROVED_BASELINE_TREE, verifyApprovedSnapshot, verifySnapshotTree } from '../src/local/snapshot-baseline.js';
+import {
+  APPROVED_BASELINE_TREE, captureApprovedSnapshot, captureSnapshotTree, verifyApprovedSnapshot, verifySnapshotTree,
+} from '../src/local/snapshot-baseline.js';
 
 const linux = { skip: process.platform !== 'linux' };
-const binary = Buffer.from([0xff, 0x00, 0x0d, 0x0a]);
+// Cross the walker's read boundary with distinct bytes in the second chunk.
+const binary = Buffer.concat([Buffer.alloc(64 * 1024, 0x61), Buffer.from([0xff, 0x00, 0x0d, 0x0a])]);
 
 function gitObject(type: string, payload: Buffer) {
   return createHash('sha1').update(Buffer.concat([Buffer.from(`${type} ${payload.length}\0`), payload])).digest();
@@ -51,7 +54,42 @@ test('checks the git tree digest including modes, raw bytes, dotfiles and Git or
   assert.doesNotThrow(() => verifySnapshotTree(workspace, syntheticTree));
   assert.equal(APPROVED_BASELINE_TREE, '6c6ca86a938b6ee92345325d831437372528ac2d');
   assert.throws(() => verifyApprovedSnapshot(workspace), /tree digest mismatch/);
+  assert.throws(() => captureApprovedSnapshot(workspace), /tree digest mismatch/);
   assert.throws(() => verifySnapshotTree(workspace, `${syntheticTree}\n`), /invalid verification inputs/);
+});
+
+test('captures a normalized manifest whose bytes survive host edits and replacement', linux, t => {
+  const { workspace, source } = fixture(t);
+  chmodSync(join(source, 'dir', 'run'), 0o700);
+  chmodSync(join(source, 'dir.txt'), 0o664);
+  const snapshot = captureSnapshotTree(workspace, syntheticTree);
+
+  writeFileSync(join(source, 'dir', 'run'), 'changed in place');
+  writeFileSync(join(source, 'replacement'), 'replacement bytes');
+  renameSync(join(source, 'replacement'), join(source, 'dir.txt'));
+  assert.throws(() => captureSnapshotTree(workspace, syntheticTree), /tree digest mismatch/);
+
+  assert.equal(snapshot.treeDigest, syntheticTree);
+  assert.deepEqual(snapshot.files.map(({ path, mode, size, readBytes }) => [path, mode, size, readBytes()]), [
+    ['.hidden', 0o644, 7, Buffer.from('hidden\n')],
+    ['dir.txt', 0o644, 4, Buffer.from('abcd')],
+    ['dir/run', 0o755, binary.length, binary],
+    ['z', 0o644, 0, Buffer.alloc(0)],
+    ['é', 0o644, 5, Buffer.from('utf8\n')],
+  ]);
+});
+
+test('returns byte copies that cannot mutate the capture or each other', linux, t => {
+  const { workspace } = fixture(t);
+  const snapshot = captureSnapshotTree(workspace, syntheticTree);
+  const file = snapshot.files.find(entry => entry.path === 'dir.txt');
+  assert.ok(file);
+  const first = file.readBytes();
+  const second = file.readBytes();
+  first.fill(0);
+  new Uint8Array(first.buffer).fill(0xff);
+  assert.deepEqual(second, Buffer.from('abcd'));
+  assert.deepEqual(file.readBytes(), Buffer.from('abcd'));
 });
 
 test('rejects content and membership changes', linux, async t => {
@@ -66,7 +104,7 @@ test('rejects content and membership changes', linux, async t => {
     await t.test(name, t => {
       const f = fixture(t);
       mutate(f);
-      assert.throws(() => verifySnapshotTree(f.workspace, syntheticTree), error);
+      assert.throws(() => captureSnapshotTree(f.workspace, syntheticTree), error);
     });
   }
 });
@@ -84,27 +122,27 @@ test('rejects symlinked entries and staging ancestors even with matching content
       t.after(() => rmSync(moved, { recursive: true, force: true }));
       renameSync(path, moved);
       symlinkSync(moved, path);
-      assert.throws(() => verifySnapshotTree(f.workspace, syntheticTree), /verification failed/);
+      assert.throws(() => captureSnapshotTree(f.workspace, syntheticTree), /verification failed/);
     });
   }
 });
 
 test('rejects noncanonical workspaces, linked files and unsafe or undecodable names', linux, async t => {
   const { workspace } = fixture(t);
-  assert.throws(() => verifySnapshotTree(`${workspace}/../${workspace.split('/').pop()}`, syntheticTree),
+  assert.throws(() => captureSnapshotTree(`${workspace}/../${workspace.split('/').pop()}`, syntheticTree),
     /invalid verification inputs/);
   await t.test('hard link to same bytes', t => {
     const { workspace, source } = fixture(t);
     const outside = join(workspace, 'outside');
     renameSync(join(source, 'dir.txt'), outside);
     linkSync(outside, join(source, 'dir.txt'));
-    assert.throws(() => verifySnapshotTree(workspace, syntheticTree), /invalid or unstable source entry/);
+    assert.throws(() => captureSnapshotTree(workspace, syntheticTree), /invalid or unstable source entry/);
   });
   for (const [name, suffix] of [['backslash', Buffer.from('..\\escape')], ['invalid UTF-8', Buffer.from([0xff])]] as const) {
     await t.test(name, t => {
       const { workspace, source } = fixture(t);
       writeFileSync(Buffer.concat([Buffer.from(`${source}/`), suffix]), '');
-      assert.throws(() => verifySnapshotTree(workspace, syntheticTree), /invalid or unstable source entry/);
+      assert.throws(() => captureSnapshotTree(workspace, syntheticTree), /invalid or unstable source entry/);
     });
   }
 });
@@ -129,7 +167,7 @@ test('enforces resource bounds before accepting a digest', linux, async t => {
     await t.test(bound, t => {
       const { workspace, source } = fixture(t);
       exceed(source);
-      assert.throws(() => verifySnapshotTree(workspace, syntheticTree), new RegExp(`${bound} limit exceeded`));
+      assert.throws(() => captureSnapshotTree(workspace, syntheticTree), new RegExp(`${bound} limit exceeded`));
     });
   }
 });
