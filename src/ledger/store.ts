@@ -99,8 +99,15 @@ function matches(value: unknown, pattern: RegExp): value is string {
 }
 
 function text(value: unknown, max: number): value is string {
-  return typeof value === 'string' && value.length <= max && Buffer.byteLength(value) <= max &&
-    !/[\x00\uD800-\uDFFF]/u.test(value);
+  if (typeof value !== 'string' || value.length > max || Buffer.byteLength(value) > max || value.includes('\0')) {
+    return false;
+  }
+  // String iteration yields valid surrogate pairs as a single code point.
+  for (const character of value) {
+    const point = character.codePointAt(0);
+    if (point !== undefined && point >= 0xD800 && point <= 0xDFFF) return false;
+  }
+  return true;
 }
 
 function sequence(value: number): boolean {
@@ -202,7 +209,8 @@ export class LedgerStore {
   listEvents(missionId: string, afterSeq = 0, limit = 100): LedgerEvent[] {
     requireInput(matches(missionId, ID) && sequence(afterSeq) && pageSize(limit));
     return this.#db.prepare(`SELECT seq, kind, payload, timestampUtc FROM events
-      WHERE missionId = ? AND seq > ? ORDER BY seq LIMIT ?`).all(missionId, afterSeq, limit).map(row<LedgerEvent>);
+      WHERE missionId = ? AND seq > ? ORDER BY seq LIMIT ?`).all(missionId, afterSeq, limit)
+      .map(data => row<LedgerEvent>(data));
   }
 
   // Only a successful first insert permits dispatch. A row without a result is
@@ -234,7 +242,7 @@ export class LedgerStore {
     requireInput(matches(missionId, ID) && (afterId === '' || matches(afterId, ID)) && pageSize(limit));
     return this.#db.prepare(`SELECT * FROM operations
       WHERE missionId = ? AND resultSeq IS NULL AND id > ? ORDER BY id LIMIT ?`)
-      .all(missionId, afterId, limit).map(row<ExternalOperation>);
+      .all(missionId, afterId, limit).map(data => row<ExternalOperation>(data));
   }
 
   #append(missionId: string, expectedSeq: number, kind: string, payload: string | null,

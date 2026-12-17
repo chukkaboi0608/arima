@@ -27,7 +27,9 @@ if (process.argv[2] === crashChildFlag) {
 }
 
 function eventDetails(events: LedgerEvent[]) {
-  return events.map(({ timestampUtc, ...event }) => {
+  return events.map(row => {
+    assert.equal(Object.getPrototypeOf(row), Object.prototype);
+    const { timestampUtc, ...event } = row;
     assert.equal(new Date(timestampUtc).toISOString(), timestampUtc);
     return event;
   });
@@ -106,6 +108,64 @@ test('enforces pins, canonical states and bounded inputs', t => {
   assert.throws(() => store.recordResult(pins.id, seq, intent.id, 'é'.repeat(257)), /Invalid ledger input/);
   assert.throws(() => store.listEvents(pins.id, 0, 101), /Invalid ledger input/);
   assert.equal(store.getMission(pins.id)?.seq, seq);
+});
+
+test('validates event text and round-trips it through exclusive sequence pages', t => {
+  const store = fixture(t).open();
+  store.createMission(pins);
+  const maxText = 'é'.repeat(32_768);
+  for (const bad of ['a\0b', 'a\uD800b', 'a\uDC00b', `${maxText}x`]) {
+    assert.throws(() => store.appendEvent(pins.id, 0, 'text', bad, checkpoint), /Invalid ledger input/);
+    assert.throws(() => store.appendEvent(pins.id, 0, 'text', null,
+      { ...checkpoint, checkpoint: bad }), /Invalid ledger input/);
+  }
+
+  const accepted = ['😀', 'first\nsecond', '', maxText];
+  const expected = accepted.map((payload, index) => {
+    const seq = index + 1;
+    assert.equal(store.appendEvent(pins.id, index, 'text', payload, { ...checkpoint, checkpoint: payload }), seq);
+    assert.equal(store.getMission(pins.id)?.checkpoint, payload);
+    return { seq, kind: 'text', payload };
+  });
+  assert.deepEqual(eventDetails(store.listEvents(pins.id, 0, 2)), expected.slice(0, 2));
+  assert.deepEqual(eventDetails(store.listEvents(pins.id, 2, 2)), expected.slice(2));
+  assert.deepEqual(store.listEvents(pins.id, 4, 2), []);
+});
+
+test('rejects malformed and empty remote IDs but accepts the exact UTF-8 byte limit', t => {
+  const store = fixture(t).open();
+  store.createMission(pins);
+  assert.equal(store.recordIntent(pins.id, 0, intent), 1);
+  const remoteId = `😀\n${'é'.repeat(253)}x`;
+  for (const bad of ['a\0b', 'a\uD800b', 'a\uDC00b', '', `${remoteId}x`]) {
+    assert.throws(() => store.recordResult(pins.id, 1, intent.id, bad), /Invalid ledger input/);
+  }
+  assert.equal(store.recordResult(pins.id, 1, intent.id, remoteId), 2);
+  assert.deepEqual(eventDetails(store.listEvents(pins.id, 1)), [
+    { seq: 2, kind: 'operation-result', payload: JSON.stringify({ id: intent.id, remoteId }) },
+  ]);
+});
+
+test('paginates plain unresolved operation rows by exclusive ID within a mission', t => {
+  const store = fixture(t).open();
+  const other = 'mission-2';
+  store.createMission(pins);
+  store.createMission({ ...pins, id: other });
+  const later = { ...intent, id: 'op-3' };
+  const resolved = { ...intent, id: 'op-2' };
+  assert.equal(store.recordIntent(pins.id, 0, later), 1);
+  assert.equal(store.recordIntent(pins.id, 1, intent), 2);
+  assert.equal(store.recordIntent(pins.id, 2, resolved), 3);
+  assert.equal(store.recordResult(pins.id, 3, resolved.id, 'remote-2'), 4);
+  assert.equal(store.recordIntent(other, 0, { ...intent, id: 'op-0' }), 1);
+
+  assert.deepEqual(store.listUnresolved(pins.id, '', 1), [
+    { ...intent, missionId: pins.id, intentSeq: 2, resultSeq: null, remoteId: null },
+  ]);
+  assert.deepEqual(store.listUnresolved(pins.id, intent.id, 1), [
+    { ...later, missionId: pins.id, intentSeq: 1, resultSeq: null, remoteId: null },
+  ]);
+  assert.deepEqual(store.listUnresolved(pins.id, later.id, 1), []);
 });
 
 test('rolls back stale writes and retains ordered events and the checkpoint on reopen', t => {
