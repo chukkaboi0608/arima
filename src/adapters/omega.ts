@@ -9,15 +9,51 @@ const checkpointNodes = ['input', ...nodes, 'final'] as const;
 const checkpointStages = [0, 0, 1, 2, 2] as const;
 const checkpointEvent = 'workflow.checkpointed';
 
-interface MissionSteps {
+export type BaselineProof = {
+  readonly baselineSha: string;
+  readonly evidenceSha256: string;
+  readonly brokerSucceeded: boolean;
+  readonly exitCode: number;
+  readonly testsPassed: number;
+  readonly testsFailed: number;
+  readonly timedOut: boolean;
+  readonly oom: boolean;
+  readonly stdoutTruncated: boolean;
+  readonly stderrTruncated: boolean;
+};
+
+type MissionSteps = {
   preflight: () => Promise<void>;
-  baseline: () => Promise<void>;
   afterPreflightCheckpoint?: () => void | Promise<void>;
-}
+} & (
+  { requireBaselineProof: true; baseline: () => Promise<BaselineProof> } |
+  { requireBaselineProof?: false; baseline: () => Promise<void> }
+);
 
 interface SavedCheckpoint {
   workflowRunId: string;
   checkpoint: AgentWorkflowCheckpoint;
+  baselineProof?: BaselineProof;
+}
+
+function validateBaselineProof(pins: MissionPins, value: unknown): BaselineProof {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Missing baseline broker evidence.');
+  const { baselineSha, evidenceSha256, brokerSucceeded, exitCode, testsPassed, testsFailed,
+    timedOut, oom, stdoutTruncated, stderrTruncated } = value as Record<string, unknown>;
+  if (baselineSha !== pins.baselineSha || brokerSucceeded !== true || exitCode !== 0 ||
+      typeof testsPassed !== 'number' || !Number.isSafeInteger(testsPassed) || testsPassed <= 0 || testsFailed !== 0 ||
+      timedOut !== false || oom !== false || stdoutTruncated !== false || stderrTruncated !== false) {
+    throw new Error('Unsuccessful or incomplete baseline broker evidence.');
+  }
+  // Hash the mission-bound report in a fixed order. Provenance comes from the trusted adapter.
+  const digest = createHash('sha256').update(JSON.stringify([
+    'm1-baseline-evidence-v1', pins.id, pins.configSha256, baselineSha, pins.deadlineUtc,
+    brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom, stdoutTruncated, stderrTruncated,
+  ])).digest('hex');
+  if (evidenceSha256 !== digest) throw new Error('Invalid baseline evidence digest.');
+  // Project only validated, bounded scalars. Nothing else from the callback reaches the SDK or ledger.
+  return Object.freeze({ baselineSha, evidenceSha256, brokerSucceeded, exitCode: 0, testsPassed,
+    testsFailed: 0, timedOut, oom, stdoutTruncated, stderrTruncated });
 }
 
 function invalidCheckpoint(): never {
@@ -43,26 +79,40 @@ function validRunId(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function digest(pins: MissionPins, workflowRunId: string, checkpoint: unknown, resumedFromRunId?: string): string {
+function digest(pins: MissionPins, workflowRunId: string, checkpoint: unknown, resumedFromRunId?: string,
+  baselineProof?: BaselineProof): string {
   const fields = [pins, workflowRunId, checkpoint];
   if (resumedFromRunId !== undefined) fields.push(resumedFromRunId);
+  if (baselineProof !== undefined) fields.push({ baselineProof });
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-function restore(text: string, pins: MissionPins, stage: number): SavedCheckpoint {
+function restore(text: string, pins: MissionPins, stage: number, requireBaselineProof: boolean): SavedCheckpoint {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     invalidCheckpoint();
   }
-  const { workflowRunId, resumedFromRunId, checkpoint, checksum } = record(value);
+  const { workflowRunId, resumedFromRunId, checkpoint, checksum, baselineProof: storedProof } = record(value);
+  let baselineProof: BaselineProof | undefined;
+  if (storedProof !== undefined) {
+    if (stage !== 2) invalidCheckpoint();
+    try {
+      baselineProof = validateBaselineProof(pins, storedProof);
+    } catch {
+      invalidCheckpoint();
+    }
+    if (JSON.stringify(storedProof) !== JSON.stringify(baselineProof)) invalidCheckpoint();
+  } else if (stage === 2 && requireBaselineProof) {
+    invalidCheckpoint();
+  }
   if (!validRunId(workflowRunId) ||
       (resumedFromRunId !== undefined && (!validRunId(resumedFromRunId) || resumedFromRunId === workflowRunId)) ||
       checkpointStage(checkpoint) !== stage ||
-      checksum !== digest(pins, workflowRunId, checkpoint, resumedFromRunId)) invalidCheckpoint();
+      checksum !== digest(pins, workflowRunId, checkpoint, resumedFromRunId, baselineProof)) invalidCheckpoint();
   // The SDK validates the graph against its own fingerprint when resuming.
-  return { workflowRunId, checkpoint: checkpoint as AgentWorkflowCheckpoint };
+  return { workflowRunId, checkpoint: checkpoint as AgentWorkflowCheckpoint, baselineProof };
 }
 
 /** Execute local, trusted mission steps. Each invocation creates a fresh SDK app. */
@@ -83,7 +133,9 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
   let stage = states.findIndex(state => state === mission.state);
   if (stage < 0) throw new Error('Mission is outside the Omega workflow.');
   if (mission.checkpoint === null && stage !== 0) invalidCheckpoint();
-  const saved = mission.checkpoint === null ? undefined : restore(mission.checkpoint, pins, stage);
+  const requireBaselineProof = steps.requireBaselineProof === true;
+  const saved = mission.checkpoint === null ? undefined : restore(mission.checkpoint, pins, stage, requireBaselineProof);
+  let baselineProof = saved?.baselineProof;
   // The SDK takes the previous ID on resume but emits checkpoints under a fresh ID.
   const resumedFromRunId = saved?.workflowRunId;
   let workflowRunId: string | undefined;
@@ -105,9 +157,12 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
         if (preflightHook) await preflightHook;
         guard();
         if (stage !== index || completed !== index) invalidCheckpoint();
-        await steps[node]();
+        const output = await steps[node]();
+        const proof = node === 'baseline' && requireBaselineProof ? validateBaselineProof(pins, output) : undefined;
+        guard();
+        if (proof) baselineProof = proof;
         completed++;
-        return { ok: true };
+        return { ok: true, ...(proof ? { baselineProof: proof } : {}) };
       },
     }), { arguments: {}, failOnError: true })),
   });
@@ -125,8 +180,10 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
             (workflowRunId !== undefined && runId !== workflowRunId) ||
             (fingerprint !== undefined && checkpoint.graphFingerprint !== fingerprint) ||
             next < stage || next > completed) invalidCheckpoint();
-        const text = JSON.stringify({ workflowRunId: runId, resumedFromRunId, checkpoint,
-          checksum: digest(pins, runId, checkpoint, resumedFromRunId) });
+        const proof = next === 2 ? baselineProof : undefined;
+        if (next === 2 && requireBaselineProof && !proof) invalidCheckpoint();
+        const text = JSON.stringify({ workflowRunId: runId, resumedFromRunId, checkpoint, baselineProof: proof,
+          checksum: digest(pins, runId, checkpoint, resumedFromRunId, proof) });
         seq = store.appendEvent(id, seq, checkpointEvent, text, { state: states[next], checkpoint: text });
         const reachedPreflight = stage === 0 && next === 1;
         stage = next;

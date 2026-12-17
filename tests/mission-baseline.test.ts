@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { runMissionWorkflow } from '../src/adapters/omega.js';
 import { LedgerStore } from '../src/ledger/store.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 
@@ -17,13 +18,14 @@ type Evidence = Awaited<ReturnType<Adapters['baseline']>>;
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), 'synthetic-m1-'));
-  const store = new LedgerStore(join(dir, 'ledger.sqlite'));
+  const open = () => new LedgerStore(join(dir, 'ledger.sqlite'));
+  let store = open();
   t.after(() => {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });
   store.createMission(pins);
-  return store;
+  return { store, reopen() { store.close(); return store = open(); } };
 }
 
 function syntheticEvidence(overrides: Partial<Evidence> = {}): Evidence {
@@ -40,8 +42,10 @@ function syntheticEvidence(overrides: Partial<Evidence> = {}): Evidence {
 
 const syntheticPreflight = () => pins;
 
-test('synthetic M1 checkpoints PREFLIGHT before dispatch and BASELINED only after broker evidence', async t => {
-  const store = fixture(t);
+test('synthetic M1 persists only the validated proof at the first BASELINED checkpoint', async t => {
+  const db = fixture(t);
+  const { store } = db;
+  const proof = syntheticEvidence();
   const calls: string[] = [];
   const adapters = {
     preflight: () => {
@@ -55,19 +59,53 @@ test('synthetic M1 checkpoints PREFLIGHT before dispatch and BASELINED only afte
       const mission = store.getMission(pins.id)!;
       assert.equal(mission.state, 'PREFLIGHT');
       assert.deepEqual(JSON.parse(mission.checkpoint!).checkpoint.completedNodeIds, ['input', 'preflight']);
-      return syntheticEvidence();
+      return { ...proof, stdout: 'synthetic-raw-log', token: 'synthetic-secret' };
     },
   };
   await runMissionBaseline(store, pins, adapters);
-  const mission = store.getMission(pins.id)!;
+  const reopened = db.reopen();
+  const mission = reopened.getMission(pins.id)!;
   assert.equal(mission.state, 'BASELINED');
-  assert.ok(JSON.parse(mission.checkpoint!).checkpoint.completedNodeIds.includes('baseline'));
-  await assert.rejects(runMissionBaseline(store, pins, adapters), /fresh mission/);
+  assert.ok(mission.checkpoint);
+  const events = reopened.listEvents(pins.id);
+  assert.equal(events.at(-1)?.payload, mission.checkpoint);
+  let baselineCheckpoint: string | undefined;
+  for (const { payload } of events) {
+    assert.ok(payload);
+    assert.doesNotMatch(payload, /synthetic-raw-log|synthetic-secret/);
+    const { workflowRunId, checkpoint, checksum, baselineProof } = JSON.parse(payload);
+    if (checkpoint.completedNodeIds.includes('baseline')) {
+      baselineCheckpoint ??= payload;
+      assert.deepEqual(baselineProof, proof);
+      assert.equal(checksum, createHash('sha256').update(JSON.stringify([
+        pins, workflowRunId, checkpoint, { baselineProof },
+      ])).digest('hex'));
+    } else {
+      assert.equal(baselineProof, undefined);
+    }
+  }
+  assert.ok(baselineCheckpoint);
+  await assert.rejects(runMissionBaseline(reopened, pins, adapters), /fresh mission/);
   assert.deepEqual(calls, ['preflight', 'baseline']);
+
+  // Replay from just after the durable baseline step, without calling either adapter again.
+  reopened.appendEvent(pins.id, mission.seq, 'fixture', null, { state: 'BASELINED', checkpoint: baselineCheckpoint });
+  const step = async () => { assert.fail('completed step was replayed'); };
+  await runMissionWorkflow(reopened, pins, { requireBaselineProof: true, preflight: step, baseline: step });
+  const replayed = reopened.getMission(pins.id)!;
+  assert.equal(replayed.state, 'BASELINED');
+  const saved = JSON.parse(replayed.checkpoint!);
+  assert.deepEqual(saved.baselineProof, proof);
+  assert.deepEqual(saved.checkpoint.completedNodeIds, ['input', 'preflight', 'baseline', 'final']);
+
+  // Even a replacement with internally valid evidence must match the saved checkpoint checksum.
+  reopened.appendEvent(pins.id, replayed.seq, 'fixture', null, { state: 'BASELINED',
+    checkpoint: JSON.stringify({ ...saved, baselineProof: syntheticEvidence({ testsPassed: 4 }) }) });
+  await assert.rejects(runMissionWorkflow(reopened, pins, { preflight: step, baseline: step }), /Invalid Omega checkpoint/);
 });
 
 test('synthetic M1 does not dispatch on a mismatched preflight proof', async t => {
-  const store = fixture(t);
+  const { store } = fixture(t);
   let calls = 0;
   await assert.rejects(runMissionBaseline(store, pins, {
     preflight: () => ({ ...pins, configSha256: 'b'.repeat(64) }),
@@ -80,6 +118,7 @@ test('synthetic M1 does not dispatch on a mismatched preflight proof', async t =
 test('synthetic M1 leaves durable PREFLIGHT when broker evidence is missing or invalid', async t => {
   const cases: Record<string, () => Promise<unknown>> = {
     'missing evidence': async () => undefined,
+    'cancelled broker': async () => { throw new DOMException('Synthetic cancellation', 'AbortError'); },
     'broker rejection': async () => { throw new Error('Synthetic broker rejection'); },
     'wrong SHA': async () => syntheticEvidence({ baselineSha: 'b'.repeat(40) }),
     'missing digest': async () => ({ ...syntheticEvidence(), evidenceSha256: undefined }),
@@ -98,18 +137,50 @@ test('synthetic M1 leaves durable PREFLIGHT when broker evidence is missing or i
   };
   for (const [name, result] of Object.entries(cases)) {
     await t.test(name, async t => {
-      const store = fixture(t);
+      const db = fixture(t);
       let calls = 0;
       const adapters = {
         preflight: syntheticPreflight,
         baseline: async () => { calls++; return await result() as Evidence; },
       };
-      await assert.rejects(runMissionBaseline(store, pins, adapters));
-      const mission = store.getMission(pins.id)!;
-      assert.equal(mission.state, 'PREFLIGHT');
-      assert.deepEqual(JSON.parse(mission.checkpoint!).checkpoint.completedNodeIds, ['input', 'preflight']);
+      await assert.rejects(runMissionBaseline(db.store, pins, adapters));
+      const store = db.reopen();
+      assertOnlyPreflight(store);
       await assert.rejects(runMissionBaseline(store, pins, adapters), /fresh mission/);
       assert.equal(calls, 1);
     });
   }
+});
+
+function assertOnlyPreflight(store: LedgerStore) {
+  const mission = store.getMission(pins.id)!;
+  assert.equal(mission.state, 'PREFLIGHT');
+  assert.deepEqual(JSON.parse(mission.checkpoint!).checkpoint.completedNodeIds, ['input', 'preflight']);
+  for (const { payload } of store.listEvents(pins.id)) {
+    const saved = JSON.parse(payload!);
+    assert.equal(saved.baselineProof, undefined);
+    assert.ok(!saved.checkpoint.completedNodeIds.includes('baseline'));
+  }
+}
+
+test('valid proof returned at the deadline cannot advance the mission', async t => {
+  const db = fixture(t);
+  let baselineReturned = false;
+  const now = Date.now.bind(Date);
+  const clock = t.mock.method(Date, 'now', () => baselineReturned ? Date.parse(pins.deadlineUtc) : now());
+  try {
+    await assert.rejects(runMissionBaseline(db.store, pins, {
+      preflight: syntheticPreflight,
+      baseline: async () => {
+        assert.equal(db.store.getMission(pins.id)?.state, 'PREFLIGHT');
+        const proof = syntheticEvidence();
+        baselineReturned = true;
+        return proof;
+      },
+    }));
+  } finally {
+    clock.mock.restore();
+  }
+  assert.ok(baselineReturned);
+  assertOnlyPreflight(db.reopen());
 });

@@ -86,6 +86,10 @@ test('resumes the SDK workflow from durable preflight without repeating it', asy
     const checkpoint = JSON.parse(event.payload!);
     assert.equal(checkpoint.workflowRunId, resumed.workflowRunId);
     assert.equal(checkpoint.resumedFromRunId, saved.workflowRunId);
+    assert.equal(Object.hasOwn(checkpoint, 'baselineProof'), false);
+    assert.equal(checkpoint.checksum, createHash('sha256').update(JSON.stringify([
+      pins, checkpoint.workflowRunId, checkpoint.checkpoint, checkpoint.resumedFromRunId,
+    ])).digest('hex'));
   }
 
   const damagedLineage = { ...resumed, resumedFromRunId: `${saved.workflowRunId}-changed` };
