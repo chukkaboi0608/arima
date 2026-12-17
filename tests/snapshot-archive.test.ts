@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { buildSnapshotArchive } from '../src/local/snapshot-archive.js';
+import { buildSnapshotArchive, buildWheelArchive } from '../src/local/snapshot-archive.js';
+import type { CapturedBaselineWheel, CapturedBaselineWheels } from '../src/local/baseline-wheels.js';
 import type { CapturedSnapshot, CapturedSnapshotFile } from '../src/local/snapshot-baseline.js';
 
 function snapshot(...files: CapturedSnapshotFile[]): CapturedSnapshot {
@@ -120,4 +121,59 @@ test('enforces aggregate, entry and depth bounds before reading file data', () =
   assert.throws(() => buildSnapshotArchive(snapshot(...entries.slice(1))), /entry count limit exceeded/);
   assert.throws(() => buildSnapshotArchive(snapshot(unread(`${'d/'.repeat(33)}file`))), /depth limit exceeded/);
   assert.doesNotThrow(() => buildSnapshotArchive(snapshot(file(`${'d/'.repeat(32)}file`))));
+});
+
+function wheelCapture(...wheels: CapturedBaselineWheel[]): CapturedBaselineWheels {
+  return { manifestDigest: 'a'.repeat(64), wheels };
+}
+
+function wheel(name: string, data = Buffer.alloc(0)): CapturedBaselineWheel {
+  return { name, sha256: createHash('sha256').update(data).digest('hex'), size: data.length,
+    readBytes: () => Buffer.from(data) };
+}
+
+const wheelhouseHeader = knownHeader('wheelhouse', '0000755', '00000000000', '011276', '5');
+
+test('writes only flat regular wheels with normalized permissions and a deterministic digest', () => {
+  const data = Buffer.from([0xff, 0x00, 0x0a]);
+  // Unrelated fields cannot turn a captured wheel into a link or executable entry.
+  const a = { ...wheel('a.whl', data), mode: 0o755, type: '2', linkname: '../outside' };
+  const z = wheel('z.whl');
+  const expected = Buffer.concat([
+    wheelhouseHeader,
+    knownHeader('wheelhouse/a.whl', '0000644', '00000000003', '012302', '0'),
+    data, Buffer.alloc(509),
+    knownHeader('wheelhouse/z.whl', '0000644', '00000000000', '012330', '0'),
+    Buffer.alloc(1024),
+  ]);
+  const archive = buildWheelArchive(wheelCapture(z, a));
+  assert.deepEqual(archive.buffer, expected);
+  assert.equal(archive.sha256, createHash('sha256').update(expected).digest('hex'));
+  assert.deepEqual(buildWheelArchive(wheelCapture(a, z)), archive);
+  archive.buffer.fill(0);
+  assert.deepEqual(a.readBytes(), data);
+  assert.deepEqual(buildWheelArchive(wheelCapture(z, a)).buffer, expected);
+  assert.deepEqual(buildWheelArchive(wheelCapture()).buffer, Buffer.concat([wheelhouseHeader, Buffer.alloc(1024)]));
+});
+
+test('rehashes every wheel and rejects changed bytes, wrong lengths and non-Buffer reads', () => {
+  const a = wheel('a.whl', Buffer.from('abc'));
+  const z = wheel('z.whl', Buffer.from('xyz'));
+  assert.throws(() => buildWheelArchive(wheelCapture(a, { ...z, readBytes: () => Buffer.from('xyZ') })), /wheel digest mismatch/);
+  assert.throws(() => buildWheelArchive(wheelCapture({ ...a, size: 2 })), /file size mismatch/);
+  const notBuffer = { ...a, readBytes: () => new Uint8Array(3) } as unknown as CapturedBaselineWheel;
+  assert.throws(() => buildWheelArchive(wheelCapture(notBuffer)), /invalid bytes/);
+});
+
+test('rejects unsafe or duplicate wheel names, invalid hashes and oversize wheels before reading bytes', () => {
+  const a = { ...wheel('a.whl'), readBytes: () => assert.fail('must reject before reading content') };
+  for (const name of ['a.zip', '.whl', '../a.whl', '/a.whl', 'sub/a.whl', 'sub\\a.whl', 'C:a.whl', 'a\n.whl']) {
+    assert.throws(() => buildWheelArchive(wheelCapture(a, { ...a, name })), /invalid (wheel name|path)/);
+  }
+  assert.throws(() => buildWheelArchive(wheelCapture({ ...a, name: `${'x'.repeat(97)}.whl` })), /USTAR path length/);
+  assert.throws(() => buildWheelArchive(wheelCapture(a, a)), /duplicate file name/);
+  for (const sha256 of ['a'.repeat(63), 'Z'.repeat(64), `${a.sha256}\n`]) {
+    assert.throws(() => buildWheelArchive(wheelCapture(a, { ...a, name: 'b.whl', sha256 })), /invalid wheel digest/);
+  }
+  assert.throws(() => buildWheelArchive(wheelCapture({ ...a, size: 8 * 1024 * 1024 + 1 })), /file size out of bounds/);
 });
