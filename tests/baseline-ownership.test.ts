@@ -129,13 +129,27 @@ test('refuses mismatched container ownership, full IDs, names and image provenan
   assert.deepEqual(docker.argv(), [inspectCall(install.type, install.ref)]);
 });
 
-test('refuses the base image, re-tagged or duplicate-tag images, and incorrect image IDs', async () => {
+test('removes an owned image with the sole canonical Docker 29 digest alias', async () => {
+  const { ref, type, id, found } = resource('image');
+  const docker = stub(inspected({ ...found, RepoDigests: [`arima-baseline@${id}`] }),
+    inspected({ Id: common.baseImageId }), result(), missing(type, ref));
+  assert.deepEqual(await cleanupBaselineOwnership(image, { transport: docker.transport, quiescent: true }),
+    { status: 'removed', id });
+  assert.deepEqual(docker.argv(),
+    [inspectCall(type, ref), inspectCall(type, BASELINE_PYTHON_IMAGE), ['image', 'rm', ref], inspectCall(type, ref)]);
+});
+
+test('refuses the base image, unexpected tags or digest aliases, and incorrect image IDs', async () => {
   const { ref, type, found } = resource('image');
+  const canonical = `arima-baseline@${imageId}`;
+  const otherRepo = `other@${imageId}`;
   for (const value of [
     { ...found, Id: common.baseImageId }, { ...found, Id: '1'.repeat(64) },
     { ...found, RepoTags: [] }, { ...found, RepoTags: ['other:latest'] },
     { ...found, RepoTags: [ref, 'other:latest'] }, { ...found, RepoTags: [ref, ref] },
-    { ...found, RepoDigests: [`arima-baseline@${imageId}`] }, { ...found, RepoDigests: 'invalid' },
+    { ...found, RepoDigests: [`arima-baseline@${common.baseImageId}`] }, { ...found, RepoDigests: [otherRepo] },
+    { ...found, RepoDigests: [canonical, otherRepo] }, { ...found, RepoDigests: [canonical, canonical] },
+    { ...found, RepoDigests: canonical },
   ]) {
     const docker = stub(inspected(value));
     await assert.rejects(cleanupBaselineOwnership(image, { transport: docker.transport }), /mismatch/);

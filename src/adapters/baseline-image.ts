@@ -9,6 +9,7 @@ import {
 import {
   BASELINE_PYTHON_IMAGE, buildBaselineInstallPlan, validateBaselineInstallEvidence,
 } from './baseline-install.js';
+import { baselineLifetime, type BaselineJournalBinding } from './baseline-lifetime.js';
 
 const operationTimeoutMs = 30_000;
 const inspectOutputLimit = 256 * 1024;
@@ -99,7 +100,8 @@ function installerState(container: InspectObject | undefined, containerId: strin
 
 /** Trusted broker only. The staging workspace and local daemon must be operator-controlled.
  * No source code is executed: staging /work follows verified termination of the installer. */
-export async function buildBaselineImage(workspace: string, signal?: AbortSignal): Promise<BaselineImage> {
+export async function buildBaselineImage(workspace: string, signal?: AbortSignal,
+  binding?: BaselineJournalBinding): Promise<BaselineImage> {
   signal?.throwIfAborted();
   const wheels = captureBaselineWheels(workspace);
   const wheelArchive = buildWheelArchive(wheels);
@@ -131,9 +133,10 @@ export async function buildBaselineImage(workspace: string, signal?: AbortSignal
     [`${labelPrefix}wheel-archive`]: digests.wheelArchiveSha256,
   };
   const plan = buildBaselineInstallPlan();
-  const ownerLabels = { [`${labelPrefix}owner`]: owner };
-  let containerId: string | undefined;
-  let createAttempted = false, commitAttempted = false;
+  const ownership = { owner, baseImageId, ...digests };
+  const installerLifetime = baselineLifetime({ kind: 'installer', ...ownership }, execBaselineDocker, binding);
+  const imageLifetime = baselineLifetime({ kind: 'image', ...ownership }, execBaselineDocker, binding);
+  let verifiedInstallerId: string | undefined;
   let result: BaselineImage | undefined;
   const errors: unknown[] = [];
 
@@ -147,25 +150,21 @@ export async function buildBaselineImage(workspace: string, signal?: AbortSignal
     return !!value && id(value.Id, imageIdPattern) && value.Id !== baseImageId && owns(value, labels) &&
       Array.isArray(value.RepoTags) && value.RepoTags.every(t => typeof t === 'string') && value.RepoTags.includes(tag);
   }
-  async function removeImage(expectedId?: string) {
-    const image = await inspect('image', tag);
-    if (!image) return;
-    if (!ownedCandidate(image) || (expectedId !== undefined && image.Id !== expectedId)) reject('image ownership not proven');
-    requireOk(await execBaselineDocker('image', ['rm', tag], { timeoutMs: operationTimeoutMs }), 'remove image');
-  }
-
   try {
     if (await inspect('image', tag, signal)) reject('image tag collision');
-    createAttempted = true;
-    const created = await run('create', ['--name', name,
-      ...Object.entries(labels).map(([key, value]) => `--label=${key}=${value}`), ...plan.create.slice(1)]);
+    const createArgs = ['--name', name,
+      ...Object.entries(labels).map(([key, value]) => `--label=${key}=${value}`), ...plan.create.slice(1)];
+    const created = await installerLifetime.dispatch(() => execBaselineDocker('create', createArgs,
+      { timeoutMs: operationTimeoutMs, signal }), signal);
+    signal?.throwIfAborted();
+    requireOk(created, 'create');
     const text = created.stdout.bytes.toString('utf8');
     const createdId = text.slice(0, -1);
     if (!text.endsWith('\n') || !id(createdId, containerIdPattern)) reject('invalid create ID');
-    containerId = createdId;
     const verify = async (status: 'created' | 'exited') => installerState(
       await inspect('container', createdId, signal), createdId, baseImageId, name, labels, status);
     await verify('created');
+    verifiedInstallerId = createdId;
     await run('cp', ['--archive', '-', `${createdId}:/`], { stdin: buildInstallBootstrapArchive() });
     await run('cp', ['-', `${createdId}:/`], { stdin: wheelArchive.buffer });
     await verify('created');
@@ -181,29 +180,25 @@ export async function buildBaselineImage(workspace: string, signal?: AbortSignal
     const installed = Object.freeze(JSON.parse(stdout.text) as BaselineImage['installed']);
     await run('cp', ['-', `${createdId}:/`], { stdin: sourceArchive.buffer });
     await verify('exited');
-    commitAttempted = true;
-    await run('commit', ['--pause=false', createdId, tag]); // CLI stdout is not image identity.
+    // CLI stdout is not image identity.
+    const committed = await imageLifetime.dispatch(() => execBaselineDocker('commit', ['--pause=false', createdId, tag],
+      { timeoutMs: operationTimeoutMs, signal }), signal);
+    signal?.throwIfAborted();
+    requireOk(committed, 'commit');
     const image = await inspect('image', tag, signal);
     if (!ownedCandidate(image) || image.RepoTags.length !== 1 || !noVolumes(object(image.Config))) {
       reject('candidate image identity or provenance mismatch');
     }
     const imageId = image.Id;
-    result = Object.freeze({ ...digests, installed, baseImageId, imageId, imageTag: tag, cleanup: () => removeImage(imageId) });
+    result = Object.freeze({ ...digests, installed, baseImageId, imageId, imageTag: tag,
+      cleanup: () => imageLifetime.cleanup(imageId) });
   } catch (error) { errors.push(error); }
 
-  // Do not propagate caller cancellation into reconciliation. Create may have reached the daemon
-  // without producing a valid CLI result, in which case the unique name is the lookup key only.
-  if (createAttempted) try {
-    const staging = await inspect('container', containerId ?? name);
-    if (staging) {
-      if (!id(staging.Id, containerIdPattern) || (containerId !== undefined && staging.Id !== containerId) ||
-          staging.Name !== `/${name}` || !owns(staging, ownerLabels)) reject('staging ownership not proven');
-      requireOk(await execBaselineDocker('rm', ['--force', staging.Id], { timeoutMs: operationTimeoutMs }), 'remove staging');
-    }
-  } catch (error) { errors.push(error); }
+  // Cleanup does not inherit caller cancellation. Keep installer-before-image ordering.
+  try { await installerLifetime.cleanup(verifiedInstallerId); } catch (error) { errors.push(error); }
   if (signal?.aborted && !errors.length) errors.push(signal.reason);
   if (errors.length) {
-    if (commitAttempted) try { await removeImage(result?.imageId); } catch (error) { errors.push(error); }
+    try { await imageLifetime.cleanup(result?.imageId); } catch (error) { errors.push(error); }
     throw errors.length === 1 ? errors[0] : new AggregateError(errors, 'Baseline image preparation and cleanup failed.');
   }
   return result!;

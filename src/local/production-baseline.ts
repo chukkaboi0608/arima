@@ -1,4 +1,5 @@
 import { buildBaselineImage } from '../adapters/baseline-image.js';
+import type { BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
 import { runBaselinePytest, validateBaselinePytestTimeoutCap } from '../adapters/baseline-pytest-run.js';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
@@ -7,10 +8,10 @@ import { LedgerStore, type MissionPins } from '../ledger/store.js';
 import { runMissionBaseline } from '../mission-baseline.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 
-async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, signal?: AbortSignal,
-  pytestTimeoutCapMs?: number) {
+async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, binding: BaselineJournalBinding,
+  signal?: AbortSignal, pytestTimeoutCapMs?: number) {
   signal?.throwIfAborted();
-  const image = await buildBaselineImage(workspace, signal);
+  const image = await buildBaselineImage(workspace, signal, binding);
   const result = await withBaselineCleanup(async () => {
     signal?.throwIfAborted();
     return runBaselinePytest(image.imageId, {
@@ -19,7 +20,7 @@ async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, s
       'arima.baseline.source-archive': image.sourceArchiveSha256,
       'arima.baseline.wheel-manifest': image.wheelManifestDigest,
       'arima.baseline.wheel-archive': image.wheelArchiveSha256,
-    }, signal, pytestTimeoutCapMs);
+    }, signal, pytestTimeoutCapMs, binding);
   }, () => image.cleanup(), 'Baseline pytest and image cleanup failed.');
   signal?.throwIfAborted();
   if (result.imageId !== image.imageId) throw new Error('Tested baseline image does not match the staged image.');
@@ -44,7 +45,10 @@ async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, s
 }
 
 /** Trusted operator entry point. The staging workspace, local daemon, and ledger
- * location must be operator-controlled. The optional pytest attach cap is supplied
+ * location must be operator-controlled. A single operator must serialize live
+ * broker and manual recovery activity on these resources; CAS does not lock the
+ * Docker daemon. This entry point takes only fresh missions and never adopts or
+ * replays unresolved ownership intents. The optional pytest attach cap is supplied
  * by this caller, not the mission. This is not called by the PREFLIGHT CLI. */
 export async function runProductionBaseline(workspace: string, configPath: string, approvalPath: string,
   ledgerPath: string, missionId: string, signal?: AbortSignal, pytestTimeoutCapMs?: number) {
@@ -75,9 +79,10 @@ export async function runProductionBaseline(workspace: string, configPath: strin
       await runMissionBaseline(store, pins, {
         requireProductionProof: true,
         preflight: () => approved,
-        baseline: async checked => {
+        baseline: async (checked, journal) => {
           try {
-            execution = await executeBaseline(workspace, checked, signal, pytestTimeoutCapMs);
+            execution = await executeBaseline(workspace, checked, Object.freeze({ missionId: checked.id, journal }),
+              signal, pytestTimeoutCapMs);
             signal?.throwIfAborted();
             return execution.proof;
           } catch (error) {

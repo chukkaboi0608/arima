@@ -25,7 +25,7 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
   const signals: NodeJS.Signals[] = [];
   let attached!: () => void;
   const attaching = new Promise<void>(resolve => { attached = resolve; });
-  let container: { State: Record<string, unknown>; [key: string]: unknown };
+  let container: { Id: string; Name: string; State: Record<string, unknown>; [key: string]: unknown } | undefined;
   const spawn = (_file: string, [, command, ...args]: readonly string[]) => {
     calls.push([command, ...args]);
     const child = Object.assign(new ChildProcess(), {
@@ -39,9 +39,17 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
       child.emit('exit', exitCode, null);
       child.emit('close', exitCode, null);
     }
-    let stdout = '';
+    let stdout = '', stderr = '';
     if (command === 'inspect') {
-      stdout = JSON.stringify(args[0] === '--type=image' ? { Id: imageId, Config: { Labels: stageLabels } } : container);
+      const ref = args.at(-1);
+      if (args[0] === '--type=image') {
+        stdout = JSON.stringify({ Id: imageId, Config: { Labels: stageLabels } });
+      } else if (container && (ref === container.Id || container.Name === `/${ref}`)) {
+        stdout = JSON.stringify(container);
+      } else {
+        exitCode = 1;
+        stderr = `Error: No such container: ${ref}\n`;
+      }
     } else if (command === 'create') {
       const owner = args.find(arg => arg.startsWith('--label=arima.baseline.pytest-owner='))!.split('=').at(-1);
       const name = args.find(arg => arg.startsWith('--name='))!.slice('--name='.length);
@@ -69,13 +77,19 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
       }
       stdout = evidence;
       exitCode = options.startExitCode;
+      assert.ok(container);
       container.State.Status = 'exited';
     } else if (command === 'rm') {
+      assert.deepEqual(args, ['--force', containerId]);
       exitCode = options.rmExitCode ?? 0;
     }
     child.stdin.once('finish', () => queueMicrotask(() => {
-      if (command === 'rm') options.onRemove?.();
+      if (command === 'rm') {
+        if (exitCode === 0) container = undefined;
+        options.onRemove?.();
+      }
       child.stdout.write(stdout);
+      child.stderr.write(stderr);
       close();
     }));
     return child;
@@ -84,6 +98,16 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   return { calls, signals, attaching };
+}
+
+function assertCleanup(calls: string[][], removed = true) {
+  const nameArg = calls[1].find(arg => arg.startsWith('--name='));
+  assert.ok(nameArg);
+  const name = nameArg.slice('--name='.length);
+  const inspect = (ref: string) => ['inspect', '--type=container', '--format={{json .}}', ref];
+  const expected = [inspect(name), ['rm', '--force', containerId]];
+  if (removed) expected.push(inspect(containerId), inspect(name));
+  assert.deepEqual(calls.slice(-expected.length), expected);
 }
 
 const invalidCaps = [0, -1, 1.5, 120_001, NaN, Infinity, '10', null, true];
@@ -118,10 +142,10 @@ for (const cap of [undefined, 1, 25, 120_000]) {
     t.mock.timers.tick(1);
     assert.deepEqual(docker.signals, ['SIGTERM']);
     await rejected;
-    assert.deepEqual(docker.calls.map(([command]) => command), ['inspect', 'create', 'inspect', 'start', 'inspect', 'rm']);
+    assert.deepEqual(docker.calls.map(([command]) => command),
+      ['inspect', 'create', 'inspect', 'start', 'inspect', 'rm', 'inspect', 'inspect']);
     assert.deepEqual(docker.calls[3], ['start', '-a', '-i', containerId]);
-    assert.deepEqual(docker.calls[4], ['inspect', '--type=container', '--format={{json .}}', containerId]);
-    assert.deepEqual(docker.calls[5], ['rm', '--force', containerId]);
+    assertCleanup(docker.calls);
   });
 }
 
@@ -131,7 +155,7 @@ test('pytest preserves a failed start when cancellation arrives during owned rem
   await assert.rejects(runBaselinePytest(imageId, stageLabels, controller.signal), { message: 'Baseline pytest: start failed.' });
   assert.ok(controller.signal.aborted);
   assert.deepEqual(docker.signals, []);
-  assert.deepEqual(docker.calls.at(-1), ['rm', '--force', containerId]);
+  assertCleanup(docker.calls);
 });
 
 test('pytest honors late cancellation after a successful run and owned removal', async t => {
@@ -140,7 +164,7 @@ test('pytest honors late cancellation after a successful run and owned removal',
   const docker = fakeDocker(t, { startExitCode: 0, onRemove: () => controller.abort(reason) });
   await assert.rejects(runBaselinePytest(imageId, stageLabels, controller.signal), error => error === reason);
   assert.deepEqual(docker.signals, []);
-  assert.deepEqual(docker.calls.at(-1), ['rm', '--force', containerId]);
+  assertCleanup(docker.calls);
 });
 
 for (const startExitCode of [0, 1]) {
@@ -151,16 +175,14 @@ for (const startExitCode of [0, 1]) {
         assert.ok(error instanceof AggregateError);
         assert.equal(error.message, 'Baseline pytest: run and cleanup failed.');
         assert.deepEqual(error.errors.map((cause: Error) => cause.message),
-          ['Baseline pytest: start failed.', 'Baseline pytest: cleanup failed.']);
+          ['Baseline pytest: start failed.', 'Baseline ownership: remove failed.']);
       } else {
         assert.ok(error instanceof Error);
         assert.equal(error.constructor, Error);
-        assert.equal(error.message, 'Baseline pytest: cleanup failed.');
+        assert.equal(error.message, 'Baseline ownership: remove failed.');
       }
       return true;
     });
-    assert.deepEqual(docker.calls.slice(-2), [
-      ['inspect', '--type=container', '--format={{json .}}', containerId], ['rm', '--force', containerId],
-    ]);
+    assertCleanup(docker.calls, false);
   });
 }

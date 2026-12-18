@@ -66,7 +66,7 @@ const provenance = {
   wheelArchiveSha256: 'wheel-archive',
 } as const;
 
-function descriptor(value: unknown): BaselineOwnershipDescriptor {
+export function validateBaselineOwnershipDescriptor(value: unknown): BaselineOwnershipDescriptor {
   const input = object(value);
   if (!input || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) reject('invalid descriptor');
   const keys = Reflect.ownKeys(input);
@@ -87,7 +87,7 @@ function descriptor(value: unknown): BaselineOwnershipDescriptor {
       (fields.kind === 'pytest' && (!matches(fields.imageId, imageIdPattern) || fields.imageId === fields.baseImageId))) {
     reject('invalid descriptor');
   }
-  return fields as unknown as BaselineOwnershipDescriptor;
+  return Object.freeze(fields) as unknown as BaselineOwnershipDescriptor;
 }
 
 function intact(result: BaselineDockerExecResult, stdoutLimit: number): boolean {
@@ -145,7 +145,7 @@ function parseInspect(bytes: Buffer): JsonObject {
  */
 export async function cleanupBaselineOwnership(value: unknown, options: BaselineOwnershipCleanupOptions = {}):
 Promise<BaselineOwnershipCleanupResult> {
-  const expected = descriptor(value);
+  const expected = validateBaselineOwnershipDescriptor(value);
   const { kind, owner, baseImageId } = expected;
   const type = kind === 'image' ? 'image' : 'container';
   const ref = kind === 'image' ? `arima-baseline:${owner}` : `arima-baseline-${kind}-${owner}`;
@@ -189,10 +189,11 @@ Promise<BaselineOwnershipCleanupResult> {
 
   if (kind === 'image') {
     const { RepoTags: tags, RepoDigests: digests } = found;
-    // A locally committed image should not carry other references. Docker can
-    // untag digest aliases too when removing the last tag in a repository.
+    // Docker 29 can report the locally committed image's own digest alias.
+    // Removing the last tag can also untag digest aliases, so allow no others.
     if (id === baseImageId || !Array.isArray(tags) || tags.length !== 1 || tags[0] !== ref ||
-        !(digests == null || (Array.isArray(digests) && digests.length === 0))) {
+        !(digests == null || (Array.isArray(digests) &&
+          (digests.length === 0 || (digests.length === 1 && digests[0] === `arima-baseline@${id}`))))) {
       reject('image identity or tag mismatch');
     }
     // Docker's restricted image rm argv uses default parent pruning. Verify that

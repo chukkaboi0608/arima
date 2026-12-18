@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
 import { execBaselineDocker, type BaselineDockerExecResult } from './baseline-docker-exec.js';
+import { baselineLifetime, type BaselineJournalBinding } from './baseline-lifetime.js';
 import { buildBaselinePytestPlan, validateBaselinePytestEvidence } from './baseline-pytest-plan.js';
 
 const idPattern = /^[a-f0-9]{64}(?![\s\S])/;
@@ -46,7 +47,7 @@ export function validateBaselinePytestTimeoutCap(timeoutCapMs?: number): void {
 
 /** Trusted broker only: use the derived ID and provenance from the approved stage, never worker input. */
 export async function runBaselinePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal?: AbortSignal,
-  pytestTimeoutCapMs?: number) {
+  pytestTimeoutCapMs?: number, binding?: BaselineJournalBinding) {
   validateBaselinePytestTimeoutCap(pytestTimeoutCapMs);
   signal?.throwIfAborted();
   const plan = buildBaselinePytestPlan(imageId);
@@ -64,6 +65,12 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
   });
   const owner = randomBytes(16).toString('hex');
   const name = `arima-baseline-pytest-${owner}`;
+  const staged = Object.fromEntries(labels) as BaselinePytestStageLabels;
+  const lifetime = baselineLifetime({ kind: 'pytest', owner, imageId,
+    baseImageId: staged['arima.baseline.base-image'], sourceTreeDigest: staged['arima.baseline.source-tree'],
+    sourceArchiveSha256: staged['arima.baseline.source-archive'], wheelManifestDigest: staged['arima.baseline.wheel-manifest'],
+    wheelArchiveSha256: staged['arima.baseline.wheel-archive'],
+  }, execBaselineDocker, binding);
   const config = (value: Record<string, unknown>) => record(value.Config);
   const labelMap = (value: Record<string, unknown>) => record(config(value)?.Labels);
   const hasProvenance = (value: Record<string, unknown>) => labels.every(([key, val]) => labelMap(value)?.[key] === val);
@@ -72,7 +79,7 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
   if (image.Id !== imageId || !hasProvenance(image) || !(volumes == null || (record(volumes) && !Object.keys(record(volumes)!).length))) {
     throw new Error('Baseline pytest: derived image identity, provenance or volumes mismatch.');
   }
-  let containerId: string | undefined;
+  let containerId: string | undefined, verifiedId: string | undefined;
   function owned(value: Record<string, unknown>): string {
     if (!fullId(value.Id) || (containerId !== undefined && value.Id !== containerId) || value.Name !== `/${name}` ||
         value.Image !== imageId || labelMap(value)?.[ownerLabel] !== owner || !hasProvenance(value)) {
@@ -90,14 +97,17 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
   }
   signal?.throwIfAborted();
   const result = await withBaselineCleanup(async () => {
-    const create = await execBaselineDocker('create', [`--name=${name}`, `--label=${ownerLabel}=${owner}`,
-      `--tmpfs=${scratch}:${scratchOptions}`, `--env=TMPDIR=${scratch}`, ...plan.create.slice(1)], { timeoutMs: 30_000, signal });
+    const createArgs = [`--name=${name}`, `--label=${ownerLabel}=${owner}`,
+      `--tmpfs=${scratch}:${scratchOptions}`, `--env=TMPDIR=${scratch}`, ...plan.create.slice(1)];
+    const create = await lifetime.dispatch(() => execBaselineDocker('create', createArgs, { timeoutMs: 30_000, signal }), signal);
+    if (create.aborted) signal?.throwIfAborted();
     requireOk(create, 'create');
     const output = create.stdout.bytes.toString('utf8');
     if (!output.endsWith('\n') || !fullId(output.slice(0, -1))) throw new Error('Baseline pytest: invalid create ID.');
     containerId = output.slice(0, -1);
     const before = await inspect('container', containerId, signal);
     state(before, 'created');
+    verifiedId = containerId;
     const c = config(before), h = record(before.HostConfig), tmpfs = record(h?.Tmpfs), mounts = before.Mounts;
     const entry = plan.create.find(arg => arg.startsWith('--entrypoint='))?.slice('--entrypoint='.length);
     const cmd = plan.create.slice(plan.create.indexOf(imageId) + 1);
@@ -123,11 +133,7 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
     const { passed, failed, errors, skipped } = JSON.parse(stdout.text.slice(stdout.text.lastIndexOf('ARIMA_BASELINE_PYTEST_V1 ') + 'ARIMA_BASELINE_PYTEST_V1 '.length)) as
       Record<'passed' | 'failed' | 'errors' | 'skipped', number>;
     return { passed, failed, errors, skipped, containerId, imageId };
-  }, async () => {
-    // Never remove by name. Recovery requires the explicit run label, even after a canceled create.
-    const target = owned(await inspect('container', containerId ?? name));
-    requireOk(await execBaselineDocker('rm', ['--force', target], { timeoutMs: 30_000 }), 'cleanup');
-  }, 'Baseline pytest: run and cleanup failed.');
+  }, () => lifetime.cleanup(verifiedId), 'Baseline pytest: run and cleanup failed.');
   signal?.throwIfAborted();
   return result;
 }
