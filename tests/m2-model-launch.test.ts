@@ -38,17 +38,36 @@ const { createHash } = require('node:crypto');
 const { dirname, basename, join } = require('node:path');
 const args = process.argv.slice(2);
 const value = key => { assert.ok(args.includes(key), key); return args[args.indexOf(key) + 1]; };
-const home = process.env.HOME, scope = dirname(home);
+const home = process.env.HOME, scope = dirname(process.cwd());
 assert.deepEqual(Object.keys(process.env).sort(), ['HOME','TIRION_HOME','TMPDIR']);
 assert.equal(process.env.TIRION_HOME, home);
 assert.equal(process.env.TMPDIR, join(scope, 'tmp'));
 assert.equal(process.cwd(), join(scope, 'workspace'));
 assert.deepEqual(fs.readdirSync(process.cwd()), ['tirion-settings.toml']);
 assert.equal(fs.readFileSync('tirion-settings.toml', 'utf8'), '');
-assert.deepEqual(fs.readdirSync(home), ['config']);
-assert.deepEqual(fs.readdirSync(join(home,'config')), ['user-settings.toml']);
-assert.equal(fs.readFileSync(join(home,'config','user-settings.toml'), 'utf8'),
-  '[config_sets.arima_m2.roles]\nask = "google/gemini-3.5-flash-lite"\n');
+const credentials = join(home, 'auth', 'provider-credentials.json');
+if (fs.existsSync(credentials)) {
+  assert.equal(dirname(scope), home);
+  const command = args.slice(2,4).join('.');
+  const native = {
+    'config.validate':{ok:true},
+    'config.show':{value:'google/gemini-3.5-flash-lite',source:'user'},
+    'mcp.list':fs.existsSync(join(home,'mcp-canary'))?[{name:'unexpected'}]:[],
+    'auth.list':[{profile:'google',scope:'User',active:true,path:credentials}],
+    'auth.status':{statuses:[{provider:'google',status:'ok',effective_source:'stored (User)',file_backed:true,
+      env_set:false,fallback_env_set:false,credentials_json_env_set:false,oauth:false}]},
+  };
+  if (Object.hasOwn(native,command)) {
+    process.stdout.write(JSON.stringify({schema:1,command,data:native[command]}));
+    process.exit(0);
+  }
+} else {
+  assert.equal(dirname(home), scope);
+  assert.deepEqual(fs.readdirSync(home), ['config']);
+  assert.deepEqual(fs.readdirSync(join(home,'config')), ['user-settings.toml']);
+  assert.equal(fs.readFileSync(join(home,'config','user-settings.toml'), 'utf8'),
+    '[config_sets.arima_m2.roles]\nask = "google/gemini-3.5-flash-lite"\n');
+}
 assert.equal(value('--config-set'), 'arima_m2');
 assert.equal(value('--mode'), 'ask');
 assert.equal(value('--shell-sandbox'), 'required');
@@ -168,6 +187,25 @@ test('production does not reuse Sonar HOME or launch without verified native Goo
     { reason: 'model-auth-provisioning-unverified' });
   assert.deepEqual(readdirSync(separate), []);
   assert.deepEqual(readdirSync(roleRoot), ['config']);
+});
+
+test('the conditioned M2 launcher checks native auth and blocks an effective MCP registration before dispatch', linuxOnly, async t => {
+  const { installation, config, scratch, root } = fixture(t);
+  const modelAuthRoot = join(root, 'model-only');
+  for (const sub of ['', 'auth', 'config']) mkdirSync(join(modelAuthRoot, sub), { mode: 0o700 });
+  writeFileSync(join(modelAuthRoot, 'auth', 'provider-credentials.json'), '{}', { mode: 0o600 });
+  writeFileSync(join(modelAuthRoot, 'config', 'user-settings.toml'), [
+    'schema_version = 1', '[provider_profiles]', '[provider_profiles.google]',
+    '[provider_profiles.google.authentication]', '[provider_profiles.google.authentication.primary]',
+    'source = "stored"', 'scope = "user"', `key = "TIRION_CREDENTIAL_${'A'.repeat(32)}"`,
+    '[config_sets.arima_m2.roles]', 'ask = "google/gemini-3.5-flash-lite"', '',
+  ].join('\n'), { mode: 0o600 });
+  const models = productionM2Models({ ...installation, modelAuthRoot }, { ...config, dataClassification: 'public' }, scratch);
+  writeFileSync(join(modelAuthRoot, 'mcp-canary'), '');
+  await assert.rejects(models.investigate(investigation, async () => assert.fail('dispatched with MCP'), signal),
+    { reason: 'model-auth-provisioning-unverified' });
+  rmSync(join(modelAuthRoot, 'mcp-canary'));
+  assert.equal((await models.investigate(investigation, (_stage, dispatch) => dispatch(), signal)).findingId, input.finding.id);
 });
 
 for (const tamper of ['mode', 'inode', 'symlink', 'root moved'] as const) {

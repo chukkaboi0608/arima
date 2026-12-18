@@ -245,7 +245,7 @@ for (const [scenario, expected, dispatch] of [
       mkdirSync(modelAuthRoot, { mode: 0o700 });
       const reads = calls.length;
       assert.equal((await runM2Cli([...args, '--model-auth-root', roleRoot])).reason, 'model-auth-root-invalid');
-      assert.equal((await runM2Cli([...args, '--model-auth-root', modelAuthRoot])).reason, 'model-auth-provisioning-unverified');
+      assert.equal((await runM2Cli([...args, '--model-auth-root', modelAuthRoot])).reason, 'provider-role-auth-unavailable');
       assert.equal(readFileSync(dispatches, 'utf8'), 'scout\n');
       assert.equal(calls.length, reads);
       assert.equal(store.listInferenceAttempts(pins.id).length, 1);
