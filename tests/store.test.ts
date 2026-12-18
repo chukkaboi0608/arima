@@ -60,23 +60,33 @@ function fixture(t: TestContext) {
   } };
 }
 
-test('migrates a fresh ledger to v1 and rejects unknown versions without changing data', t => {
+test('migrates a fresh ledger to v2 and upgrades v1 without changing mission data', t => {
   const f = fixture(t);
   const store = f.open();
   store.createMission(pins);
   f.close(store);
   const db = new DatabaseSync(f.path);
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
     assert.equal(db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
-    for (const version of [-1, 2]) {
-      db.exec(`PRAGMA user_version = ${version}`);
-      assert.throws(f.open, /Unsupported ledger schema version/);
-      assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, version);
-    }
-    db.exec('PRAGMA user_version = 1');
+    db.exec('DROP TABLE inference_attempts; PRAGMA user_version = 1');
   } finally {
     db.close();
+  }
+  const migrated = f.open();
+  assert.equal(migrated.getMission(pins.id)?.state, 'CREATED');
+  f.close(migrated);
+  const check = new DatabaseSync(f.path);
+  try {
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 2);
+    for (const version of [-1, 3]) {
+      check.exec(`PRAGMA user_version = ${version}`);
+      assert.throws(f.open, /Unsupported ledger schema version/);
+      assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, version);
+    }
+    check.exec('PRAGMA user_version = 2');
+  } finally {
+    check.close();
   }
   assert.deepEqual(f.open().getMission(pins.id), { ...pins, seq: 0, state: 'CREATED', checkpoint: null });
 });
@@ -88,6 +98,55 @@ test('requires a private directory and rejects aliased database files', t => {
   chmodSync(f.dir, 0o700);
   symlinkSync(join(f.dir, 'missing'), f.path);
   assert.throws(f.open, /regular/);
+});
+
+test('reserves provider attempts centrally, preserves failures, and accounts reported usage separately', t => {
+  const f = fixture(t);
+  const first = f.open();
+  first.createMission(pins);
+  const second = new LedgerStore(f.path);
+  t.after(() => second.close());
+  const limits = { requestsPerMinute: 2, tokensPerMinute: 1_000, requestsPerDay: 3 };
+  first.reserveInferenceAttempt(pins.id, 'stage-one', 400, limits, 100_000);
+  second.settleInferenceAttempt(pins.id, 'stage-one', 'succeeded', {
+    providerAttempts: 1, inputTokens: 240, cachedInputTokens: 100, outputTokens: 30,
+  });
+  second.reserveInferenceAttempt(pins.id, 'stage-two', 500, limits, 100_001);
+  second.settleInferenceAttempt(pins.id, 'stage-two', 'unknown');
+  assert.deepEqual(first.listInferenceAttempts(pins.id).map(({ id, status, reservedTokens, reservedRequests,
+    reportedRequests, reportedInputTokens, reportedCachedInputTokens, reportedOutputTokens }) => ({
+    id, status, reservedTokens, reservedRequests, reportedRequests,
+    reportedInputTokens, reportedCachedInputTokens, reportedOutputTokens,
+  })), [
+    { id: 'stage-one', status: 'succeeded', reservedTokens: 400, reservedRequests: 1, reportedRequests: 1,
+      reportedInputTokens: 240, reportedCachedInputTokens: 100, reportedOutputTokens: 30 },
+    { id: 'stage-two', status: 'unknown', reservedTokens: 500, reservedRequests: 1, reportedRequests: null,
+      reportedInputTokens: null, reportedCachedInputTokens: null, reportedOutputTokens: null },
+  ]);
+  assert.throws(() => first.reserveInferenceAttempt(pins.id, 'over-rpm', 1, limits, 100_002),
+    /Invalid ledger input/);
+  assert.throws(() => first.reserveInferenceAttempt(pins.id, 'over-tpm', 101,
+    { ...limits, requestsPerMinute: 3 }, 100_002), /Invalid ledger input/);
+  assert.throws(() => first.settleInferenceAttempt(pins.id, 'stage-one', 'failed'), /Invalid ledger input/);
+});
+
+test('serializes concurrent workers against the same rolling request and token budget', t => {
+  const f = fixture(t);
+  const a = f.open();
+  a.createMission(pins);
+  const b = new LedgerStore(f.path);
+  t.after(() => b.close());
+  const limits = { requestsPerMinute: 1, tokensPerMinute: 100, requestsPerDay: 1 };
+  const results = [a, b].map((store, i) => {
+    try {
+      store.reserveInferenceAttempt(pins.id, `worker-${i}`, 60, limits, 200_000);
+      return 'reserved';
+    } catch {
+      return 'denied';
+    }
+  });
+  assert.deepEqual(results.sort(), ['denied', 'reserved']);
+  assert.equal(a.listInferenceAttempts(pins.id).length, 1);
 });
 
 test('enforces pins, canonical states and bounded inputs', t => {

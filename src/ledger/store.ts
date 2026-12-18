@@ -53,7 +53,7 @@ export interface ExternalOperation extends OperationIntent {
   remoteId: string | null;
 }
 
-const VERSION = 1;
+const VERSION = 2;
 const MAX_TEXT = 64 * 1024;
 const MAX_DESCRIPTOR_BYTES = 16 * 1024;
 const MAX_DESCRIPTOR_DEPTH = 32;
@@ -65,6 +65,25 @@ const UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z(?![\s\S])/;
 const INTENT = 'operation-intent';
 const RESULT = 'operation-result';
 const states = new Set<string>(MISSION_STATES);
+
+const INFERENCE_SCHEMA = `
+  CREATE TABLE inference_attempts (
+    id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 64),
+    missionId TEXT NOT NULL REFERENCES missions(id),
+    createdAtMs INTEGER NOT NULL CHECK(createdAtMs BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}),
+    reservedRequests INTEGER NOT NULL CHECK(reservedRequests BETWEEN 1 AND 1000),
+    reservedTokens INTEGER NOT NULL CHECK(reservedTokens BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}),
+    status TEXT NOT NULL CHECK(status IN ('reserved', 'succeeded', 'failed', 'unknown')),
+    reportedRequests INTEGER CHECK(reportedRequests BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}),
+    reportedInputTokens INTEGER CHECK(reportedInputTokens BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}),
+    reportedCachedInputTokens INTEGER CHECK(reportedCachedInputTokens BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}),
+    reportedOutputTokens INTEGER CHECK(reportedOutputTokens BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}),
+    CHECK((reportedInputTokens IS NULL) = (reportedCachedInputTokens IS NULL)),
+    CHECK((reportedInputTokens IS NULL) = (reportedOutputTokens IS NULL)),
+    CHECK(reportedCachedInputTokens IS NULL OR reportedCachedInputTokens <= reportedInputTokens)
+  ) STRICT;
+  CREATE INDEX inference_attempt_window ON inference_attempts (missionId, createdAtMs);
+`;
 
 const SCHEMA = `
   CREATE TABLE missions (
@@ -98,7 +117,34 @@ const SCHEMA = `
     FOREIGN KEY (missionId, resultSeq) REFERENCES events(missionId, seq)
   ) STRICT;
   CREATE INDEX unresolved_operations ON operations (missionId, id) WHERE resultSeq IS NULL;
+  ${INFERENCE_SCHEMA}
 `;
+
+export interface InferenceBudgetLimits {
+  requestsPerMinute: number;
+  tokensPerMinute: number;
+  requestsPerDay: number;
+}
+
+export interface InferenceUsage {
+  providerAttempts: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}
+
+export interface InferenceAttempt {
+  id: string;
+  missionId: string;
+  createdAtMs: number;
+  reservedRequests: number;
+  reservedTokens: number;
+  status: 'reserved' | 'succeeded' | 'failed' | 'unknown';
+  reportedRequests: number | null;
+  reportedInputTokens: number | null;
+  reportedCachedInputTokens: number | null;
+  reportedOutputTokens: number | null;
+}
 
 function requireInput(valid: unknown): asserts valid {
   if (!valid) throw new Error('Invalid ledger input.');
@@ -197,7 +243,7 @@ function pageSize(limit: number): boolean {
 
 // The operator supplies a trusted path: ancestors must not permit untrusted replacement.
 // Reject path aliases and non-private files before letting SQLite open the database or sidecars.
-function privateFile(path: string): void {
+function privateFile(path: string, create = true): void {
   requireInput(text(path, 4096) && isAbsolute(path) && normalize(path) === path && !path.endsWith('/'));
   const parent = dirname(path);
   const dir = lstatSync(parent);
@@ -210,7 +256,7 @@ function privateFile(path: string): void {
     if (file && (!file.isFile() || file.uid !== uid || file.nlink !== 1 || (file.mode & 0o7077) !== 0)) {
       throw new Error('Ledger files must be private, regular, and operator-owned.');
     }
-    if (!file && !suffix) {
+    if (!file && !suffix && create) {
       try {
         closeSync(openSync(path, 'wx', 0o600));
       } catch (error) {
@@ -223,6 +269,28 @@ function privateFile(path: string): void {
   }
 }
 
+const brokerLeaseSuffix = '.baseline-lease';
+const reservedLeasePath = /\.baseline-lease(?:-wal|-shm|-journal)?(?![\s\S])/;
+
+/** Hold a separate SQLite writer lock for the broker lifetime, not a ledger transaction.
+ * Never unlink or replace the lease file (even when idle). Keep the containing
+ * directory and its ancestors operator-controlled, as for the ledger itself. */
+export function acquireBaselineBrokerLease(ledgerPath: string): () => void {
+  requireInput(!reservedLeasePath.test(ledgerPath));
+  privateFile(ledgerPath, false);
+  const path = ledgerPath + brokerLeaseSuffix;
+  privateFile(path);
+  const lease = new DatabaseSync(path);
+  try {
+    lease.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;');
+  } catch (cause) {
+    lease.close();
+    throw new Error('Cannot acquire exclusive baseline broker lease.', { cause });
+  }
+  // Close rolls back the empty transaction; process death releases the OS lock.
+  return () => lease.close();
+}
+
 // SQLite returns null-prototype rows; the STRICT schema defines their shape.
 function row<T>(data: object): T {
   return { ...data } as T;
@@ -232,6 +300,7 @@ export class LedgerStore {
   readonly #db: DatabaseSync;
 
   constructor(path: string) {
+    requireInput(!reservedLeasePath.test(path));
     privateFile(path);
     this.#db = new DatabaseSync(path);
     try {
@@ -239,6 +308,11 @@ export class LedgerStore {
       this.#transaction(() => {
         const version = this.#db.prepare('PRAGMA user_version').get()?.user_version;
         if (version === VERSION) return;
+        if (version === 1) {
+          this.#db.exec(INFERENCE_SCHEMA);
+          this.#db.exec(`PRAGMA user_version = ${VERSION}`);
+          return;
+        }
         if (version !== 0) throw new Error('Unsupported ledger schema version.');
         if (this.#db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
           throw new Error('Cannot migrate a non-empty unversioned ledger.');
@@ -352,6 +426,63 @@ export class LedgerStore {
       .all(missionId, afterId, limit).map(data => row<ExternalOperation>(data));
   }
 
+  /** Atomically reserve one provider request before dispatch. Reservation survives process death. */
+  reserveInferenceAttempt(missionId: string, id: string, reservedTokens: number,
+    limits: InferenceBudgetLimits, nowMs = Date.now(), reservedRequests = 1): void {
+    requireInput(matches(missionId, ID) && matches(id, ID) && safeCount(reservedTokens) && reservedTokens > 0 &&
+      Number.isSafeInteger(nowMs) && nowMs > 0 && Number.isInteger(reservedRequests) &&
+      reservedRequests >= 1 && reservedRequests <= 1000 && positiveLimit(limits?.requestsPerMinute) &&
+      positiveLimit(limits?.tokensPerMinute) && positiveLimit(limits?.requestsPerDay));
+    this.#transaction(() => {
+      const latest = this.#db.prepare('SELECT MAX(createdAtMs) AS latest FROM inference_attempts WHERE missionId = ?')
+        .get(missionId)?.latest as number | null | undefined;
+      // A backwards wall-clock jump cannot reopen a request window.
+      requireInput(latest === null || latest === undefined || nowMs >= latest);
+      const minuteRaw = this.#db.prepare(`SELECT COALESCE(SUM(CASE WHEN reportedRequests IS NULL THEN reservedRequests
+          WHEN reportedRequests > reservedRequests THEN reportedRequests ELSE reservedRequests END), 0) AS requests,
+        COALESCE(SUM(CASE WHEN reportedInputTokens IS NULL THEN reservedTokens
+          WHEN reportedInputTokens + reportedOutputTokens > reservedTokens
+          THEN reportedInputTokens + reportedOutputTokens ELSE reservedTokens END), 0) AS tokens
+        FROM inference_attempts WHERE missionId = ? AND createdAtMs > ?`).get(missionId, nowMs - 60_000);
+      const dayRaw = this.#db.prepare(`SELECT COALESCE(SUM(CASE WHEN reportedRequests IS NULL THEN reservedRequests
+          WHEN reportedRequests > reservedRequests THEN reportedRequests ELSE reservedRequests END), 0) AS requests FROM inference_attempts
+        WHERE missionId = ? AND createdAtMs > ?`).get(missionId, nowMs - 86_400_000);
+      requireInput(minuteRaw && dayRaw);
+      const minute = row<{ requests: number; tokens: number }>(minuteRaw);
+      const day = row<{ requests: number }>(dayRaw);
+      requireInput(minute.requests + reservedRequests <= limits.requestsPerMinute &&
+        day.requests + reservedRequests <= limits.requestsPerDay && minute.tokens + reservedTokens <= limits.tokensPerMinute);
+      this.#db.prepare(`INSERT INTO inference_attempts
+        (id, missionId, createdAtMs, reservedRequests, reservedTokens, status)
+        VALUES (?, ?, ?, ?, ?, 'reserved')`)
+        .run(id, missionId, nowMs, reservedRequests, reservedTokens);
+    });
+  }
+
+  /** Record provider usage independently; failed or ambiguous calls keep their reservation. */
+  settleInferenceAttempt(missionId: string, id: string, status: 'succeeded' | 'failed' | 'unknown',
+    usage?: InferenceUsage): void {
+    requireInput(matches(missionId, ID) && matches(id, ID) &&
+      (status === 'succeeded' || status === 'failed' || status === 'unknown') &&
+      (usage === undefined || (safeCount(usage.providerAttempts) && usage.providerAttempts > 0 &&
+        safeCount(usage.inputTokens) && safeCount(usage.cachedInputTokens) &&
+        safeCount(usage.outputTokens) && usage.cachedInputTokens <= usage.inputTokens)));
+    const changes = this.#db.prepare(`UPDATE inference_attempts SET status = ?, reportedRequests = ?, reportedInputTokens = ?,
+      reportedCachedInputTokens = ?, reportedOutputTokens = ?
+      WHERE missionId = ? AND id = ? AND status = 'reserved'`).run(status,
+      usage?.providerAttempts ?? null, usage?.inputTokens ?? null, usage?.cachedInputTokens ?? null,
+      usage?.outputTokens ?? null, missionId, id);
+    requireInput(changes.changes === 1);
+  }
+
+  listInferenceAttempts(missionId: string): InferenceAttempt[] {
+    requireInput(matches(missionId, ID));
+    return this.#db.prepare(`SELECT id, missionId, createdAtMs, reservedRequests, reservedTokens, status,
+      reportedRequests, reportedInputTokens, reportedCachedInputTokens, reportedOutputTokens
+      FROM inference_attempts WHERE missionId = ? ORDER BY createdAtMs, id`).all(missionId)
+      .map(data => row<InferenceAttempt>(data));
+  }
+
   #append(missionId: string, expectedSeq: number, kind: string, payload: string | null,
     checkpoint?: MissionCheckpoint): number {
     const seq = expectedSeq + 1;
@@ -377,4 +508,12 @@ export class LedgerStore {
       throw error;
     }
   }
+}
+
+function safeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function positiveLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 10_000_000;
 }

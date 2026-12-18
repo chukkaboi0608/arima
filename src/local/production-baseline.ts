@@ -1,10 +1,14 @@
 import { buildBaselineImage } from '../adapters/baseline-image.js';
-import type { BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
+import { baselineLifetimeOperation, type BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
+import {
+  cleanupBaselineOwnership, validateBaselineOwnershipDescriptor, type BaselineOwnershipDescriptor,
+} from '../adapters/baseline-ownership.js';
 import { runBaselinePytest, validateBaselinePytestTimeoutCap } from '../adapters/baseline-pytest-run.js';
-import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
+import { assertBaselineRecoveryCheckpoint, hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { preflightWithPins } from '../contracts/mission.js';
-import { LedgerStore, type MissionPins } from '../ledger/store.js';
+import { effectiveMissionIdentity } from '../contracts/mission-identity.js';
+import { acquireBaselineBrokerLease, LedgerStore, type Mission, type MissionPins } from '../ledger/store.js';
 import { runMissionBaseline } from '../mission-baseline.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 
@@ -44,14 +48,59 @@ async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, b
   return { proof, testsSkipped, image: stagedImage };
 }
 
-/** Trusted operator entry point. The staging workspace, local daemon, and ledger
- * location must be operator-controlled. A single operator must serialize live
- * broker and manual recovery activity on these resources; CAS does not lock the
- * Docker daemon. This entry point takes only fresh missions and never adopts or
- * replays unresolved ownership intents. The optional pytest attach cap is supplied
- * by this caller, not the mission. This is not called by the PREFLIGHT CLI. */
+const recoveryOrder = ['pytest', 'installer', 'image'] as const;
+const stageKeys = ['baseImageId', 'sourceTreeDigest', 'sourceArchiveSha256', 'wheelManifestDigest', 'wheelArchiveSha256'] as const;
+
+async function reconcileBaseline(store: LedgerStore, pins: MissionPins, mission: Mission, signal?: AbortSignal) {
+  if (!(Date.parse(pins.deadlineUtc) > Date.now())) throw new Error('Mission deadline has expired.');
+  assertBaselineRecoveryCheckpoint(store, pins, mission);
+  const operations = store.listUnresolved(pins.id, '', recoveryOrder.length + 1);
+  const batch = new Map<BaselineOwnershipDescriptor['kind'], { id: string; descriptor: BaselineOwnershipDescriptor }>();
+  const invalidBatch = () => new Error('Inconsistent unresolved baseline operations.');
+  if (operations.length > recoveryOrder.length) throw invalidBatch();
+  for (const operation of operations) {
+    const descriptor = validateBaselineOwnershipDescriptor(store.getIntentDescriptor(pins.id, operation.id));
+    const expected = baselineLifetimeOperation(descriptor);
+    if (operation.kind !== expected.kind || operation.id !== expected.id || batch.has(descriptor.kind)) throw invalidBatch();
+    batch.set(descriptor.kind, { id: operation.id, descriptor });
+  }
+  const [first] = batch.values();
+  if (first && [...batch.values()].some(({ descriptor }) => stageKeys.some(key => descriptor[key] !== first.descriptor[key]))) {
+    throw invalidBatch();
+  }
+  const installer = batch.get('installer'), image = batch.get('image'), pytest = batch.get('pytest')?.descriptor;
+  if (installer && image && installer.descriptor.owner !== image.descriptor.owner) throw invalidBatch();
+
+  let seq = mission.seq;
+  const unresolvedOperationIds: string[] = [];
+  for (const kind of recoveryOrder) {
+    const entry = batch.get(kind);
+    if (!entry) continue;
+    signal?.throwIfAborted();
+    const result = await cleanupBaselineOwnership(entry.descriptor, {
+      oneShotRecovery: true,
+      ...(kind === 'image' && pytest?.kind === 'pytest' ? { verifiedId: pytest.imageId } : {}),
+    });
+    if (result.status === 'removed') seq = store.recordResult(pins.id, seq, entry.id, result.id);
+    else unresolvedOperationIds.push(entry.id);
+  }
+  signal?.throwIfAborted();
+  return { missionId: pins.id, state: 'PREFLIGHT' as const,
+    outcome: unresolvedOperationIds.length ? 'unresolved' as const : 'reconciled' as const, unresolvedOperationIds };
+}
+
+/** Trusted operator entry point, not called by the PREFLIGHT CLI. Both branches
+ * hold the per-ledger broker lease. The operator still controls staging, the
+ * ledger directory, and the daemon, and serializes any external/manual writers.
+ * A restart only cleans up; it never resumes the workflow or replays a dispatch.
+ * The optional pytest attach cap is supplied by this caller, not the mission.
+ * Opt in to the effective identity for new supervised-worker missions and use
+ * the same option for recovery. Legacy missions can still recover with raw pins
+ * but cannot be upgraded in place to dispatch a worker. */
 export async function runProductionBaseline(workspace: string, configPath: string, approvalPath: string,
-  ledgerPath: string, missionId: string, signal?: AbortSignal, pytestTimeoutCapMs?: number) {
+  ledgerPath: string, missionId: string, signal?: AbortSignal, pytestTimeoutCapMs?: number,
+  identity?: 'effective-inference-v1') {
+  if (identity !== undefined && identity !== 'effective-inference-v1') throw new Error('Unsupported mission identity.');
   validateBaselinePytestTimeoutCap(pytestTimeoutCapMs);
   signal?.throwIfAborted();
   const { config, configSha256, checkout } = preflightWithPins(configPath, approvalPath, Date.now());
@@ -59,8 +108,17 @@ export async function runProductionBaseline(workspace: string, configPath: strin
   verifyPinnedCommit(targetRoot, checkout, baselineSha);
   signal?.throwIfAborted();
 
-  const approved = Object.freeze({ configSha256, baselineSha, deadlineUtc });
+  const approved = Object.freeze({ configSha256: identity === 'effective-inference-v1' ?
+    effectiveMissionIdentity(configSha256, config).configSha256 : configSha256, baselineSha, deadlineUtc });
   const pins = Object.freeze({ id: missionId, ...approved });
+  const release = acquireBaselineBrokerLease(ledgerPath);
+  return withBaselineCleanup(() => runLeasedBaseline(workspace, ledgerPath, pins, approved, signal, pytestTimeoutCapMs),
+    release, 'Production baseline and broker lease release failed.');
+}
+
+async function runLeasedBaseline(workspace: string, ledgerPath: string, pins: Readonly<MissionPins>,
+  approved: Readonly<Omit<MissionPins, 'id'>>, signal?: AbortSignal, pytestTimeoutCapMs?: number) {
+  const { id: missionId, configSha256, baselineSha, deadlineUtc } = pins;
   const store = new LedgerStore(ledgerPath);
   return withBaselineCleanup(async () => {
     const mission = store.getMission(missionId);
@@ -68,6 +126,7 @@ export async function runProductionBaseline(workspace: string, configPath: strin
     else {
       if (mission.configSha256 !== configSha256 || mission.baselineSha !== baselineSha ||
           mission.deadlineUtc !== deadlineUtc) throw new Error('Mission pins do not match the ledger.');
+      if (mission.state === 'PREFLIGHT') return reconcileBaseline(store, pins, mission, signal);
       if (mission.state !== 'CREATED' || mission.seq !== 0 || mission.checkpoint !== null) {
         throw new Error('A fresh mission is required for M1 baseline orchestration.');
       }

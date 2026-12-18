@@ -8,7 +8,7 @@ import type { execBaselineDocker, BaselineDockerExecResult } from '../src/adapte
 import { BASELINE_PYTHON_IMAGE } from '../src/adapters/baseline-install.js';
 import { runMissionWorkflow } from '../src/adapters/omega.js';
 import type { preflightWithPins } from '../src/contracts/mission.js';
-import { intentDescriptorSha256, LedgerStore } from '../src/ledger/store.js';
+import { acquireBaselineBrokerLease, intentDescriptorSha256, LedgerStore } from '../src/ledger/store.js';
 import type { verifyPinnedCommit } from '../src/local/git-baseline.js';
 import type { runProductionBaseline } from '../src/local/production-baseline.js';
 import { APPROVED_BASELINE_TREE } from '../src/local/snapshot-baseline.js';
@@ -37,6 +37,7 @@ async function loadEntryPoint() {
   const productionUrl = isolated('local/production-baseline');
   const imageUrl = isolated('adapters/baseline-image');
   const pytestUrl = isolated('adapters/baseline-pytest-run');
+  const ownershipUrl = isolated('adapters/baseline-ownership');
   const names = ['preflightWithPins', 'verifyPinnedCommit', 'execBaselineDocker'] as const;
   const data = (source: string) => 'data:text/javascript,' + encodeURIComponent(source);
   const stubUrl = data('export const stubs = {};\n' + names.map(name =>
@@ -44,6 +45,7 @@ async function loadEntryPoint() {
   const productionModules = new Map([
     ['../contracts/mission.js', stubUrl], ['./git-baseline.js', stubUrl],
     ['../adapters/baseline-image.js', imageUrl], ['../adapters/baseline-pytest-run.js', pytestUrl],
+    ['../adapters/baseline-ownership.js', ownershipUrl],
   ]);
   const imageModules = new Map([
     ['../local/snapshot-baseline.js', data(`export const captureApprovedSnapshot = () => ({ treeDigest: ${JSON.stringify(stage.sourceTreeDigest)} });`)],
@@ -56,7 +58,7 @@ async function loadEntryPoint() {
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       const parent = context.parentURL;
-      if ((parent === imageUrl || parent === pytestUrl) && specifier === './baseline-docker-exec.js') {
+      if ((parent === imageUrl || parent === pytestUrl || parent === ownershipUrl) && specifier === './baseline-docker-exec.js') {
         return { url: stubUrl, shortCircuit: true };
       }
       const target = (parent === productionUrl ? productionModules : parent === imageUrl ? imageModules : undefined)?.get(specifier);
@@ -194,21 +196,27 @@ type Entry = Awaited<ReturnType<typeof loadEntryPoint>>;
 type Failures = { runError?: Error; imageError?: Error; closeError?: Error; cancel?: Error;
   ambiguous?: Kind; dispatchError?: Error; linger?: boolean; intentError?: Error };
 
-async function exercise(t: TestContext, entry: Entry, failures: Failures, checkError: (error: unknown) => void) {
+function productionFixture(t: TestContext, entry: Entry, failures: Failures) {
   const dir = mkdtempSync(fileURLToPath(new URL('./.production-baseline-', import.meta.url)));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ledger = join(dir, 'ledger.sqlite');
   const controller = new AbortController();
   const calls: string[] = [];
-  const observer = new LedgerStore(ledger);
-  const { runError, imageError, closeError, cancel, ambiguous, linger, intentError } = failures;
-  const rejectedIntent = intentError && t.mock.method(LedgerStore.prototype, 'recordIntent', () => { throw intentError; });
-  const config = {
+  let observer: LedgerStore | undefined;
+  function closeObserver() {
+    const open = observer;
+    observer = undefined;
+    open?.close();
+  }
+  t.after(() => {
+    try { closeObserver(); } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  const store = observer = new LedgerStore(ledger);
+  const config: ReturnType<typeof preflightWithPins>['config'] = {
     schemaVersion: 1, repository: 'pytransitions/transitions', baselineSha: pins.baselineSha, targetRoot: dir,
     publicContractPaths: ['tests'], allowedPaths: ['transitions'], testProfile: 'pytest', deadlineUtc: pins.deadlineUtc,
     requestLimit: 1, concurrency: 1, paidInr: 0, publish: false, sonarRegion: 'US', sonarProjectKey: 'fixture',
     sonarOrganization: 'fixture',
-  } as const;
+  };
   const checkout = { dev: 1n, ino: 1n };
   const configPath = join(dir, 'config.json');
   const approvalPath = join(dir, 'approval.json');
@@ -220,9 +228,17 @@ async function exercise(t: TestContext, entry: Entry, failures: Failures, checkE
     verifyPinnedCommit(root, identity, sha) {
       assert.deepEqual([root, identity, sha], [dir, checkout, pins.baselineSha]);
     },
-    execBaselineDocker: fakeDocker(calls, controller, observer, failures),
+    execBaselineDocker: fakeDocker(calls, controller, store, failures),
   };
   Object.assign(entry.stubs, stubs);
+  return { ledger, store, calls, closeObserver,
+    run: () => entry.runProductionBaseline(dir, configPath, approvalPath, ledger, pins.id, controller.signal) };
+}
+
+async function exercise(t: TestContext, entry: Entry, failures: Failures, checkError: (error: unknown) => void) {
+  const { ledger, calls, closeObserver, run } = productionFixture(t, entry, failures);
+  const { runError, imageError, closeError, cancel, ambiguous, linger, intentError } = failures;
+  const rejectedIntent = intentError && t.mock.method(LedgerStore.prototype, 'recordIntent', () => { throw intentError; });
   const close = LedgerStore.prototype.close;
   let stateAtClose: string | undefined;
   const mockedClose = t.mock.method(LedgerStore.prototype, 'close', function (this: LedgerStore) {
@@ -232,12 +248,11 @@ async function exercise(t: TestContext, entry: Entry, failures: Failures, checkE
     if (closeError) throw closeError;
   });
   try {
-    await assert.rejects(entry.runProductionBaseline(dir, configPath, approvalPath, ledger, pins.id, controller.signal),
-      (error: unknown) => { checkError(error); return true; });
+    await assert.rejects(run(), (error: unknown) => { checkError(error); return true; });
   } finally {
     mockedClose.mock.restore();
     rejectedIntent?.mock.restore();
-    observer.close();
+    closeObserver();
   }
   const completedImage = !intentError && ambiguous !== 'installer' && ambiguous !== 'image';
   const expectedCalls = intentError ? [] : ['create installer'];
@@ -313,6 +328,44 @@ async function exercise(t: TestContext, entry: Entry, failures: Failures, checkE
   }
 }
 
+function traceRestart(entry: Entry) {
+  const transport = entry.stubs.execBaselineDocker;
+  const calls: [string, ...string[]][] = [];
+  entry.stubs.execBaselineDocker = async (command, args, options) => {
+    calls.push([command, ...args]);
+    assert.equal(options.signal, undefined);
+    assert.ok(command === 'inspect' || command === 'rm' || command === 'image', `Unexpected restart command: ${command}`);
+    return transport(command, args, options);
+  };
+  return calls;
+}
+
+function pendingIntent(store: LedgerStore, kind: Kind) {
+  const row = store.listUnresolved(pins.id).find(operation => operation.kind === `baseline.${kind}`);
+  assert.ok(row);
+  const descriptor = store.getIntentDescriptor(pins.id, row.id);
+  assert.ok(typeof descriptor?.owner === 'string');
+  return { id: row.id, owner: descriptor.owner };
+}
+
+function restartState(store: LedgerStore) {
+  const mission = store.getMission(pins.id);
+  assert.equal(mission?.state, 'PREFLIGHT');
+  assert.ok(mission?.checkpoint);
+  return { mission, events: store.listEvents(pins.id), pending: store.listUnresolved(pins.id) };
+}
+
+async function fixtureWithPendingResources(t: TestContext, entry: Entry) {
+  // Keep both exact targets present after the first broker closes. This produces
+  // a real Omega checkpoint and real descriptor-backed operations in SQLite.
+  const failures: Failures = { linger: true, imageError: new Error('image removal failure') };
+  const fixture = productionFixture(t, entry, failures);
+  await assert.rejects(fixture.run(), { name: 'AggregateError', message: 'Baseline pytest and image cleanup failed.' });
+  delete failures.linger;
+  delete failures.imageError;
+  return fixture;
+}
+
 function assertOrderedErrors(error: unknown, message: string, primary: Error, cleanup: Error) {
   assert.ok(error instanceof AggregateError);
   assert.equal(error.message, message);
@@ -367,5 +420,88 @@ test('production baseline cleanup', async t => {
     const closeError = new Error('ledger close failure');
     await exercise(t, entry, { runError, closeError }, error =>
       assertOrderedErrors(error, 'Production baseline and ledger close failed.', runError, closeError));
+  });
+
+  await t.test('PREFLIGHT restart requires the lease and reconciles exact owned targets once', async t => {
+    const { ledger, store, run } = await fixtureWithPendingResources(t, entry);
+    const before = restartState(store);
+    assert.equal(before.pending.length, 2);
+    const pytest = pendingIntent(store, 'pytest');
+    const image = pendingIntent(store, 'image');
+    const name = `arima-baseline-pytest-${pytest.owner}`;
+    const tag = `arima-baseline:${image.owner}`;
+    const calls = traceRestart(entry);
+
+    const release = acquireBaselineBrokerLease(ledger);
+    try {
+      await assert.rejects(run(), /Cannot acquire exclusive baseline broker lease/);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(restartState(store), before);
+    } finally {
+      release();
+    }
+
+    const reconciled = { missionId: pins.id, state: 'PREFLIGHT', outcome: 'reconciled', unresolvedOperationIds: [] };
+    assert.deepEqual(await run(), reconciled);
+    assert.deepEqual(calls, [
+      ['inspect', '--type=container', '--format={{json .}}', name],
+      ['rm', '--force', containerId],
+      ['inspect', '--type=container', '--format={{json .}}', containerId],
+      ['inspect', '--type=container', '--format={{json .}}', name],
+      ['inspect', '--type=image', '--format={{json .}}', tag],
+      ['inspect', '--type=image', '--format={{json .}}', BASELINE_PYTHON_IMAGE],
+      ['image', 'rm', tag],
+      ['inspect', '--type=image', '--format={{json .}}', tag],
+    ]);
+    const after = restartState(store);
+    assert.deepEqual(after.mission, { ...before.mission, seq: before.mission.seq + 2 });
+    assert.deepEqual(after.pending, []);
+    assert.deepEqual(after.events.slice(0, before.events.length), before.events);
+    assert.deepEqual(after.events.slice(before.events.length).map(({ seq, kind, payload }) => ({ seq, kind, payload })), [
+      { seq: before.mission.seq + 1, kind: 'operation-result', payload: JSON.stringify({ id: pytest.id, remoteId: containerId }) },
+      { seq: before.mission.seq + 2, kind: 'operation-result', payload: JSON.stringify({ id: image.id, remoteId: imageId }) },
+    ]);
+
+    calls.length = 0;
+    assert.deepEqual(await run(), reconciled);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(restartState(store), after);
+  });
+
+  await t.test('PREFLIGHT restart rejects the whole batch before inspecting valid targets', async t => {
+    const { store, run } = await fixtureWithPendingResources(t, entry);
+    const { mission, pending } = restartState(store);
+    assert.equal(pending.length, 2);
+    // The store accepts and binds this JSON, but recovery must reject its shape.
+    // Sort it after both valid intents to catch cleanup while validating the batch.
+    const invalid = { id: 'zz-malformed', kind: 'baseline.installer' };
+    const descriptor = { kind: 'installer', ...stage }; // Missing owner.
+    store.recordIntent(pins.id, mission.seq,
+      { ...invalid, requestSha256: intentDescriptorSha256(pins.id, invalid, descriptor) }, descriptor);
+    const before = restartState(store);
+    assert.equal(before.pending.at(-1)?.id, invalid.id);
+    const calls = traceRestart(entry);
+
+    await assert.rejects(run(), /Baseline ownership: invalid descriptor/);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(restartState(store), before);
+  });
+
+  await t.test('PREFLIGHT restart leaves an exact miss unresolved without writing a result', async t => {
+    const dispatchError = new Error('lost pytest create response');
+    const { store, run } = productionFixture(t, entry, { ambiguous: 'pytest', dispatchError });
+    await assert.rejects(run(), error => error === dispatchError);
+    const before = restartState(store);
+    assert.equal(before.pending.length, 1);
+    const pytest = pendingIntent(store, 'pytest');
+    const calls = traceRestart(entry);
+
+    assert.deepEqual(await run(), {
+      missionId: pins.id, state: 'PREFLIGHT', outcome: 'unresolved', unresolvedOperationIds: [pytest.id],
+    });
+    assert.deepEqual(calls, [
+      ['inspect', '--type=container', '--format={{json .}}', `arima-baseline-pytest-${pytest.owner}`],
+    ]);
+    assert.deepEqual(restartState(store), before);
   });
 });

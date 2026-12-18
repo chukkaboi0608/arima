@@ -38,6 +38,9 @@ export interface BaselineOwnershipCleanupOptions {
   /** Independently established before this call: no pending dispatch can still create this resource.
    * CLI cancellation, timeout and restart do not establish this. */
   readonly quiescent?: boolean;
+  /** Exclusive restart broker only: a fully verified match proves the unique,
+   * durable one-shot dispatch landed. This conveys no evidence on an initial miss. */
+  readonly oneShotRecovery?: boolean;
   readonly transport?: BaselineOwnershipTransport;
 }
 
@@ -150,9 +153,11 @@ Promise<BaselineOwnershipCleanupResult> {
   const type = kind === 'image' ? 'image' : 'container';
   const ref = kind === 'image' ? `arima-baseline:${owner}` : `arima-baseline-${kind}-${owner}`;
   const idPattern = type === 'image' ? imageIdPattern : digestPattern;
-  const { verifiedId, quiescent = false, transport = execBaselineDocker } = options;
+  const { verifiedId, quiescent = false, oneShotRecovery = false, transport = execBaselineDocker } = options;
   if ((verifiedId !== undefined && (!matches(verifiedId, idPattern) || verifiedId === baseImageId)) ||
-      typeof quiescent !== 'boolean' || typeof transport !== 'function') reject('invalid cleanup options');
+      typeof quiescent !== 'boolean' || typeof oneShotRecovery !== 'boolean' || typeof transport !== 'function') {
+    reject('invalid cleanup options');
+  }
 
   const expectedLabels = Object.entries(provenance).map(([key, label]) =>
     [`arima.baseline.${label}`, expected[key as keyof StageProvenance]] as const);
@@ -211,5 +216,5 @@ Promise<BaselineOwnershipCleanupResult> {
   if ((type === 'container' && await inspect(type, id)) || await inspect(type, ref)) {
     reject('absence not verified after remove');
   }
-  return quiescent ? { status: 'removed', id } : { status: 'unresolved' };
+  return quiescent || oneShotRecovery ? { status: 'removed', id } : { status: 'unresolved' };
 }

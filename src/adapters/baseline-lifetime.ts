@@ -8,12 +8,16 @@ import type { BaselineJournal } from './omega.js';
 
 export type BaselineJournalBinding = Readonly<{ missionId: string; journal: BaselineJournal }>;
 
+export function baselineLifetimeOperation({ kind, owner }: BaselineOwnershipDescriptor) {
+  return { id: `baseline-${kind}-${owner}`, kind: `baseline.${kind}` };
+}
+
 /** One lifetime, never replayed. The operator must serialize writers of its daemon name/tag. */
 export function baselineLifetime(value: BaselineOwnershipDescriptor, transport: BaselineOwnershipTransport,
   binding?: BaselineJournalBinding) {
   const descriptor = validateBaselineOwnershipDescriptor(value);
   const { kind, owner } = descriptor;
-  const operation = { id: `baseline-${kind}-${owner}`, kind: `baseline.${kind}` };
+  const operation = baselineLifetimeOperation(descriptor);
   let attempted = false, acknowledged = false, cleaned = false;
 
   return {

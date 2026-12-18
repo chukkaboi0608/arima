@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
-import type { LedgerStore, MissionPins, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
+import type { LedgerStore, Mission, MissionPins, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
 import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
 
 const states = ['CREATED', 'PREFLIGHT', 'BASELINED'] as const;
@@ -151,7 +151,7 @@ function digest(pins: MissionPins, workflowRunId: string, checkpoint: unknown, r
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-function restore(text: string, pins: MissionPins, stage: number, requireBaselineProof: boolean,
+function restore(text: string, pins: MissionPins, expectedStage: number | 'preflight-history', requireBaselineProof: boolean,
   requireProductionProof: boolean): SavedCheckpoint {
   let value: unknown;
   try {
@@ -164,6 +164,8 @@ function restore(text: string, pins: MissionPins, stage: number, requireBaseline
     invalidCheckpoint();
   }
   const { workflowRunId, resumedFromRunId, checkpoint, checksum, baselineProof: storedProof } = envelope;
+  const stage = checkpointStage(checkpoint);
+  if (expectedStage === 'preflight-history' ? stage > 1 : stage !== expectedStage) invalidCheckpoint();
   let baselineProof: BaselineProof | undefined;
   if (storedProof !== undefined) {
     if (stage !== 2) invalidCheckpoint();
@@ -178,10 +180,73 @@ function restore(text: string, pins: MissionPins, stage: number, requireBaseline
   }
   if (!validRunId(workflowRunId) ||
       (resumedFromRunId !== undefined && (!validRunId(resumedFromRunId) || resumedFromRunId === workflowRunId)) ||
-      checkpointStage(checkpoint) !== stage ||
       checksum !== digest(pins, workflowRunId, checkpoint, resumedFromRunId, baselineProof)) invalidCheckpoint();
   // The SDK validates the graph against its own fingerprint when resuming.
   return { workflowRunId, checkpoint: checkpoint as AgentWorkflowCheckpoint, baselineProof };
+}
+
+/** Validate the bounded M1 checkpoint history without resuming the SDK. A
+ * PREFLIGHT recovery must not accept a completed checkpoint or any prior proof. */
+export function assertBaselineRecoveryCheckpoint(store: LedgerStore, pins: MissionPins,
+  mission: Pick<Mission, 'seq' | 'checkpoint'>): void {
+  // Bound validation; a one-shot M1 run has input/preflight checkpoints and
+  // at most three intent/result pairs before the baseline proof.
+  const events = store.listEvents(pins.id, 0, 16);
+  if (mission.checkpoint === null || events.length !== mission.seq || events.some((event, i) => event.seq !== i + 1)) {
+    invalidCheckpoint();
+  }
+  const checkpoints = events.filter(event => event.kind === checkpointEvent);
+  if (checkpoints.at(-1)?.payload !== mission.checkpoint) invalidCheckpoint();
+  for (const { payload } of checkpoints) {
+    if (payload === null) invalidCheckpoint();
+    restore(payload, pins, payload === mission.checkpoint ? 1 : 'preflight-history', true, true);
+  }
+}
+
+/** Gate M1 worker dispatch on the same validated production baseline used by the runtime. */
+export function assertM1WorkerMission(store: LedgerStore, pins: MissionPins): void {
+  const mission = store.getMission(pins.id);
+  if (!mission || mission.configSha256 !== pins.configSha256 || mission.baselineSha !== pins.baselineSha ||
+      mission.deadlineUtc !== pins.deadlineUtc) throw new Error('Mission pins do not match the ledger.');
+  if (!(Date.parse(pins.deadlineUtc) > Date.now())) throw new Error('Mission deadline has expired.');
+  if (mission.state !== 'BASELINED' || !mission.checkpoint || store.listUnresolved(pins.id, '', 1).length) {
+    throw new Error('A completed production baseline is required for M1 worker dispatch.');
+  }
+  restore(mission.checkpoint, pins, 2, true, true);
+}
+
+/** Execute one trusted worker callback in Omega, without sending prompts or captures through the SDK. */
+export async function runSupervisedM1Worker<T>(execute: (runId: string) => Promise<T>): Promise<T> {
+  let runId: string | undefined;
+  let invalidRun = false;
+  let started = false;
+  let completed: { value: T } | undefined;
+  let failure: { error: unknown } | undefined;
+  const workflow = defineWorkflow({ id: 'm1-sonar-worker', name: 'M1 Sonar worker', steps: [
+    toolStep('dispatch', tool({ name: 'dispatch', description: 'Run the supervised read-only Sonar worker.',
+      execute: async () => {
+        if (invalidRun || started || !runId) throw new Error('Invalid Omega worker dispatch.');
+        started = true;
+        try { completed = { value: await execute(runId) }; }
+        catch (error) { failure = { error }; throw error; }
+        return { ok: true };
+      },
+    }), { arguments: {}, failOnError: true }),
+  ] });
+  const result = await createOmega().runWorkflow(workflow, 'm1-sonar-worker', {
+    maxSupersteps: 4, nodeCache: false,
+    onEvent: async event => {
+      if (event.kind !== checkpointEvent) return;
+      const id = event.workflowRunId;
+      if (!validRunId(id) || (runId !== undefined && runId !== id)) invalidRun = true;
+      else runId = id;
+    },
+  }).catch(() => { throw failure?.error ?? new Error('Omega worker workflow did not succeed.'); });
+  if (failure) throw failure.error;
+  if (invalidRun || !completed || result.status !== 'succeeded' || result.id !== runId) {
+    throw new Error('Omega worker workflow did not succeed.');
+  }
+  return completed.value;
 }
 
 /** Execute local, trusted mission steps. Each invocation creates a fresh SDK app. */

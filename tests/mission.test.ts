@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, syml
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { preflight, preflightWithPins, type MissionConfig } from '../src/contracts/mission.js';
+import { DEFAULT_RUNTIME_INFERENCE, preflight, preflightWithPins, runtimeInferenceConfig, type MissionConfig } from '../src/contracts/mission.js';
 
 const now = Date.parse('2030-01-01T00:00:00Z');
 const linux = { skip: process.platform !== 'linux' };
@@ -53,6 +53,38 @@ test('preflights an authorized configuration without inspecting the checkout', l
   assert.deepEqual(approved.config, config);
   assert.equal(approved.configSha256, createHash('sha256').update(raw).digest('hex'));
   assert.throws(() => preflightWithPins(configPath, approvalPath, now), failure);
+});
+
+test('defaults inference to Gemini Flash-Lite and accepts an explicit provider-agnostic route', linux, t => {
+  const { config, configPath, approvalPath, sign } = fixture(t);
+  assert.deepEqual(runtimeInferenceConfig(config), DEFAULT_RUNTIME_INFERENCE);
+  assert.deepEqual(DEFAULT_RUNTIME_INFERENCE, {
+    providerProfile: 'google', baseModel: 'gemini-3.5-flash-lite',
+    requestsPerMinute: 15, tokensPerMinute: 250_000, requestsPerDay: 500,
+  });
+  const custom = { providerProfile: 'openai', baseModel: 'gpt-4.1-mini', requestsPerMinute: 4,
+    tokensPerMinute: 12_000, requestsPerDay: 80 };
+  sign(JSON.stringify({ ...config, inference: custom }));
+  const parsed = preflight(configPath, approvalPath, now);
+  assert.deepEqual(parsed.inference, custom);
+  assert.deepEqual(runtimeInferenceConfig(parsed), custom);
+  sign(JSON.stringify({ ...config, inference: { providerProfile: 'anthropic', baseModel: 'claude-sonnet-4' } }));
+  assert.equal(runtimeInferenceConfig(preflight(configPath, approvalPath, now)).requestsPerMinute, 15);
+});
+
+test('rejects invalid inference budgets, route values, unknown keys and duplicate nested keys', linux, t => {
+  const { config, configPath, approvalPath, sign, rejects } = fixture(t);
+  for (const inference of [
+    { providerProfile: 'Google' }, { providerProfile: 'other' },
+    { providerProfile: 'google', baseModel: '' }, { requestsPerMinute: 0 },
+    { tokensPerMinute: 1.5 }, { requestsPerDay: 10_000_001 }, { extra: true },
+  ]) {
+    sign(JSON.stringify({ ...config, inference }));
+    rejects();
+  }
+  const duplicate = `${JSON.stringify(config).slice(0, -1)},"inference":{"providerProfile":"google","providerProfile":"openai","baseModel":"x"}}`;
+  sign(duplicate);
+  rejects();
 });
 
 test('rejects deviations from the mission policy even when the bytes are approved', linux, t => {

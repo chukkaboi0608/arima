@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runPreflight } from '../src/cli/preflight.js';
+import { runM1Cli } from '../src/cli/run-m1.js';
 import type { MissionConfig } from '../src/contracts/mission.js';
 
 const cli = fileURLToPath(new URL('../src/cli/index.js', import.meta.url));
@@ -31,6 +32,12 @@ test('--help prints usage', () => {
   assert.match(result.stdout, /Usage: arima/);
   assert.match(result.stdout, /--version/);
   assert.equal(result.stderr, '');
+});
+
+test('run-m1 CLI rejects missing, duplicate and unsupported options before dispatch', async () => {
+  await assert.rejects(() => runM1Cli([]), /Invalid run-m1 arguments/);
+  await assert.rejects(() => runM1Cli(Array.from({ length: 22 }, (_, i) => i % 2 ? '/tmp/value' : '--config')),
+    /Invalid run-m1 arguments/);
 });
 
 test('an invalid command fails with a generic error', () => {

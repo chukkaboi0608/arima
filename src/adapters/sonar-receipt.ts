@@ -1,7 +1,7 @@
-const sonarTools = {
+export const sonarTools = Object.freeze({
   get_project_quality_gate_status: 'mcp__sonarqube_ci__get_project_quality_gate_status',
   search_sonar_issues_in_projects: 'mcp__sonarqube_ci__search_sonar_issues_in_projects',
-} as const;
+} as const);
 
 export type SonarOperation = keyof typeof sonarTools;
 
@@ -18,6 +18,14 @@ export interface SonarReceipt {
     coveredEstimate: number;
   };
   monetarySpend: 'unknown';
+}
+
+const searchOutput = new WeakMap<SonarReceipt, string>();
+
+/** Only the paired, validated search completion can supply content. Keep it
+ * out of the serializable M1 receipt and never use model final text. */
+export function validatedSonarSearchText(receipt: SonarReceipt): string {
+  return searchOutput.get(receipt) ?? reject();
 }
 
 const maxBytes = 1024 * 1024;
@@ -77,6 +85,12 @@ function readObject(json: string): JsonObject {
   }
 }
 
+/** Parse one bounded, duplicate-key-free JSON wire object for trusted adapters. */
+export function readSonarWireObject(json: string): JsonObject {
+  if (typeof json !== 'string' || Buffer.byteLength(json, 'utf8') > maxBytes) reject();
+  return readObject(json);
+}
+
 function boundedJson(value: unknown): value is string {
   return typeof value === 'string' && value.length <= maxBytes && Buffer.byteLength(value, 'utf8') <= maxBytes;
 }
@@ -110,6 +124,7 @@ export function validateSonarReceipt(
   const sessionId = id(headerData.session_id);
   let startedCallId: string | undefined;
   let receiptSha256: string | undefined;
+  let outputText: string | undefined;
 
   for (let i = 1; i < lines.length - 1; i++) {
     const event = readObject(lines[i]);
@@ -133,6 +148,7 @@ export function validateSonarReceipt(
         if (Object.keys(receipt).length !== 1 || typeof digest !== 'string' || digest.length !== 64 ||
           /[^a-fA-F0-9]/u.test(digest)) reject();
         receiptSha256 = digest;
+        outputText = content.text;
         break;
       }
       case 'accepted':
@@ -151,6 +167,15 @@ export function validateSonarReceipt(
 
   const last = readObject(lines[lines.length - 1]);
   if (last.type !== 'run_outcome' || object(object(last.data).outcome).status !== 'completed') reject();
+  const result = completedAggregate(aggregateResultJson, sessionId, 1);
+  const safeUsage = readUsage(result);
+  if (safeUsage.providerAttempts > 4) reject();
+  const receipt: SonarReceipt = { toolName, runId, sessionId, receiptSha256, usage: safeUsage, monetarySpend: 'unknown' };
+  if (operation === 'search_sonar_issues_in_projects' && outputText !== undefined) searchOutput.set(receipt, outputText);
+  return receipt;
+}
+
+function completedAggregate(aggregateResultJson: string, sessionId: string, toolCount: number): JsonObject {
   const result = readObject(aggregateResultJson);
   if (result.session_id !== sessionId || result.schema_version !== 1 ||
     object(result.outcome).status !== 'completed' || result.exit_code !== 0 ||
@@ -159,7 +184,11 @@ export function validateSonarReceipt(
   const permissions = object(result.permissions);
   if (permissions.mode !== 'fail-on-ask' || permissions.auto_approved !== 0 || permissions.denied !== 0) reject();
   const tools = object(result.tools);
-  if (tools.calls !== 1 || tools.successes !== 1 || tools.errors !== 0 || tools.denials !== 0) reject();
+  if (tools.calls !== toolCount || tools.successes !== toolCount || tools.errors !== 0 || tools.denials !== 0) reject();
+  return result;
+}
+
+function readUsage(result: JsonObject): SonarReceipt['usage'] {
   const usage = object(object(result.usage).turn);
   const safeUsage = {
     inputTokens: count(usage.input_tokens),
@@ -168,7 +197,47 @@ export function validateSonarReceipt(
     providerAttempts: count(usage.provider_request_attempts),
     coveredEstimate: count(usage.subscription_covered_usd_micros),
   };
-  if (safeUsage.cachedInputTokens > safeUsage.inputTokens ||
-    safeUsage.providerAttempts < 1 || safeUsage.providerAttempts > 4) reject();
-  return { toolName, runId, sessionId, receiptSha256, usage: safeUsage, monetarySpend: 'unknown' };
+  if (safeUsage.cachedInputTokens > safeUsage.inputTokens || safeUsage.providerAttempts < 1) reject();
+  return safeUsage;
+}
+
+/** Validate the paired, tool-free Gemini resume. The acknowledgement cannot
+ * substitute for the independently validated stage-one Sonar receipt. */
+export function validateSonarSchemaResume(jsonl: string, aggregate: string, expectedSession: string) {
+  if (!boundedJson(jsonl) || !boundedJson(aggregate)) reject();
+  const lines = jsonl.split('\n', maxEvents + 2);
+  if (lines.at(-1) === '') lines.pop();
+  if (lines.length < 2 || lines.length > maxEvents) reject();
+  const header = readObject(lines[0]);
+  const data = object(header.data);
+  if (header.type !== 'stream_header' || data.schema_version !== 1 || data.session_id !== expectedSession) reject();
+  for (const line of lines.slice(1, -1)) {
+    switch (readObject(line).type) {
+      case 'accepted': case 'completed': case 'effective_restrictions': case 'pricing_status':
+      case 'session_usage': case 'started': case 'text_delta': break;
+      default: reject();
+    }
+  }
+  const last = readObject(lines[lines.length - 1]);
+  if (last.type !== 'run_outcome' || object(object(last.data).outcome).status !== 'completed') reject();
+  const result = completedAggregate(aggregate, expectedSession, 0);
+  const restrictions = object(result.effective_restrictions);
+  const patterns = restrictions.deny_patterns;
+  if (!Array.isArray(patterns) || patterns.length !== 1 || patterns[0] !== '*' ||
+      restrictions.max_model_requests !== 1 || restrictions.no_subagents !== true ||
+      restrictions.no_memory_auto_save !== true) reject();
+  return { usage: readUsage(result), acknowledgement: sonarAcknowledgement(result) };
+}
+
+function sonarAcknowledgement(result: JsonObject): boolean {
+  try {
+    if (!boundedJson(result.final_text)) return false;
+    const value = readObject(result.final_text);
+    return Object.keys(value).length === 1 && value.observed === true;
+  } catch { return false; }
+}
+
+/** Inspect final text only after the aggregate has passed receipt validation. */
+export function hasSonarAcknowledgement(aggregate: string): boolean {
+  return boundedJson(aggregate) && sonarAcknowledgement(readObject(aggregate));
 }

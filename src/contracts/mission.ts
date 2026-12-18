@@ -23,25 +23,43 @@ export interface MissionConfig {
   readonly sonarRegion: 'US';
   readonly sonarProjectKey: string;
   readonly sonarOrganization: string;
+  /** Defaults to private so mission content cannot be routed to a public API accidentally. */
+  readonly dataClassification?: 'private' | 'public' | 'synthetic';
+  readonly inference?: Partial<RuntimeInferenceConfig>;
 }
+
+export interface RuntimeInferenceConfig {
+  readonly providerProfile: string;
+  readonly baseModel: string;
+  readonly requestsPerMinute: number;
+  readonly tokensPerMinute: number;
+  readonly requestsPerDay: number;
+}
+
+export const DEFAULT_RUNTIME_INFERENCE: RuntimeInferenceConfig = Object.freeze({
+  providerProfile: 'google', baseModel: 'gemini-3.5-flash-lite',
+  requestsPerMinute: 15, tokensPerMinute: 250_000, requestsPerDay: 500,
+});
 
 const CONFIG_KEYS = [
   'schemaVersion', 'repository', 'baselineSha', 'targetRoot', 'publicContractPaths',
   'allowedPaths', 'testProfile', 'deadlineUtc', 'requestLimit', 'concurrency',
   'paidInr', 'publish', 'sonarRegion', 'sonarProjectKey', 'sonarOrganization',
 ] as const satisfies readonly (keyof MissionConfig)[];
+const OPTIONAL_CONFIG_KEYS = ['inference', 'dataClassification'] as const satisfies readonly (keyof MissionConfig)[];
 
 function reject(): never {
   throw new Error('Invalid mission preflight.');
 }
 
-function exact<T extends string>(bytes: Buffer, keys: readonly T[]): Record<T, unknown> {
+function exact<T extends string>(bytes: Buffer, keys: readonly T[], optional: readonly string[] = []): Record<T, unknown> & Record<string, unknown> {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   const value: unknown = JSON.parse(text);
+  const allowed = new Set<string>([...keys, ...optional]);
   if (typeof value !== 'object' || value === null || Array.isArray(value) ||
-      Object.keys(value).length !== keys.length || !keys.every(key => Object.hasOwn(value, key))) reject();
-  // All accepted fields are scalars or string arrays. Count original key tokens
-  // so even escaped duplicate names and keys in overwritten objects cannot pass.
+      !keys.every(key => Object.hasOwn(value, key)) || !Object.keys(value).every(key => allowed.has(key))) reject();
+  // Count original key tokens at every depth so escaped duplicate names and
+  // keys in overwritten nested objects cannot pass.
   let count = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== '"') continue;
@@ -50,7 +68,12 @@ function exact<T extends string>(bytes: Buffer, keys: readonly T[]): Record<T, u
     while (/[ \t\r\n]/.test(text[next] ?? '')) next++;
     if (text[next] === ':') count++;
   }
-  if (count !== keys.length) reject();
+  function keyCount(item: unknown): number {
+    if (Array.isArray(item)) return item.reduce((sum, child) => sum + keyCount(child), 0);
+    if (typeof item !== 'object' || item === null) return 0;
+    return Object.entries(item).reduce((sum, [, child]) => sum + 1 + keyCount(child), 0);
+  }
+  if (count !== keyCount(value)) reject();
   return value as Record<T, unknown>;
 }
 
@@ -74,6 +97,36 @@ function futureUtc(value: unknown, nowMs: number): value is string {
 
 function positive(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max;
+}
+
+const INFERENCE_KEYS = ['providerProfile', 'baseModel', 'requestsPerMinute', 'tokensPerMinute', 'requestsPerDay'] as const;
+
+function validInference(value: unknown): value is Partial<RuntimeInferenceConfig> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.some(key => !INFERENCE_KEYS.includes(key as typeof INFERENCE_KEYS[number]))) return false;
+  if (keys.some(key => record[key] === undefined)) return false;
+  const provider = record.providerProfile ?? DEFAULT_RUNTIME_INFERENCE.providerProfile;
+  const model = record.baseModel ?? (provider === 'google' ? DEFAULT_RUNTIME_INFERENCE.baseModel : undefined);
+  return matches(provider, /^[a-z][a-z0-9_-]{0,63}(?![\s\S])/) &&
+    matches(model, /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}(?![\s\S])/) &&
+    (record.requestsPerMinute === undefined || positive(record.requestsPerMinute, 1_000_000)) &&
+    (record.tokensPerMinute === undefined || positive(record.tokensPerMinute, 100_000_000)) &&
+    (record.requestsPerDay === undefined || positive(record.requestsPerDay, 10_000_000));
+}
+
+/** Resolve operator overrides without changing old serialized mission files. */
+export function runtimeInferenceConfig(config: Pick<MissionConfig, 'inference'>): RuntimeInferenceConfig {
+  const value = config.inference ?? {};
+  if (!validInference(value)) reject();
+  const providerProfile = value.providerProfile ?? DEFAULT_RUNTIME_INFERENCE.providerProfile;
+  const baseModel = value.baseModel ?? (providerProfile === 'google' ?
+    DEFAULT_RUNTIME_INFERENCE.baseModel : undefined);
+  if (baseModel === undefined) reject();
+  return Object.freeze({
+    ...DEFAULT_RUNTIME_INFERENCE, ...value, providerProfile, baseModel,
+  });
 }
 
 function readBounded(parent: number, path: string, uid?: bigint): Buffer {
@@ -113,7 +166,7 @@ export function preflightWithPins(configPath: string, approvalPath: string, nowM
     const uid = BigInt(process.getuid());
     const raw = withDirectory(dirname(configPath), fd => readBounded(fd, configPath));
     const configSha256 = createHash('sha256').update(raw).digest('hex');
-    const config = exact(raw, CONFIG_KEYS);
+    const config = exact(raw, CONFIG_KEYS, OPTIONAL_CONFIG_KEYS);
     const root = config.targetRoot;
     if (config.schemaVersion !== 1 || config.repository !== REPOSITORY || config.baselineSha !== BASELINE ||
         !absoluteLocalPath(root) || !relativePaths(config.publicContractPaths) || !relativePaths(config.allowedPaths) ||
@@ -121,7 +174,10 @@ export function preflightWithPins(configPath: string, approvalPath: string, nowM
         !positive(config.requestLimit, 10_000) || !positive(config.concurrency, 2) ||
         !Object.is(config.paidInr, 0) || config.publish !== false || config.sonarRegion !== 'US' ||
         !matches(config.sonarProjectKey, /^(?=[A-Za-z0-9_.:-]*[A-Za-z_.:-])[A-Za-z0-9_.:-]{1,400}(?![\s\S])/) ||
-        !matches(config.sonarOrganization, /^[a-z0-9](?:[a-z0-9-]{0,253}[a-z0-9])?(?![\s\S])/)) reject();
+        !matches(config.sonarOrganization, /^[a-z0-9](?:[a-z0-9-]{0,253}[a-z0-9])?(?![\s\S])/) ||
+        (Object.hasOwn(config, 'inference') && !validInference(config.inference)) ||
+        (config.dataClassification !== undefined && config.dataClassification !== 'private' &&
+          config.dataClassification !== 'public' && config.dataClassification !== 'synthetic')) reject();
     if (approvalPath === root || approvalPath.startsWith(`${root}/`)) reject();
     const checkout = withDirectory(root, target => {
       const { dev, ino } = fstatSync(target, { bigint: true });
