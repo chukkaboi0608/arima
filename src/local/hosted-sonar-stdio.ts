@@ -1,5 +1,4 @@
-import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readSync, readdirSync } from 'node:fs';
 import { type SonarOperation, readSonarWireObject, sonarTools } from '../adapters/sonar-receipt.js';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
 import { createHostedSonarProxy } from './hosted-sonar-proxy.js';
@@ -24,23 +23,37 @@ function checkDirectory(fd: number) {
   return stat;
 }
 
-export function openPrivateSonarLeaseDirectory(root: string, path: string) {
-  if (!absoluteLocalPath(path) || dirname(dirname(path)) !== root) invalid();
-  const scopeName = basename(dirname(path));
-  const slot = basename(path);
-  if (!scopeName.startsWith('m1-tirion-') || !slot.startsWith(sonarProxyLeasePrefix)) invalid();
-  const lease = slot.slice(sonarProxyLeasePrefix.length);
-  if (!/^\d+-\d+-\d+-\d+$/.test(lease)) invalid();
-
+export function openCurrentSonarLeaseDirectory(root: string) {
+  const lease = withActiveLock(root, lock => withGrantFile(lock, grant => {
+    const lockStat = fstatSync(lock, { bigint: true });
+    const grantStat = fstatSync(grant, { bigint: true });
+    return `${lockStat.dev}-${lockStat.ino}-${grantStat.ino}-${grantStat.ctimeNs}`;
+  }));
+  const slot = `${sonarProxyLeasePrefix}${lease}`;
   let leaseFd: number | undefined;
   try {
     withPrivateTirionRoleRoot(root, rootFd => {
-      const scopeFd = openSync(`${fdPath(rootFd)}/${scopeName}`, READ_LOCAL | constants.O_DIRECTORY);
-      try {
-        checkDirectory(scopeFd);
-        leaseFd = openSync(`${fdPath(scopeFd)}/${slot}`, READ_LOCAL | constants.O_DIRECTORY);
-        checkDirectory(leaseFd);
-      } finally { closeSync(scopeFd); }
+      for (const scopeName of readdirSync(fdPath(rootFd))) {
+        if (!scopeName.startsWith('m1-tirion-')) continue;
+        const scopeFd = openSync(`${fdPath(rootFd)}/${scopeName}`, READ_LOCAL | constants.O_DIRECTORY);
+        try {
+          checkDirectory(scopeFd);
+          let candidate: number;
+          try { candidate = openSync(`${fdPath(scopeFd)}/${slot}`, READ_LOCAL | constants.O_DIRECTORY); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            invalid();
+          }
+          try {
+            checkDirectory(candidate);
+            if (leaseFd !== undefined) invalid();
+            leaseFd = candidate;
+          } catch (error) {
+            closeSync(candidate);
+            throw error;
+          }
+        } finally { closeSync(scopeFd); }
+      }
     });
   } catch {
     if (leaseFd !== undefined) closeSync(leaseFd);

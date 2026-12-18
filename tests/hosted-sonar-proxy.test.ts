@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openPrivateSonarLeaseDirectory, runSonarProxyStdio, sonarProxyGrantFile, sonarProxyLock } from '../src/local/hosted-sonar-stdio.js';
+import { openCurrentSonarLeaseDirectory, runSonarProxyStdio, sonarProxyGrantFile, sonarProxyLeasePrefix, sonarProxyLock } from '../src/local/hosted-sonar-stdio.js';
 import { withSonarInvocationGrant } from '../src/local/sonar-invocation-grant.js';
 import { createHostedSonarProxy } from '../src/local/hosted-sonar-proxy.js';
 
@@ -111,32 +111,35 @@ function roleRoot(t: TestContext) {
   return root;
 }
 
-test('opens only a private, owned, non-symlink Sonar lease directory beneath the role home', t => {
+const grant = () => ({ operation, projectKey, deadlineMs: Date.now() + 5000 } as const);
+
+test('finds only the active private, owned, non-symlink Sonar lease beneath the role home', async t => {
   const root = roleRoot(t);
   const scope = join(root, 'm1-tirion-fixture');
-  const leasePath = join(scope, 'sonar-lease-1-2-3-4');
+  const leasePrefix = `${sonarProxyLeasePrefix}`;
   const outside = join(root, 'outside');
   mkdirSync(scope, { mode: 0o700 });
-  mkdirSync(leasePath, { mode: 0o700 });
   mkdirSync(outside, { mode: 0o700 });
 
-  const opened = openPrivateSonarLeaseDirectory(root, leasePath);
-  assert.equal(opened.lease, '1-2-3-4');
-  opened.close();
+  await withSonarInvocationGrant(root, grant(), async lease => {
+    const leasePath = join(scope, `${leasePrefix}${lease}`);
+    mkdirSync(leasePath, { mode: 0o700 });
+    const opened = openCurrentSonarLeaseDirectory(root);
+    assert.equal(opened.lease, lease);
+    opened.close();
 
-  chmodSync(leasePath, 0o755);
-  assert.throws(() => openPrivateSonarLeaseDirectory(root, leasePath));
-  chmodSync(leasePath, 0o700);
-  chmodSync(scope, 0o755);
-  assert.throws(() => openPrivateSonarLeaseDirectory(root, leasePath));
-  chmodSync(scope, 0o700);
-  rmSync(leasePath, { recursive: true });
-  symlinkSync(outside, leasePath);
-  assert.throws(() => openPrivateSonarLeaseDirectory(root, leasePath));
-  assert.deepEqual(readdirSync(outside), []);
+    chmodSync(leasePath, 0o755);
+    assert.throws(() => openCurrentSonarLeaseDirectory(root));
+    chmodSync(leasePath, 0o700);
+    chmodSync(scope, 0o755);
+    assert.throws(() => openCurrentSonarLeaseDirectory(root));
+    chmodSync(scope, 0o700);
+    rmSync(leasePath, { recursive: true });
+    symlinkSync(outside, leasePath);
+    assert.throws(() => openCurrentSonarLeaseDirectory(root));
+    assert.deepEqual(readdirSync(outside), []);
+  });
 });
-
-const grant = () => ({ operation, projectKey, deadlineMs: Date.now() + 5000 } as const);
 
 async function* stdio(...lines: string[]) {
   const bytes = Buffer.from(`${lines.join('\n')}\n`);

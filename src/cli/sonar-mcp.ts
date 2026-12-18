@@ -1,16 +1,15 @@
 #!/usr/bin/env node
-import { openPrivateSonarLeaseDirectory, runSonarProxyStdio, sonarProxyBearerBinding } from '../local/hosted-sonar-stdio.js';
+import { openCurrentSonarLeaseDirectory, runSonarProxyStdio, sonarProxyBearerBinding } from '../local/hosted-sonar-stdio.js';
 
 // Only this entry point consumes the named Tirion MCP binding. Do not retain it
 // in the JS environment or pass it to another process.
 const bearer = process.env[sonarProxyBearerBinding];
 delete process.env[sonarProxyBearerBinding];
 const root = process.env.TIRION_HOME;
-const tmp = process.env.TMPDIR ?? '';
-let leaseDirectory: ReturnType<typeof openPrivateSonarLeaseDirectory> | undefined;
+let leaseDirectory: ReturnType<typeof openCurrentSonarLeaseDirectory> | undefined;
 try {
-  if (process.argv.length === 2 && root && process.env.HOME === root && bearer && tmp) {
-    leaseDirectory = openPrivateSonarLeaseDirectory(root, tmp);
+  if (process.argv.length === 2 && root && process.env.HOME === root && bearer) {
+    leaseDirectory = openCurrentSonarLeaseDirectory(root);
   }
 }
 catch { /* Invalid or unsafe lease directories fail closed without path details. */ }
