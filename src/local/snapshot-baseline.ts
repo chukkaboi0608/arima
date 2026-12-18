@@ -5,8 +5,10 @@ import {
 } from 'node:fs';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
 
-// Root tree of the approved PyTransitions commit bd42b38f3627e6bca7274fb4d9af2e105f75da7c.
+// Upstream Git SHA-1 root tree of the approved PyTransitions commit bd42b38f3627e6bca7274fb4d9af2e105f75da7c.
 export const APPROVED_BASELINE_TREE = '6c6ca86a938b6ee92345325d831437372528ac2d';
+// Independent pin of the same source tree in Git SHA-256 object format.
+const APPROVED_BASELINE_TREE_SHA256 = '36e876eb85adc833d8357f9f6a615f69ff26a09328ec67ee4febaafae1f35004';
 const MiB = 1024 * 1024;
 const maxEntries = 4096;
 const maxDepth = 32;
@@ -21,7 +23,7 @@ function reject(reason = 'invalid or unstable source entry'): never {
 }
 
 function objectHash(type: 'blob' | 'tree', size: number) {
-  return createHash('sha1').update(`${type} ${size}\0`);
+  return createHash('sha256').update(`${type} ${size}\0`);
 }
 
 function requireUnchanged(before: BigIntStats, after: BigIntStats): void {
@@ -41,6 +43,7 @@ export interface CapturedSnapshotFile {
 }
 
 export interface CapturedSnapshot {
+  /** SHA-256 for generic captures; upstream Git OID for approved captures. */
   readonly treeDigest: string;
   /** Regular files in bytewise path order; directories are implicit. */
   readonly files: readonly CapturedSnapshotFile[];
@@ -56,7 +59,7 @@ function capturedFile(path: string, mode: CapturedSnapshotFile['mode'], bytes: B
 
 /** Verify only the existing private source tree, without running Git or the workload. */
 export function verifyApprovedSnapshot(workspace: string): void {
-  verifySnapshotTree(workspace, APPROVED_BASELINE_TREE);
+  verifySnapshotTree(workspace, APPROVED_BASELINE_TREE_SHA256);
 }
 
 /** The expected digest must be trusted, never taken from the snapshot. The operator must
@@ -65,9 +68,10 @@ export function verifySnapshotTree(workspace: string, expectedTree: string): voi
   walkSnapshot(workspace, expectedTree);
 }
 
-/** Capture the private source tree against the pinned baseline digest. */
+/** Capture against the pinned SHA-256 digest, then label with the upstream Git OID. */
 export function captureApprovedSnapshot(workspace: string): CapturedSnapshot {
-  return captureSnapshotTree(workspace, APPROVED_BASELINE_TREE);
+  const snapshot = captureSnapshotTree(workspace, APPROVED_BASELINE_TREE_SHA256);
+  return Object.freeze({ ...snapshot, treeDigest: APPROVED_BASELINE_TREE });
 }
 
 /** Keep the staging tree private and immutable during capture. Use only a trusted expected
@@ -82,7 +86,7 @@ export function captureSnapshotTree(workspace: string, expectedTree: string): Ca
 
 function walkSnapshot(workspace: string, expectedTree: string, capture?: CapturedSnapshotFile[]): string {
   if (process.platform !== 'linux' || !absoluteLocalPath(workspace) ||
-      !/^[0-9a-f]{40}(?![\s\S])/.test(expectedTree)) reject('invalid verification inputs');
+      !/^[0-9a-f]{64}(?![\s\S])/.test(expectedTree)) reject('invalid verification inputs');
   const source = `${workspace}/.nemesis/baseline/source`;
   const chunk = Buffer.alloc(64 * 1024);
   let entriesLeft = maxEntries;

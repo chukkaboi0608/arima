@@ -16,21 +16,21 @@ const linux = { skip: process.platform !== 'linux' };
 const binary = Buffer.concat([Buffer.alloc(64 * 1024, 0x61), Buffer.from([0xff, 0x00, 0x0d, 0x0a])]);
 
 function gitObject(type: string, payload: Buffer) {
-  return createHash('sha1').update(Buffer.concat([Buffer.from(`${type} ${payload.length}\0`), payload])).digest();
+  return createHash('sha256').update(Buffer.concat([Buffer.from(`${type} ${payload.length}\0`), payload])).digest();
 }
 
 function gitEntry(prefix: string, oid: Buffer) {
   return Buffer.concat([Buffer.from(`${prefix}\0`), oid]);
 }
 
-// Explicit Git serialization in on-disk tree order, independent of the walker.
+// Explicit Git SHA-256 serialization in on-disk tree order, independent of the walker.
 // In particular dir.txt sorts before dir/, and UTF-8 é sorts after ASCII z.
 const nested = gitObject('tree', gitEntry('100755 run', gitObject('blob', binary)));
 const syntheticTree = gitObject('tree', Buffer.concat([
   gitEntry('100644 .hidden', gitObject('blob', Buffer.from('hidden\n'))),
   gitEntry('100644 dir.txt', gitObject('blob', Buffer.from('abcd'))),
   gitEntry('40000 dir', nested),
-  gitEntry('100644 z', Buffer.from('e69de29bb2d1d6434b8b29ae775ad8c2e48c5391', 'hex')),
+  gitEntry('100644 z', gitObject('blob', Buffer.alloc(0))),
   gitEntry('100644 é', gitObject('blob', Buffer.from('utf8\n'))),
 ])).toString('hex');
 
@@ -49,12 +49,14 @@ function fixture(t: TestContext) {
   return { workspace, source };
 }
 
-test('checks the git tree digest including modes, raw bytes, dotfiles and Git ordering', linux, t => {
+test('checks the Git SHA-256 tree digest including modes, raw bytes, dotfiles and Git ordering', linux, t => {
   const { workspace } = fixture(t);
   assert.doesNotThrow(() => verifySnapshotTree(workspace, syntheticTree));
   assert.equal(APPROVED_BASELINE_TREE, '6c6ca86a938b6ee92345325d831437372528ac2d');
   assert.throws(() => verifyApprovedSnapshot(workspace), /tree digest mismatch/);
   assert.throws(() => captureApprovedSnapshot(workspace), /tree digest mismatch/);
+  assert.throws(() => verifySnapshotTree(workspace, APPROVED_BASELINE_TREE), /invalid verification inputs/);
+  assert.throws(() => captureSnapshotTree(workspace, APPROVED_BASELINE_TREE), /invalid verification inputs/);
   assert.throws(() => verifySnapshotTree(workspace, `${syntheticTree}\n`), /invalid verification inputs/);
 });
 

@@ -183,21 +183,27 @@ function readObject(git: number, sha: string, scratch: number, cwd: string, chec
         } finally { entries.closeSync(); }
       } finally { closeSync(pack); }
     }
-    check();
     // Append the scratch fd after the object fds so their intentional links retain their slots.
     const childDir = fdPath(3 + fds.length);
-    const result = spawnSync('/usr/bin/git', ['--no-replace-objects', `--git-dir=${childDir}`, 'cat-file', 'commit', sha], {
-      cwd, shell: false, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: MiB,
-      stdio: ['ignore', 'pipe', 'pipe', ...fds, scratch],
-      env: {
-        HOME: childDir, XDG_CONFIG_HOME: childDir, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1',
-        GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ALLOC_LIMIT: String(128 * MiB),
-      },
-    });
-    const payload = result.stdout;
-    if (result.error || result.status !== 0 || !payload || payload.length > MiB ||
-        createHash('sha1').update(`commit ${payload.length}\0`).update(payload).digest('hex') !== sha ||
+    function run(args: string[], input?: Buffer): Buffer {
+      check();
+      const result = spawnSync('/usr/bin/git', ['--no-replace-objects', `--git-dir=${childDir}`, ...args], {
+        cwd, shell: false, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: MiB,
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...fds, scratch],
+        ...(input === undefined ? {} : { input }),
+        env: {
+          HOME: childDir, XDG_CONFIG_HOME: childDir, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1',
+          GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ALLOC_LIMIT: String(128 * MiB),
+        },
+      });
+      if (result.error || result.status !== 0 || !result.stdout || result.stdout.length > MiB) reject();
+      return result.stdout;
+    }
+    const payload = run(['cat-file', 'commit', sha]);
+    // A commit on stdin has no path-based filters; without -w, Git only computes the protocol OID.
+    const oid = run(['hash-object', '-t', 'commit', '--stdin'], payload);
+    if (!oid.equals(Buffer.from(`${sha}\n`)) ||
         createHash('sha256').update(payload).digest('hex') !== APPROVED_COMMIT_PAYLOAD_SHA256) reject();
   } finally {
     for (const fd of fds) closeSync(fd);
