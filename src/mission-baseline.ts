@@ -1,4 +1,4 @@
-import { runMissionWorkflow, type BaselineProof, type ProductionBaselineProof } from './adapters/omega.js';
+import { runMissionWorkflow, type BaselineJournal, type BaselineProof, type ProductionBaselineProof } from './adapters/omega.js';
 import type { LedgerStore, MissionPins } from './ledger/store.js';
 
 type PreflightProof = Readonly<Omit<MissionPins, 'id'>>;
@@ -11,8 +11,9 @@ interface OperatorAdapters<Proof extends BaselineProof> {
    * (testsFailed includes errors). Do not infer success from arbitrary log text.
    * brokerSucceeded requires a clean broker run, including attach, inspect and cleanup;
    * the Docker result's container exit code alone does not establish this.
+   * Adapters that do not journal external operations can ignore the second argument.
    */
-  baseline(pins: Readonly<MissionPins>): Promise<Proof>;
+  baseline(pins: Readonly<MissionPins>, journal: BaselineJournal): Promise<Proof>;
 }
 
 type BaselineAdapters =
@@ -37,9 +38,9 @@ export async function runMissionBaseline(store: LedgerStore, expected: MissionPi
         checked.deadlineUtc !== deadlineUtc) throw new Error('Preflight proof does not match the mission pins.');
     preflightChecked = true;
   };
-  const baseline = <Proof extends BaselineProof>(operator: OperatorAdapters<Proof>) => async () => {
+  const baseline = <Proof extends BaselineProof>(operator: OperatorAdapters<Proof>) => (journal: BaselineJournal) => {
     if (!preflightChecked) throw new Error('Preflight proof is required for this run.');
-    return operator.baseline(pins);
+    return operator.baseline(pins, journal);
   };
   await runMissionWorkflow(store, pins, adapters.requireProductionProof
     ? { requireBaselineProof: true, requireProductionProof: true, preflight, baseline: baseline(adapters) }

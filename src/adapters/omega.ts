@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
-import { type LedgerStore, type MissionPins } from '../ledger/store.js';
+import type { LedgerStore, MissionPins, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
 import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
 
 const states = ['CREATED', 'PREFLIGHT', 'BASELINED'] as const;
@@ -37,13 +37,22 @@ export type BaselineProof = {
 
 export type ProductionBaselineProof = BaselineProof & { readonly provenance: ProductionBaselineProvenance };
 
+/** Available only while the trusted baseline callback is running. Writes commit synchronously. */
+export interface BaselineJournal {
+  recordIntent(operation: OperationIntent, descriptor: OperationIntentDescriptor): void;
+  /** The baseline adapter must verify the reference before recording it. */
+  recordResult(id: string, verifiedReference: string): void;
+}
+
+type BaselineStep<Output> = (journal: BaselineJournal) => Promise<Output>;
+
 type MissionSteps = {
   preflight: () => Promise<void>;
   afterPreflightCheckpoint?: () => void | Promise<void>;
 } & (
-  { requireBaselineProof: true; requireProductionProof: true; baseline: () => Promise<ProductionBaselineProof> } |
-  { requireBaselineProof: true; requireProductionProof?: false; baseline: () => Promise<BaselineProof> } |
-  { requireBaselineProof?: false; requireProductionProof?: false; baseline: () => Promise<void> }
+  { requireBaselineProof: true; requireProductionProof: true; baseline: BaselineStep<ProductionBaselineProof> } |
+  { requireBaselineProof: true; requireProductionProof?: false; baseline: BaselineStep<BaselineProof> } |
+  { requireBaselineProof?: false; requireProductionProof?: false; baseline: BaselineStep<void> }
 );
 
 interface SavedCheckpoint {
@@ -180,11 +189,16 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
   signal?: AbortSignal): Promise<void> {
   const { id, configSha256, baselineSha, deadlineUtc } = expected;
   const pins = { id, configSha256, baselineSha, deadlineUtc };
-  function guardedMission() {
+  function pinnedMission() {
     const mission = store.getMission(id);
     if (!mission || mission.configSha256 !== configSha256 || mission.baselineSha !== baselineSha ||
         mission.deadlineUtc !== deadlineUtc) throw new Error('Mission pins do not match the ledger.');
     if (!(Date.parse(deadlineUtc) > Date.now())) throw new Error('Mission deadline has expired.');
+    return mission;
+  }
+
+  function guardedMission() {
+    const mission = pinnedMission();
     if (store.listUnresolved(id, '', 1).length) throw new Error('Mission has unresolved operations.');
     return mission;
   }
@@ -219,6 +233,35 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
   }
   guardCancellation();
 
+  async function runBaseline(): Promise<BaselineProof | void> {
+    let active = true;
+    function requireActive(): void {
+      if (!active) throw new Error('Baseline journal is outside the active baseline callback.');
+    }
+    const journal = Object.freeze<BaselineJournal>({
+      recordIntent(operation, descriptor) {
+        requireActive();
+        if (eventFailure) throw eventFailure.error;
+        // Unlike the workflow guard, this permits outstanding intents from this callback.
+        pinnedMission();
+        guardCancellation();
+        // This bridge is for descriptor-backed intents only, even for untyped callers.
+        if (descriptor === undefined) throw new Error('Baseline journal intent requires a descriptor.');
+        seq = store.recordIntent(id, seq, operation, descriptor);
+      },
+      recordResult(operationId, verifiedReference) {
+        requireActive();
+        // Cleanup may finish after cancellation or deadline; it still uses the same CAS.
+        seq = store.recordResult(id, seq, operationId, verifiedReference);
+      },
+    });
+    try {
+      return await steps.baseline(journal);
+    } finally {
+      active = false;
+    }
+  }
+
   const workflow = defineWorkflow({
     name: 'Mission initialization', id: 'mission-initialization',
     steps: nodes.map((node, index) => toolStep(node, tool({
@@ -227,7 +270,7 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
         if (preflightHook) await preflightHook;
         guard();
         if (stage !== index || completed !== index) invalidCheckpoint();
-        const output = await steps[node]();
+        const output = await (node === 'baseline' ? runBaseline() : steps.preflight());
         const proof = node === 'baseline' && requireBaselineProof ?
           validateBaselineProof(pins, output, requireProductionProof) : undefined;
         guard();

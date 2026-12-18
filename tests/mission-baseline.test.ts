@@ -4,8 +4,8 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { runMissionWorkflow } from '../src/adapters/omega.js';
-import { LedgerStore } from '../src/ledger/store.js';
+import { runMissionWorkflow, type BaselineJournal } from '../src/adapters/omega.js';
+import { intentDescriptorSha256, LedgerStore } from '../src/ledger/store.js';
 import { APPROVED_BASELINE_TREE } from '../src/local/snapshot-baseline.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 
@@ -157,7 +157,8 @@ function assertOnlyPreflight(store: LedgerStore) {
   const mission = store.getMission(pins.id)!;
   assert.equal(mission.state, 'PREFLIGHT');
   assert.deepEqual(JSON.parse(mission.checkpoint!).checkpoint.completedNodeIds, ['input', 'preflight']);
-  for (const { payload } of store.listEvents(pins.id)) {
+  for (const { kind, payload } of store.listEvents(pins.id)) {
+    if (kind !== 'workflow.checkpointed') continue;
     const saved = JSON.parse(payload!);
     assert.equal(saved.baselineProof, undefined);
     assert.ok(!saved.checkpoint.completedNodeIds.includes('baseline'));
@@ -310,4 +311,124 @@ test('valid proof returned at the deadline cannot advance the mission', async t 
   }
   assert.ok(baselineReturned);
   assertOnlyPreflight(db.reopen());
+});
+
+const descriptor = { role: 'fixture', resource: 'synthetic-reference' };
+const reference = 'fixture-verified';
+function operation(id: string) {
+  const op = { id, kind: 'fixture.ownership' };
+  return { ...op, requestSha256: intentDescriptorSha256(pins.id, op, descriptor) };
+}
+
+test('baseline journal commits validated intents and results before accepting unchanged proof', async t => {
+  const db = fixture(t);
+  const { store } = db;
+  const proof = syntheticEvidence();
+  const first = operation('first'), second = operation('second');
+  let captured: BaselineJournal | undefined;
+  let preflightSeq = 0;
+  await runMissionBaseline(store, pins, {
+    preflight: syntheticPreflight,
+    baseline: async (requested, journal) => {
+      assert.deepEqual(requested, pins);
+      captured = journal;
+      preflightSeq = store.getMission(pins.id)!.seq;
+      assert.throws(() => journal.recordIntent(first, { role: 'wrong' }), /Invalid ledger input/);
+      assert.throws(() => journal.recordIntent(first, undefined!), /requires a descriptor/);
+      assert.equal(store.getMission(pins.id)?.seq, preflightSeq);
+      assert.equal(journal.recordIntent(first, descriptor), undefined);
+      assert.deepEqual(store.getIntentDescriptor(pins.id, first.id), descriptor);
+      await Promise.resolve();
+      journal.recordIntent(second, descriptor);
+      assert.deepEqual(store.listUnresolved(pins.id).map(op => op.id), [first.id, second.id]);
+      assert.throws(() => journal.recordResult('missing', reference), /Missing or already resolved/);
+      assert.throws(() => journal.recordResult(first.id, ''), /Invalid ledger input/);
+      assert.equal(store.getMission(pins.id)?.seq, preflightSeq + 2);
+      assert.equal(journal.recordResult(first.id, reference), undefined);
+      journal.recordResult(second.id, reference);
+      return proof;
+    },
+  });
+  const closedJournal = captured;
+  assert.ok(closedJournal);
+  assert.throws(() => closedJournal.recordIntent(operation('late'), descriptor), /outside the active baseline callback/);
+  assert.throws(() => closedJournal.recordResult(first.id, reference), /outside the active baseline callback/);
+  const reopened = db.reopen();
+  assert.deepEqual(reopened.listUnresolved(pins.id), []);
+  const events = reopened.listEvents(pins.id, preflightSeq);
+  assert.deepEqual(events.slice(0, 4).map(event => event.kind), [
+    'operation-intent', 'operation-intent', 'operation-result', 'operation-result',
+  ]);
+  assert.deepEqual(JSON.parse(events[2].payload!), { id: first.id, remoteId: reference });
+  assert.equal(events[4].kind, 'workflow.checkpointed');
+  const checkpoint = JSON.parse(events[4].payload!);
+  assert.deepEqual(checkpoint.baselineProof, proof);
+  assert.equal(checkpoint.checksum, checkpointChecksum(checkpoint));
+});
+
+test('an unresolved journal intent blocks baseline proof and subsequent workflow entry', async t => {
+  const { store } = fixture(t);
+  const op = operation('unresolved');
+  let captured: BaselineJournal | undefined;
+  await assert.rejects(runMissionBaseline(store, pins, {
+    preflight: syntheticPreflight,
+    baseline: async (_pins, journal) => {
+      captured = journal;
+      journal.recordIntent(op, descriptor);
+      return syntheticEvidence();
+    },
+  }));
+  assertOnlyPreflight(store);
+  assert.deepEqual(store.listUnresolved(pins.id).map(op => op.id), [op.id]);
+  const closedJournal = captured;
+  assert.ok(closedJournal);
+  assert.throws(() => closedJournal.recordResult(op.id, reference), /outside the active baseline callback/);
+  const unexpected = async () => { assert.fail('blocked workflow dispatched a step'); };
+  await assert.rejects(runMissionWorkflow(store, pins, { preflight: unexpected, baseline: unexpected }), /unresolved operations/);
+});
+
+test('baseline journal does not adopt an external sequence for intent or result writes', async t => {
+  const { store } = fixture(t);
+  const own = operation('own'), next = operation('next');
+  let externalSeq = 0;
+  let staleRejections = 0;
+  await assert.rejects(runMissionBaseline(store, pins, {
+    preflight: syntheticPreflight,
+    baseline: async (_pins, journal) => {
+      journal.recordIntent(own, descriptor);
+      const { seq, state, checkpoint } = store.getMission(pins.id)!;
+      externalSeq = store.appendEvent(pins.id, seq, 'fixture.external', null, { state, checkpoint });
+      assert.throws(() => journal.recordIntent(next, descriptor), /stale ledger sequence/);
+      staleRejections++;
+      assert.throws(() => journal.recordResult(own.id, reference), /stale ledger sequence/);
+      staleRejections++;
+      return syntheticEvidence();
+    },
+  }));
+  assert.equal(staleRejections, 2);
+  assertOnlyPreflight(store);
+  assert.equal(store.getMission(pins.id)?.seq, externalSeq);
+  assert.deepEqual(store.listUnresolved(pins.id).map(op => op.id), [own.id]);
+  assert.equal(store.getIntentDescriptor(pins.id, next.id), undefined);
+});
+
+test('cancellation blocks new journal intents but permits cleanup of an existing intent', async t => {
+  const { store } = fixture(t);
+  const controller = new AbortController();
+  const reason = new Error('fixture cancellation');
+  const own = operation('cleanup'), next = operation('blocked');
+  await assert.rejects(runMissionBaseline(store, pins, {
+    preflight: syntheticPreflight,
+    baseline: async (_pins, journal) => {
+      journal.recordIntent(own, descriptor);
+      controller.abort(reason);
+      assert.throws(() => journal.recordIntent(next, descriptor), error => error === reason);
+      journal.recordResult(own.id, reference);
+      return syntheticEvidence();
+    },
+  }, controller.signal), error => error === reason);
+  assertOnlyPreflight(store);
+  assert.deepEqual(store.listUnresolved(pins.id), []);
+  assert.equal(store.getIntentDescriptor(pins.id, next.id), undefined);
+  assert.equal(store.listEvents(pins.id).at(-1)?.kind, 'operation-result');
 });
