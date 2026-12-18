@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -38,6 +39,13 @@ export interface OperationIntent {
   requestSha256: string;
 }
 
+type IntentJson = null | boolean | number | string | readonly IntentJson[] | OperationIntentDescriptor;
+
+// Recovery metadata for a single external operation. Only plain JSON data is accepted.
+export interface OperationIntentDescriptor {
+  readonly [key: string]: IntentJson;
+}
+
 export interface ExternalOperation extends OperationIntent {
   missionId: string;
   intentSeq: number;
@@ -47,6 +55,8 @@ export interface ExternalOperation extends OperationIntent {
 
 const VERSION = 1;
 const MAX_TEXT = 64 * 1024;
+const MAX_DESCRIPTOR_BYTES = 16 * 1024;
+const MAX_DESCRIPTOR_DEPTH = 32;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?![\s\S])/;
 const KIND = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}(?![\s\S])/;
 const SHA256 = /^[a-f0-9]{64}(?![\s\S])/;
@@ -108,6 +118,73 @@ function text(value: unknown, max: number): value is string {
     if (point !== undefined && point >= 0xD800 && point <= 0xDFFF) return false;
   }
   return true;
+}
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+// Encode without invoking accessors or toJSON, or silently dropping non-JSON values.
+function descriptorJson(descriptor: unknown): string {
+  requireInput(plainObject(descriptor));
+  let remaining = MAX_DESCRIPTOR_BYTES;
+  const parts: string[] = [];
+  function emit(part: string): void {
+    remaining -= Buffer.byteLength(part);
+    requireInput(remaining >= 0);
+    parts.push(part);
+  }
+  function quoted(value: string): void {
+    requireInput(value.length <= remaining);
+    emit(JSON.stringify(value));
+  }
+  function visit(value: unknown, depth: number): void {
+    requireInput(depth <= MAX_DESCRIPTOR_DEPTH);
+    if (typeof value === 'string') return quoted(value);
+    if (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      return emit(JSON.stringify(value));
+    }
+    const array = Array.isArray(value);
+    requireInput(array || plainObject(value));
+    const keys = Reflect.ownKeys(value);
+    if (array) requireInput(keys.length === value.length + 1);
+    emit(array ? '[' : '{');
+    let count = 0;
+    for (const key of keys) {
+      if (array && key === 'length') continue;
+      requireInput(typeof key === 'string' && (!array || key === String(count)));
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      requireInput(property?.enumerable && Object.hasOwn(property, 'value'));
+      if (count++ > 0) emit(',');
+      if (!array) {
+        quoted(key);
+        emit(':');
+      }
+      visit(property.value, depth + 1);
+    }
+    emit(array ? ']' : '}');
+  }
+  visit(descriptor, 0);
+  return parts.join('');
+}
+
+function descriptorDigest(missionId: string, id: string, kind: string, json: string): string {
+  return createHash('sha256').update(JSON.stringify(['ledger-intent-descriptor-v1', missionId, id, kind]))
+    .update(json).digest('hex');
+}
+
+// For descriptor-backed intents, use this digest as requestSha256. Object key order is significant.
+export function intentDescriptorSha256(missionId: string, { id, kind }: Pick<OperationIntent, 'id' | 'kind'>,
+  descriptor: OperationIntentDescriptor): string {
+  requireInput(matches(missionId, ID) && matches(id, ID) && matches(kind, KIND));
+  return descriptorDigest(missionId, id, kind, descriptorJson(descriptor));
+}
+
+function intentPayload(intent: OperationIntent, descriptor?: string): string {
+  const encoded = JSON.stringify(intent);
+  return descriptor === undefined ? encoded : `${encoded.slice(0, -1)},"descriptor":${descriptor}}`;
 }
 
 function sequence(value: number): boolean {
@@ -215,15 +292,45 @@ export class LedgerStore {
 
   // Only a successful first insert permits dispatch. A row without a result is
   // unknown even after restart: reconcile it, never dispatch it again.
-  recordIntent(missionId: string, expectedSeq: number, { id, kind, requestSha256 }: OperationIntent): number {
+  recordIntent(missionId: string, expectedSeq: number, { id, kind, requestSha256 }: OperationIntent,
+    descriptor?: OperationIntentDescriptor): number {
     requireInput(matches(missionId, ID) && sequence(expectedSeq) && matches(id, ID) &&
       matches(kind, KIND) && matches(requestSha256, SHA256));
+    const json = descriptor === undefined ? undefined : descriptorJson(descriptor);
+    requireInput(json === undefined || descriptorDigest(missionId, id, kind, json) === requestSha256);
+    const payload = intentPayload({ id, kind, requestSha256 }, json);
     return this.#transaction(() => {
-      const seq = this.#append(missionId, expectedSeq, INTENT, JSON.stringify({ id, kind, requestSha256 }));
+      const seq = this.#append(missionId, expectedSeq, INTENT, payload);
       this.#db.prepare(`INSERT INTO operations (id, missionId, kind, requestSha256, intentSeq)
         VALUES (?, ?, ?, ?, ?)`).run(id, missionId, kind, requestSha256, seq);
       return seq;
     });
+  }
+
+  // Missing operations and legacy intents have no descriptor. Never return unverified recovery metadata.
+  getIntentDescriptor(missionId: string, id: string): OperationIntentDescriptor | undefined {
+    requireInput(matches(missionId, ID) && matches(id, ID));
+    const data = this.#db.prepare(`SELECT o.kind, o.requestSha256, e.kind AS eventKind, e.payload
+      FROM operations o LEFT JOIN events e ON e.missionId = o.missionId AND e.seq = o.intentSeq
+      WHERE o.missionId = ? AND o.id = ?`).get(missionId, id);
+    if (!data) return undefined;
+    const { kind, requestSha256, eventKind, payload } = data;
+    try {
+      requireInput(matches(kind, KIND) && matches(requestSha256, SHA256) && eventKind === INTENT &&
+        text(payload, MAX_TEXT));
+      const intent = { id, kind, requestSha256 };
+      if (payload === intentPayload(intent)) return undefined;
+      const event: unknown = JSON.parse(payload);
+      requireInput(plainObject(event));
+      const descriptor = event.descriptor;
+      requireInput(plainObject(descriptor));
+      const json = descriptorJson(descriptor);
+      requireInput(payload === intentPayload(intent, json) &&
+        descriptorDigest(missionId, id, kind, json) === requestSha256);
+      return descriptor as OperationIntentDescriptor;
+    } catch (cause) {
+      throw new Error('Invalid ledger intent event.', { cause });
+    }
   }
 
   recordResult(missionId: string, expectedSeq: number, id: string, remoteId: string): number {

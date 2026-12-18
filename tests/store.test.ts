@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { LedgerStore, MISSION_STATES, type LedgerEvent, type MissionState } from '../src/ledger/store.js';
+import {
+  intentDescriptorSha256, LedgerStore, MISSION_STATES,
+  type LedgerEvent, type MissionState, type OperationIntentDescriptor,
+} from '../src/ledger/store.js';
 
 const pins = {
   id: 'mission-1', configSha256: 'a'.repeat(64), baselineSha: 'b'.repeat(40),
@@ -15,12 +18,15 @@ const pins = {
 const intent = { id: 'op-1', kind: 'publish', requestSha256: 'c'.repeat(64) };
 const checkpoint = { state: 'BASELINED', checkpoint: '{"cursor":1}' } as const;
 const crashChildFlag = '--ledger-crash-child';
+const descriptor = { name: 'owned-container', labels: { owner: pins.id }, args: ['é', null, false, 1] } as const;
+const ownedIntent = { id: intent.id, kind: 'docker.create' };
+const descriptorIntent = { ...ownedIntent, requestSha256: intentDescriptorSha256(pins.id, ownedIntent, descriptor) };
 
 if (process.argv[2] === crashChildFlag) {
   const store = new LedgerStore(process.argv[3]);
   store.createMission(pins);
   store.appendEvent(pins.id, 0, 'baseline', null, checkpoint);
-  store.recordIntent(pins.id, 1, intent);
+  store.recordIntent(pins.id, 1, descriptorIntent, descriptor);
   // Both writes committed; leave the database open so SQLite must recover on reopen.
   process.kill(process.pid, 'SIGKILL');
   throw new Error('Crash fixture survived SIGKILL.');
@@ -211,13 +217,92 @@ test('keeps unknown intents across restart, blocks duplicates, and records one r
   store = f.open();
   assert.deepEqual(store.listUnresolved(pins.id), []);
   assert.deepEqual(store.getMission(pins.id), { ...pins, ...checkpoint, seq: 3 });
+  assert.equal(store.getIntentDescriptor(pins.id, intent.id), undefined);
   assert.deepEqual(eventDetails(store.listEvents(pins.id, 1)), [
     { seq: 2, kind: 'operation-intent', payload: JSON.stringify(intent) },
     { seq: 3, kind: 'operation-result', payload: JSON.stringify({ id: intent.id, remoteId: 'remote-1' }) },
   ]);
 });
 
-test('recovers a committed checkpoint and blocks duplicate intents after SIGKILL', t => {
+test('validates descriptor input and preserves the intent sequence CAS and rollback', t => {
+  const f = fixture(t);
+  const store = f.open();
+  const other = 'mission-2';
+  store.createMission(pins);
+  store.createMission({ ...pins, id: other });
+  const circular = { self: {} };
+  circular.self = circular;
+  const badDescriptors: unknown[] = [null, [], { value: undefined }, { value: NaN }, { value: Infinity },
+    { value: 1n }, { value: new Date(0) }, { value: new Array(1) }, circular,
+    { value: 'é'.repeat(8192) }, { get value() { return assert.fail('descriptor accessor ran'); } }];
+  for (const bad of badDescriptors) {
+    assert.throws(() => store.recordIntent(pins.id, 0, descriptorIntent, bad as OperationIntentDescriptor),
+      /Invalid ledger input/);
+  }
+  assert.throws(() => store.recordIntent(pins.id, 0, { ...descriptorIntent, requestSha256: intent.requestSha256 },
+    descriptor), /Invalid ledger input/);
+  assert.throws(() => store.recordIntent(other, 0, descriptorIntent, descriptor), /Invalid ledger input/);
+  assert.equal(store.getMission(pins.id)?.seq, 0);
+  assert.deepEqual(store.listEvents(pins.id), []);
+
+  const second = f.open();
+  assert.equal(store.recordIntent(pins.id, 0, descriptorIntent, descriptor), 1);
+  const newIntent = { ...ownedIntent, id: 'op-2' };
+  const maxDescriptor = { value: `${'é'.repeat(8185)}xx` }; // 16 KiB including JSON framing.
+  const secondIntent = { ...newIntent, requestSha256: intentDescriptorSha256(pins.id, newIntent, maxDescriptor) };
+  assert.throws(() => second.recordIntent(pins.id, 0, secondIntent, maxDescriptor), /stale ledger sequence/);
+  assert.throws(() => second.recordIntent(pins.id, 1, descriptorIntent, descriptor), /UNIQUE/);
+  assert.equal(second.getMission(pins.id)?.seq, 1);
+  assert.equal(second.listEvents(pins.id).length, 1);
+  assert.equal(second.getIntentDescriptor(pins.id, newIntent.id), undefined);
+  assert.equal(second.getIntentDescriptor(other, descriptorIntent.id), undefined);
+  assert.equal(second.recordIntent(pins.id, 1, secondIntent, maxDescriptor), 2);
+  assert.deepEqual(store.getIntentDescriptor(pins.id, newIntent.id), maxDescriptor);
+});
+
+test('rejects malformed, tampered and misbound descriptor events on reopen', t => {
+  const f = fixture(t);
+  const store = f.open();
+  store.createMission(pins);
+  store.recordIntent(pins.id, 0, descriptorIntent, descriptor);
+  f.close(store);
+
+  const db = new DatabaseSync(f.path);
+  try {
+    const reopened = f.open();
+    const event = { ...descriptorIntent, descriptor };
+    const payload = JSON.stringify(event);
+    const update = db.prepare('UPDATE events SET kind = ?, payload = ? WHERE missionId = ? AND seq = 1');
+    const get = () => reopened.getIntentDescriptor(pins.id, descriptorIntent.id);
+    assert.deepEqual(get(), descriptor);
+    const badPayloads = [null, '{', '[]', JSON.stringify({ ...event, descriptor: null }),
+      JSON.stringify({ ...event, descriptor: { value: 'é'.repeat(8192) } }),
+      JSON.stringify({ ...event, descriptor: { ...descriptor, name: 'some-other-container' } }),
+      JSON.stringify({ ...event, id: 'op-2' }), JSON.stringify({ ...event, kind: 'other' }),
+      JSON.stringify({ ...event, requestSha256: intent.requestSha256 }),
+      payload.replace('"descriptor":', '"descriptor":{},"descriptor":')];
+    for (const bad of badPayloads) {
+      update.run('operation-intent', bad, pins.id);
+      assert.throws(get, /Invalid ledger intent event/);
+    }
+    update.run('operation-result', payload, pins.id);
+    assert.throws(get, /Invalid ledger intent event/);
+    update.run('operation-intent', payload, pins.id);
+
+    // Matching row and event digests still cannot move a descriptor to a different mission.
+    const other = 'mission-2';
+    reopened.createMission({ ...pins, id: other });
+    const otherIntent = { id: 'op-2', kind: ownedIntent.kind, requestSha256: descriptorIntent.requestSha256 };
+    reopened.recordIntent(other, 0, otherIntent);
+    update.run('operation-intent', JSON.stringify({ ...otherIntent, descriptor }), other);
+    assert.throws(() => reopened.getIntentDescriptor(other, otherIntent.id), /Invalid ledger intent event/);
+    assert.deepEqual(get(), descriptor);
+  } finally {
+    db.close();
+  }
+});
+
+test('recovers a committed checkpoint and descriptor and blocks duplicate intents after SIGKILL', t => {
   const f = fixture(t);
   const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), crashChildFlag, f.path],
     { timeout: 10_000, encoding: 'utf8' });
@@ -226,15 +311,16 @@ test('recovers a committed checkpoint and blocks duplicate intents after SIGKILL
 
   const store = f.open();
   const mission = { ...pins, ...checkpoint, seq: 2 };
-  const unresolved = [{ ...intent, missionId: pins.id, intentSeq: 2, resultSeq: null, remoteId: null }];
+  const unresolved = [{ ...descriptorIntent, missionId: pins.id, intentSeq: 2, resultSeq: null, remoteId: null }];
   assert.deepEqual(store.getMission(pins.id), mission);
   assert.deepEqual(store.listUnresolved(pins.id), unresolved);
+  assert.deepEqual(store.getIntentDescriptor(pins.id, descriptorIntent.id), descriptor);
   const events = store.listEvents(pins.id);
   assert.deepEqual(eventDetails(events), [
     { seq: 1, kind: 'baseline', payload: null },
-    { seq: 2, kind: 'operation-intent', payload: JSON.stringify(intent) },
+    { seq: 2, kind: 'operation-intent', payload: JSON.stringify({ ...descriptorIntent, descriptor }) },
   ]);
-  assert.throws(() => store.recordIntent(pins.id, mission.seq, intent), /UNIQUE/);
+  assert.throws(() => store.recordIntent(pins.id, mission.seq, descriptorIntent, descriptor), /UNIQUE/);
   assert.deepEqual(store.getMission(pins.id), mission);
   assert.deepEqual(store.listUnresolved(pins.id), unresolved);
   assert.deepEqual(store.listEvents(pins.id), events);
