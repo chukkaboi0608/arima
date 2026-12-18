@@ -1,8 +1,18 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { closeSync, fstatSync, lstatSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { READ_LOCAL } from './files.js';
 
 const umaskExec = `const{spawn}=require('node:child_process');const{writeSync}=require('node:fs');process.umask(0o077);const[file,...args]=process.argv.slice(1);const child=spawn(file,args,{shell:false,stdio:['inherit','pipe','pipe']});child.stdout.on('data',chunk=>writeSync(1,chunk));child.stderr.on('data',chunk=>writeSync(2,chunk));child.on('error',()=>{process.exitCode=1});child.on('exit',code=>{process.exitCode=code??1});`;
+
+function spawnWithoutCoveragePropagation(file: string, argv: string[], options: Parameters<typeof spawn>[2]): ChildProcessWithoutNullStreams {
+  // Node forcibly propagates NODE_V8_COVERAGE to child processes. Temporarily
+  // remove this test-runner-only variable during the synchronous spawn call so
+  // it cannot cross the exact role environment boundary.
+  const coverage = process.env.NODE_V8_COVERAGE;
+  delete process.env.NODE_V8_COVERAGE;
+  try { return spawn(file, argv, options) as ChildProcessWithoutNullStreams; }
+  finally { if (coverage !== undefined) process.env.NODE_V8_COVERAGE = coverage; }
+}
 
 export function readTirionCapture(path: string, limit: number): string {
   const fd = openSync(path, READ_LOCAL);
@@ -33,7 +43,7 @@ export async function runTirionChild(file: string, argv: string[], options: {
   const fd = openSync(output, 'wx', 0o600);
   try {
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(process.execPath, ['-e', umaskExec, '--', file, ...argv], {
+      const child = spawnWithoutCoveragePropagation(process.execPath, ['-e', umaskExec, '--', file, ...argv], {
         cwd, env, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       });
       let done = false, stopped = false, size = 0, stderr = 0;
