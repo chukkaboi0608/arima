@@ -1,14 +1,16 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, mkdirSync, mkdtempSync, opendirSync, openSync,
-  readlinkSync, readSync, rmSync, symlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, openSync,
+  readlinkSync, readSync, rmSync, rmdirSync, symlinkSync, writeFileSync, type BigIntStats,
 } from 'node:fs';
 import { fdPath, READ_LOCAL, withDirectory } from './files.js';
 
 const SHA = /^[0-9a-f]{40}(?![\s\S])/;
 const REF = /^refs\/heads\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?![\s\S])/;
 const MiB = 1024 * 1024;
+// Independent pin of the raw commit payload (without the Git object header).
+const APPROVED_COMMIT_PAYLOAD_SHA256 = '0ab9381d54b1836190ae2964be6c37e1826ac1b0153a623e05ed5e66f4123e17';
 
 export interface CheckoutIdentity { readonly dev: bigint; readonly ino: bigint }
 
@@ -87,10 +89,63 @@ export function verifyPinnedCommit(root: string, identity: CheckoutIdentity, sha
   });
 }
 
+function sameDirectory(expected: BigIntStats, actual: BigIntStats | undefined): boolean {
+  return !!actual?.isDirectory() && actual.dev === expected.dev && actual.ino === expected.ino && actual.uid === expected.uid;
+}
+
+function withGitScratch<T>(use: (fd: number, cwd: string, check: () => void) => T): T {
+  const euid = process.geteuid?.();
+  if (euid === undefined) reject();
+  const uid = BigInt(euid);
+  return withDirectory('/tmp', parent => {
+    const base = fstatSync(parent, { bigint: true });
+    // A shared parent must protect our directory entry against other users' renames/unlinks.
+    if ((base.uid !== 0n && base.uid !== uid) ||
+        ((base.mode & 0o022n) !== 0n && (base.mode & 0o1000n) === 0n)) reject();
+    const path = mkdtempSync(`${fdPath(parent)}/arima-git-`);
+    const cwd = `/tmp/${path.slice(path.lastIndexOf('/') + 1)}`;
+    const created = lstatSync(path, { bigint: true });
+    if (!created.isDirectory() || created.uid !== uid) reject();
+    const privateMode = (stat: BigIntStats) => (stat.mode & 0o7777n) === 0o700n;
+    let scratch: number | undefined;
+    let verified = false;
+    try {
+      if (!privateMode(created)) reject();
+      const fd = scratch = openSync(path, READ_LOCAL | constants.O_DIRECTORY);
+      const check = () => {
+        const opened = fstatSync(fd, { bigint: true });
+        const named = lstatSync(path, { bigint: true });
+        if (!sameDirectory(created, opened) || !privateMode(opened) ||
+            !sameDirectory(opened, named) || !privateMode(named) || readlinkSync(fdPath(fd)) !== cwd) reject();
+      };
+      check();
+      verified = true;
+      const result = use(fd, cwd, check);
+      check();
+      return result;
+    } finally {
+      try {
+        const named = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        if (named && sameDirectory(created, named)) {
+          // Never recurse into an unverified directory or a replacement. rm unlinks object symlinks.
+          if (verified && privateMode(named)) rmSync(path, { recursive: true });
+          else rmdirSync(path);
+        }
+      } finally {
+        if (scratch !== undefined) closeSync(scratch);
+      }
+    }
+  });
+}
+
 // Use a private Git dir with only descriptor links to bounded object files. Git never
 // discovers the checkout or sees its config, alternates, replacements, hooks or remotes.
 function verifyObject(git: number, sha: string): void {
-  const dir = mkdtempSync('/tmp/arima-git-');
+  withGitScratch((scratch, cwd, check) => readObject(git, sha, scratch, cwd, check));
+}
+
+function readObject(git: number, sha: string, scratch: number, cwd: string, check: () => void): void {
+  const dir = fdPath(scratch);
   const fds: number[] = [];
   let remaining = 256 * MiB;
   function expose(path: string, limit: number): boolean {
@@ -102,12 +157,17 @@ function verifyObject(git: number, sha: string): void {
     return true;
   }
   try {
-    mkdirSync(`${dir}/refs`);
-    mkdirSync(`${dir}/objects`);
-    mkdirSync(`${dir}/objects/${sha.slice(0, 2)}`);
-    mkdirSync(`${dir}/objects/pack`);
-    writeFileSync(`${dir}/HEAD`, `${sha}\n`);
-    writeFileSync(`${dir}/config`, '[core]\nrepositoryformatversion = 0\nbare = true\n');
+    for (const subdir of ['refs', 'objects', `objects/${sha.slice(0, 2)}`, 'objects/pack']) {
+      mkdirSync(`${dir}/${subdir}`, { mode: 0o700 });
+    }
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
+    for (const [name, content] of [
+      ['HEAD', `${sha}\n`],
+      ['config', '[core]\nrepositoryformatversion = 0\nbare = true\n'],
+    ]) {
+      const fd = openSync(`${dir}/${name}`, flags, 0o600);
+      try { writeFileSync(fd, content); } finally { closeSync(fd); }
+    }
     if (!expose(`objects/${sha.slice(0, 2)}/${sha.slice(2)}`, MiB)) {
       const pack = openBelow(git, 'objects/pack', constants.O_DIRECTORY);
       try {
@@ -123,19 +183,23 @@ function verifyObject(git: number, sha: string): void {
         } finally { entries.closeSync(); }
       } finally { closeSync(pack); }
     }
-    const result = spawnSync('/usr/bin/git', ['--no-replace-objects', `--git-dir=${dir}`, 'cat-file', 'commit', sha], {
-      cwd: dir, shell: false, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: MiB,
-      stdio: ['ignore', 'pipe', 'pipe', ...fds],
+    check();
+    // Append the scratch fd after the object fds so their intentional links retain their slots.
+    const childDir = fdPath(3 + fds.length);
+    const result = spawnSync('/usr/bin/git', ['--no-replace-objects', `--git-dir=${childDir}`, 'cat-file', 'commit', sha], {
+      cwd, shell: false, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: MiB,
+      stdio: ['ignore', 'pipe', 'pipe', ...fds, scratch],
       env: {
-        HOME: dir, XDG_CONFIG_HOME: dir, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
+        HOME: childDir, XDG_CONFIG_HOME: childDir, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
         GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1',
         GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_ALLOC_LIMIT: String(128 * MiB),
       },
     });
-    if (result.error || result.status !== 0 || !result.stdout || result.stdout.length > MiB ||
-        createHash('sha1').update(`commit ${result.stdout.length}\0`).update(result.stdout).digest('hex') !== sha) reject();
+    const payload = result.stdout;
+    if (result.error || result.status !== 0 || !payload || payload.length > MiB ||
+        createHash('sha1').update(`commit ${payload.length}\0`).update(payload).digest('hex') !== sha ||
+        createHash('sha256').update(payload).digest('hex') !== APPROVED_COMMIT_PAYLOAD_SHA256) reject();
   } finally {
     for (const fd of fds) closeSync(fd);
-    rmSync(dir, { recursive: true, force: true });
   }
 }

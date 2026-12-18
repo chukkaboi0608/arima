@@ -15,6 +15,8 @@ const inspectOutputLimit = 256 * 1024;
 const containerIdPattern = /^[0-9a-f]{64}(?![\s\S])/;
 const imageIdPattern = /^sha256:[0-9a-f]{64}(?![\s\S])/;
 const labelPrefix = 'arima.baseline.';
+// Independently pinned SHA-256 of the deterministic USTAR bytes sent to Docker.
+const APPROVED_SOURCE_ARCHIVE_SHA256 = '03273cd479209ed91ea90231af1e198b290ff9aea66edcfa3cb7392fcf0ba514';
 
 type InspectObject = Record<string, unknown>;
 
@@ -103,6 +105,7 @@ export async function buildBaselineImage(workspace: string, signal?: AbortSignal
   const wheelArchive = buildWheelArchive(wheels);
   const source = captureApprovedSnapshot(workspace);
   const sourceArchive = buildSnapshotArchive(source);
+  if (sourceArchive.sha256 !== APPROVED_SOURCE_ARCHIVE_SHA256) reject('source archive digest mismatch');
   const digests = {
     sourceTreeDigest: source.treeDigest, sourceArchiveSha256: sourceArchive.sha256,
     wheelManifestDigest: wheels.manifestDigest, wheelArchiveSha256: wheelArchive.sha256,
