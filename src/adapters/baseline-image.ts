@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { captureBaselineWheels } from '../local/baseline-wheels.js';
-import { buildSnapshotArchive, buildWheelArchive } from '../local/snapshot-archive.js';
+import { buildInstallBootstrapArchive, buildSnapshotArchive, buildWheelArchive } from '../local/snapshot-archive.js';
 import { captureApprovedSnapshot } from '../local/snapshot-baseline.js';
 import {
   execBaselineDocker, type BaselineDockerCommand, type BaselineDockerExecOptions,
@@ -166,6 +166,7 @@ export async function buildBaselineImage(workspace: string, signal?: AbortSignal
     const verify = async (status: 'created' | 'exited') => installerState(
       await inspect('container', createdId, signal), createdId, baseImageId, name, labels, status);
     await verify('created');
+    await run('cp', ['--archive', '-', `${createdId}:/`], { stdin: buildInstallBootstrapArchive() });
     await run('cp', ['-', `${createdId}:/`], { stdin: wheelArchive.buffer });
     await verify('created');
     const install = await run('start', ['--attach', createdId], {

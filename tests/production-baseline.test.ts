@@ -101,7 +101,7 @@ function fakeDocker(calls: string[], signal: AbortSignal, runError?: Error): Stu
         HostConfig: { ReadonlyRootfs: true, NetworkMode: 'none', Privileged: false, IpcMode: 'none',
           PidMode: '', UTSMode: '', AutoRemove: false, CapDrop: ['ALL'], SecurityOpt: ['no-new-privileges'],
           NanoCpus: 2_000_000_000, Memory: 256 * 1024 * 1024, MemorySwap: 256 * 1024 * 1024, PidsLimit: 64,
-          Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,size=16m,mode=1777' } },
+          Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,size=16m,uid=65534,gid=65534,mode=0700' } },
       };
       return dockerResult(`${containerId}\n`);
     }

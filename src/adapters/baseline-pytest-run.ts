@@ -8,7 +8,7 @@ const idPattern = /^[a-f0-9]{64}(?![\s\S])/;
 const provenance = ['base-image', 'source-tree', 'source-archive', 'wheel-manifest', 'wheel-archive'] as const;
 const ownerLabel = 'arima.baseline.pytest-owner';
 const scratch = '/scratch';
-const scratchOptions = 'rw,nosuid,nodev,noexec,size=16m,mode=1777';
+const scratchOptions = 'rw,nosuid,nodev,noexec,size=16m,uid=65534,gid=65534,mode=0700';
 type StageLabel = `arima.baseline.${typeof provenance[number]}`;
 export type BaselinePytestStageLabels = Readonly<Record<StageLabel, string>>;
 

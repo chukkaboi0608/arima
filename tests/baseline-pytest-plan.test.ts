@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -88,7 +88,9 @@ def main(args, *, plugins):
     assert sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site
     assert os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] == '1'
     assert 'PYTEST_ADDOPTS' not in os.environ and 'PYTEST_PLUGINS' not in os.environ
-    assert args == ['-q', '-p', 'no:cacheprovider', '--capture=sys', ${JSON.stringify(work)}]
+    assert os.environ['HOME'] == os.environ['TMPDIR'] == ${JSON.stringify(root)}
+    assert args == ['-q', '-p', 'no:cacheprovider', '--capture=sys', '--basetemp',
+                    os.path.join(os.environ['TMPDIR'], 'pytest'), ${JSON.stringify(work)}]
     assert sys.path[-2:] == [${JSON.stringify(deps)}, ${JSON.stringify(work)}]
     assert len(plugins) == 1
     mode = os.environ['SYNTHETIC_MODE']
@@ -109,8 +111,10 @@ def main(args, *, plugins):
         pass
     return 1 if mode == 'bad' else 0
 `);
-  const wrapper = plan.stdin.replace('"/tmp/deps"', () => JSON.stringify(deps))
-    .replace('"/work"', () => JSON.stringify(work));
+  // Exercise stats and reporting without pretending the host fixture is a read-only image.
+  const wrapper = plan.stdin.replace(/\nmain\(\)\s*$/, () =>
+    `\nreport(run_pytest(${JSON.stringify(deps)}, ${JSON.stringify(work)}, ${JSON.stringify(root)}))\n`);
+  assert.notEqual(wrapper, plan.stdin);
   const run = (mode: string) => spawnSync('python3', plan.create.slice(-4), {
     cwd: work, input: wrapper, encoding: 'utf8', timeout: 5000, shell: false,
     env: { ...process.env, PYTEST_ADDOPTS: '--unexpected', PYTEST_PLUGINS: 'unexpected', SYNTHETIC_MODE: mode },
@@ -132,3 +136,55 @@ def main(args, *, plugins):
   assert.match(missing.stderr, /missing or out-of-range pytest result/);
   assert.equal(missing.stdout.includes(prefix), false);
 });
+
+test('Python validation rejects unsafe modes, symlinks and writable dependency layers',
+  { skip: process.platform !== 'linux' }, t => {
+    const root = mkdtempSync(join(tmpdir(), 'baseline-pytest-layout-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const parent = join(root, 'install');
+    const deps = join(parent, 'deps');
+    const scratch = join(root, 'scratch');
+    mkdirSync(parent, { mode: 0o700 });
+    mkdirSync(deps, { mode: 0o700 });
+    mkdirSync(scratch, { mode: 0o700 });
+    const run = (validator: 'deps' | 'scratch', path: string) => spawnSync('python3', plan.create.slice(-4), {
+      input: plan.stdin.replace(/\nmain\(\)\s*$/, () => `\nvalidate_${validator}(${JSON.stringify(path)})\n`),
+      encoding: 'utf8', timeout: 5000, shell: false,
+    });
+    const reject = (result: ReturnType<typeof run>, message: RegExp) => {
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, message);
+    };
+    chmodSync(parent, 0o755);
+    const parentMode = run('deps', deps);
+    if ((parentMode.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      t.skip('python3 is not installed');
+      return;
+    }
+    reject(parentMode, /baseline install parent must be owned by the runner with mode 0700/);
+    chmodSync(parent, 0o700);
+    chmodSync(deps, 0o750);
+    reject(run('deps', deps), /baseline dependencies must be owned by the runner with mode 0700/);
+    chmodSync(deps, 0o700);
+    reject(run('deps', deps), /baseline dependencies must be on a read-only filesystem/);
+    const noFollow = /NotADirectoryError|Too many levels of symbolic links/;
+    const link = join(root, 'linked-install');
+    symlinkSync(parent, link);
+    reject(run('deps', join(link, 'deps')), noFollow);
+    renameSync(deps, join(parent, 'real-deps'));
+    symlinkSync('real-deps', deps);
+    reject(run('deps', deps), noFollow);
+    chmodSync(scratch, 0o1777);
+    reject(run('scratch', scratch), /pytest scratch must be owned by the runner with mode 0700/);
+    chmodSync(scratch, 0o700);
+    if (process.geteuid?.() === 0) {
+      reject(run('scratch', scratch), /pytest scratch must have a non-root owner/);
+    } else {
+      const good = run('scratch', scratch);
+      assert.equal(good.status, 0, good.stderr);
+    }
+    const scratchLink = join(root, 'linked-scratch');
+    symlinkSync(scratch, scratchLink);
+    reject(run('scratch', scratchLink), noFollow);
+  });

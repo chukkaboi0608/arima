@@ -1,6 +1,8 @@
+import { baselineDependencyPath as deps } from '../baseline-install-layout.js';
+
 const python = '/usr/local/bin/python';
-const deps = '/tmp/deps';
 const work = '/work';
+const scratch = '/scratch';
 const logLimit = 64 * 1024;
 const prefix = 'ARIMA_BASELINE_PYTEST_V1 ';
 const count = '(0|[1-9][0-9]{0,8})';
@@ -9,18 +11,57 @@ const marker = new RegExp(`^${prefix}\\{"passed":${count},"failed":${count},"err
 const wrapper = `
 import json
 import os
+import stat
 import sys
+import tempfile
 
 
-def main():
-    deps = ${JSON.stringify(deps)}
-    work = ${JSON.stringify(work)}
-    if not os.path.isdir(deps) or not os.path.isdir(work):
-        raise RuntimeError('built baseline directories are missing')
+directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def require_private(fd, label):
+    info = os.fstat(fd)
+    if (stat.S_IMODE(info.st_mode) != 0o700 or
+            (info.st_uid, info.st_gid) != (os.geteuid(), os.getegid())):
+        raise RuntimeError(label + ' must be owned by the runner with mode 0700')
+    return info
+
+
+def validate_deps(deps):
+    parent, name = os.path.split(deps)
+    parent_fd = os.open(parent, directory)
+    try:
+        require_private(parent_fd, 'baseline install parent')
+        fd = os.open(name, directory, dir_fd=parent_fd)
+        try:
+            require_private(fd, 'baseline dependencies')
+            if not (os.fstatvfs(parent_fd).f_flag & os.ST_RDONLY and os.fstatvfs(fd).f_flag & os.ST_RDONLY):
+                raise RuntimeError('baseline dependencies must be on a read-only filesystem')
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def validate_scratch(scratch):
+    fd = os.open(scratch, directory)
+    try:
+        if require_private(fd, 'pytest scratch').st_uid == 0:
+            raise RuntimeError('pytest scratch must have a non-root owner')
+        if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+            raise RuntimeError('pytest scratch must be writable')
+    finally:
+        os.close(fd)
+
+
+def run_pytest(deps, work, temp):
     for name in tuple(os.environ):
         if name.startswith('PYTEST_'):
             del os.environ[name]
     os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+    # The broker provides the only writable mount at /scratch, not over the image layers.
+    os.environ.update(HOME=temp, TMPDIR=temp)
+    tempfile.tempdir = temp
     # -I -S supplies only the image's isolated standard-library paths.
     sys.path.append(deps)
     import pytest
@@ -43,14 +84,32 @@ def main():
             return result
 
     counts = Counts()
-    # In-memory capture works without requiring a writable temporary directory.
-    code = int(pytest.main(['-q', '-p', 'no:cacheprovider', '--capture=sys', work], plugins=[counts]))
+    code = int(pytest.main(['-q', '-p', 'no:cacheprovider', '--capture=sys',
+                            '--basetemp', os.path.join(temp, 'pytest'), work], plugins=[counts]))
     if counts.result is None or any(value > 999999999 for value in counts.result.values()) or not 0 <= code <= 255:
         raise RuntimeError('missing or out-of-range pytest result')
     counts.result['exit'] = code
-    sys.stdout.write('\\n' + ${JSON.stringify(prefix)} + json.dumps(counts.result, separators=(',', ':')) + '\\n')
+    return counts.result
+
+
+def report(result):
+    sys.stdout.write('\\n' + ${JSON.stringify(prefix)} + json.dumps(result, separators=(',', ':')) + '\\n')
     sys.stdout.flush()
-    raise SystemExit(code)
+    raise SystemExit(result['exit'])
+
+
+def main():
+    deps = ${JSON.stringify(deps)}
+    work = ${JSON.stringify(work)}
+    scratch = ${JSON.stringify(scratch)}
+    # The broker verifies layer provenance and excludes mounts over the install path or /work.
+    # The installer already rejected symlinks within the immutable dependency tree.
+    validate_deps(deps)
+    os.close(os.open(work, directory))
+    validate_scratch(scratch)
+    with tempfile.TemporaryDirectory(prefix='baseline-pytest-', dir=scratch) as temp:
+        result = run_pytest(deps, work, temp)
+    report(result)
 
 
 main()

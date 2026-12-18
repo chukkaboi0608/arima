@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { buildSnapshotArchive, buildWheelArchive } from '../src/local/snapshot-archive.js';
+import { buildInstallBootstrapArchive, buildSnapshotArchive, buildWheelArchive } from '../src/local/snapshot-archive.js';
 import type { CapturedBaselineWheel, CapturedBaselineWheels } from '../src/local/baseline-wheels.js';
 import type { CapturedSnapshot, CapturedSnapshotFile } from '../src/local/snapshot-baseline.js';
 
@@ -13,10 +13,10 @@ function file(path: string, data = Buffer.alloc(0), mode: CapturedSnapshotFile['
   return { path, mode, size: data.length, readBytes: () => Buffer.from(data) };
 }
 
-function knownHeader(name: string, mode: string, size: string, checksum: string, type: string): Buffer {
+function knownHeader(name: string, mode: string, size: string, checksum: string, type: string, owner = '0000000'): Buffer {
   const header = Buffer.alloc(512);
   header.write(name, 0);
-  header.write(`${mode}\0` + '0000000\0'.repeat(2) + `${size}\0` + '00000000000\0', 100);
+  header.write(`${mode}\0${owner}\0${owner}\0${size}\0` + '00000000000\0', 100);
   header.write(`${checksum}\0 ${type}`, 148);
   header.write('ustar\0' + '00', 257);
   header.write('0000000\0'.repeat(2), 329);
@@ -24,6 +24,15 @@ function knownHeader(name: string, mode: string, size: string, checksum: string,
 }
 
 const workHeader = knownHeader('work', '0000755', '00000000000', '010110', '5');
+
+test('bootstraps only the private install directory with deterministic USTAR bytes', () => {
+  const header = knownHeader('arima-install', '0000700', '00000000000', '011757', '5', '0177776');
+  const expected = Buffer.concat([header, Buffer.alloc(1024)]);
+  const archive = buildInstallBootstrapArchive();
+  assert.deepEqual(archive, expected);
+  archive.fill(0);
+  assert.deepEqual(buildInstallBootstrapArchive(), expected);
+});
 
 test('writes exact USTAR header bytes, binary data, padding and end markers', () => {
   const data = Buffer.from([0xff, 0x00, 0x0a]);

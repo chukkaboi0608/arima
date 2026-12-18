@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { baselineInstallDirectory } from '../baseline-install-layout.js';
 import type { CapturedBaselineWheels } from './baseline-wheels.js';
 import type { CapturedSnapshot } from './snapshot-baseline.js';
 
@@ -16,7 +17,7 @@ const maxPathBytes = prefixBytes + 1 + nameBytes;
 type FileMetadata = { readonly path: string; readonly mode: 0o644 | 0o755; readonly sha256?: string };
 
 type Entry = { readonly key: Buffer; readonly name: Buffer; readonly prefix?: Buffer } & (
-  { readonly mode: 0o755; readonly size: 0; readonly read?: undefined; readonly sha256?: undefined } |
+  { readonly mode: 0o700 | 0o755; readonly size: 0; readonly read?: undefined; readonly sha256?: undefined } |
   { readonly mode: FileMetadata['mode']; readonly size: number; readonly read: () => Buffer; readonly sha256?: string }
 );
 
@@ -59,11 +60,11 @@ function writeOctal(header: Buffer, offset: number, width: number, value: number
   header.write(value.toString(8).padStart(width - 1, '0'), offset, width - 1, 'ascii');
 }
 
-function writeHeader(header: Buffer, entry: Entry): void {
+function writeHeader(header: Buffer, entry: Entry, uid = 0, gid = 0): void {
   entry.name.copy(header);
   writeOctal(header, 100, 8, entry.mode);
-  writeOctal(header, 108, 8, 0); // uid
-  writeOctal(header, 116, 8, 0); // gid
+  writeOctal(header, 108, 8, uid);
+  writeOctal(header, 116, 8, gid);
   writeOctal(header, 124, 12, entry.size);
   writeOctal(header, 136, 12, 0); // mtime
   header.fill(0x20, 148, 156); // The checksum is calculated with eight spaces here.
@@ -76,6 +77,13 @@ function writeHeader(header: Buffer, entry: Entry): void {
   for (const byte of header) checksum += byte;
   writeOctal(header, 148, 7, checksum);
   header[154] = 0;
+}
+
+/** The only entry is the private install parent; copy with Docker's --archive to preserve ownership. */
+export function buildInstallBootstrapArchive(): Buffer {
+  const buffer = Buffer.alloc(3 * blockSize);
+  writeHeader(buffer.subarray(0, blockSize), { ...ustarPath(baselineInstallDirectory), mode: 0o700, size: 0 }, 65534, 65534);
+  return buffer;
 }
 
 /** Package verified capture bytes without consulting the host tree. */
