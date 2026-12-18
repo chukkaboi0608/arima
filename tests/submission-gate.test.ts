@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { verifySubmission } from '../src/adapters/submission-gate.js';
+import { SubmissionVerificationFailure, verifySubmission } from '../src/adapters/submission-gate.js';
 
 const project = 'chukkaboi0608_arima';
 const sha = 'a'.repeat(40);
@@ -86,6 +86,34 @@ test('blocks a task redirect without following it or exposing the transport erro
   assert.deepEqual(redirectTransportCalls.map(({ url }) => url), [taskUrl]);
   assert.equal(redirectTransportCalls[0].init?.redirect, 'error');
   assert.deepEqual(redirectTransportCalls[0].init?.headers, { Authorization: `Bearer ${token}` });
+});
+
+test('reports only the safe HTTP endpoint and status for authenticated CE failures', async () => {
+  const { transport } = script(new Response('private upstream detail', { status: 403 }));
+  await assert.rejects(verifySubmission(env, report, { transport }), (error: unknown) => {
+    assert.ok(error instanceof SubmissionVerificationFailure);
+    assert.equal(error.message, 'Submission verification blocked');
+    assert.deepEqual(error.diagnostic, { reason: 'http_status', endpoint: 'ce/task', httpStatus: 403 });
+    assert.ok(!JSON.stringify(error.diagnostic).includes('private upstream detail'));
+    return true;
+  });
+});
+
+test('identifies a non-green gate without exposing raw gate response details', async () => {
+  const internalNote = 'synthetic-private-gate-response';
+  const { transport } = script({ task }, latest, { projectStatus: {
+    status: 'ERROR', conditions: [{ status: 'ERROR', metricKey: 'new_security_rating', actualValue: '4', internalNote }],
+  } });
+  await assert.rejects(verifySubmission(env, report, { transport }), (error: unknown) => {
+    assert.ok(error instanceof SubmissionVerificationFailure);
+    assert.equal(error.message, 'Submission verification blocked');
+    assert.deepEqual(error.diagnostic, {
+      reason: 'quality_gate_not_green', endpoint: 'qualitygates/project_status', gateStatus: 'ERROR',
+      failedConditions: ['new_security_rating'],
+    });
+    assert.ok(!JSON.stringify(error.diagnostic).includes(internalNote));
+    return true;
+  });
 });
 
 test('untrusted environment and invalid scanner reports never reach the transport', async () => {

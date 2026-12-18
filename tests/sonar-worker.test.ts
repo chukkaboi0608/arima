@@ -270,14 +270,14 @@ for (const mode of ['build', 'ask'] as const) {
 }
 
 test('concrete launcher refuses invalid bootstrap and failed, unpaired, or incomplete captures', async t => {
-  for (const fault of ['config', 'registration', 'permission', 'mutation', 'envelope', 'nonzero', 'timeout', 'truncated', 'unpaired', 'sandbox']) {
+  for (const fault of ['config', 'registration', 'registration-tools', 'permission', 'mutation', 'envelope', 'nonzero', 'timeout', 'truncated', 'unpaired', 'sandbox']) {
     await t.test(fault, async t => {
       const f = await fixture(t, openai);
       const fake = fakeTirionInstallation(f.roleRoot, openai.providerProfile, openai.baseModel, fault,
         fault === 'timeout' ? 1500 : 5000);
       await assert.rejects(f.coordinate(fake), /Ambiguous supervised Tirion dispatch/);
       const files = readdirSync(f.roleRoot);
-      if (['config', 'registration', 'permission', 'mutation', 'envelope'].includes(fault)) assert.ok(!files.includes('omega-trace'));
+      if (['config', 'registration', 'registration-tools', 'permission', 'mutation', 'envelope'].includes(fault)) assert.ok(!files.includes('omega-trace'));
       assert.ok(!files.some(name => name.startsWith('m1-tirion-') || name === '.m1-sonar-active'));
       assert.equal(f.attempts()[0]?.status, 'unknown');
     });

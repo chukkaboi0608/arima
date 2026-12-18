@@ -16,8 +16,23 @@ type Runtime = {
   wait?: (ms: number) => Promise<unknown>;
 };
 
-function blocked(): never {
-  throw new Error('Submission verification blocked');
+type FailureReason = 'invalid_context' | 'invalid_report' | 'invalid_token' | 'invalid_response' |
+  'response_too_large' | 'invalid_json' | 'request_timeout' | 'transport_failure' | 'http_status' |
+  'redirect_rejected' | 'task_identity_mismatch' | 'task_failed' | 'invalid_analysis' |
+  'latest_analysis_mismatch' | 'quality_gate_not_green' | 'verification_failed';
+type Diagnostic = Readonly<{
+  reason: FailureReason; endpoint?: string; httpStatus?: number; gateStatus?: string; failedConditions?: string[];
+}>;
+
+export class SubmissionVerificationFailure extends Error {
+  constructor(readonly diagnostic: Diagnostic) {
+    super('Submission verification blocked');
+    this.name = 'SubmissionVerificationFailure';
+  }
+}
+
+function blocked(reason: FailureReason = 'invalid_response', details: Omit<Diagnostic, 'reason'> = {}): never {
+  throw new SubmissionVerificationFailure({ reason, ...details });
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -36,22 +51,23 @@ function trustedSha(env: Readonly<Record<string, string | undefined>>): string {
     env.GITHUB_REPOSITORY !== 'chukkaboi0608/arima' ||
     env.GITHUB_REF !== 'refs/heads/main' || env.GITHUB_EVENT_NAME !== 'push' ||
     typeof sha !== 'string' || !/^[0-9a-f]{40}(?![\s\S])/.test(sha)
-  ) blocked();
+  ) blocked('invalid_context');
   return sha;
 }
 
 function reportTaskId(report: string): string {
-  if (Buffer.byteLength(report) > reportLimit) blocked();
+  if (Buffer.byteLength(report) > reportLimit) blocked('invalid_report');
   const fields = new Map<string, string>();
   for (const line of report.split(/\r?\n/)) {
     const equals = line.indexOf('=');
     const name = equals < 0 ? line : line.slice(0, equals);
     if (name !== 'projectKey' && name !== 'ceTaskId') continue;
-    if (equals < 0 || fields.has(name)) blocked();
+    if (equals < 0 || fields.has(name)) blocked('invalid_report');
     fields.set(name, line.slice(equals + 1));
   }
-  if (fields.get('projectKey') !== project) blocked();
-  return id(fields.get('ceTaskId'));
+  if (fields.get('projectKey') !== project) blocked('invalid_report');
+  try { return id(fields.get('ceTaskId')); }
+  catch { blocked('invalid_report'); }
 }
 
 async function readReport(): Promise<string> {
@@ -91,11 +107,13 @@ async function readJson(body: ReadableStream<Uint8Array>, signal: AbortSignal, c
         done = true;
         break;
       }
-      if (chunk.value.byteLength > responseLimit - length) blocked();
+      if (chunk.value.byteLength > responseLimit - length) blocked('response_too_large');
       buffer.set(chunk.value, length);
       length += chunk.value.byteLength;
     }
-    const data: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length)));
+    let data: unknown;
+    try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length))); }
+    catch { blocked('invalid_json'); }
     checkTime();
     return object(data);
   } finally {
@@ -114,7 +132,7 @@ export async function verifySubmission(
   const ceTaskId = reportTaskId(report);
   const token = env.ARIMA_SONAR_TOKEN;
   // RFC 6750 Bearer token syntax, with no whitespace or trailing newline.
-  if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*(?![\s\S])/.test(token)) blocked();
+  if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*(?![\s\S])/.test(token)) blocked('invalid_token');
   const taskUrl = `https://sonarqube.us/api/ce/task?id=${ceTaskId}`;
 
   const deadline = now() + verificationLimit;
@@ -130,37 +148,48 @@ export async function verifySubmission(
     const controller = new AbortController();
     const { signal } = controller;
     const checkTime = () => {
-      if (signal.aborted || now() >= requestDeadline) blocked();
+      if (signal.aborted || now() >= requestDeadline) blocked('request_timeout', { endpoint: path });
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const expired = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
-          reject(new Error('Submission verification blocked'));
+          reject(new SubmissionVerificationFailure({ reason: 'request_timeout', endpoint: path }));
         }, timeout);
       });
       const request = (async () => {
         checkTime();
-        const response = await transport(url, {
-          method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
-          ...(url.href === taskUrl ? { headers: { Authorization: `Bearer ${token}` } } : {}),
-        });
-        const { body } = response;
+        let response: Response;
         try {
-          checkTime();
-          if (response.status !== 200 || response.redirected || !body) blocked();
-        } catch {
+          response = await transport(url, {
+            method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
+            ...(url.href === taskUrl ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+          });
+        } catch { blocked(signal.aborted ? 'request_timeout' : 'transport_failure', { endpoint: path }); }
+        const { body } = response;
+        checkTime();
+        if (response.redirected) {
           void body?.cancel().catch(() => {});
-          blocked();
+          blocked('redirect_rejected', { endpoint: path, httpStatus: response.status });
         }
-        return readJson(body, signal, checkTime);
+        if (response.status !== 200) {
+          void body?.cancel().catch(() => {});
+          blocked('http_status', { endpoint: path, httpStatus: response.status });
+        }
+        if (!body) blocked('invalid_response', { endpoint: path, httpStatus: response.status });
+        try { return await readJson(body, signal, checkTime); }
+        catch (error) {
+          if (error instanceof SubmissionVerificationFailure) throw error;
+          blocked(signal.aborted ? 'request_timeout' : 'invalid_response', { endpoint: path, httpStatus: response.status });
+        }
       })();
       const data = await Promise.race([request, expired]);
       checkTime();
       return data;
-    } catch {
-      blocked();
+    } catch (error) {
+      if (error instanceof SubmissionVerificationFailure) throw error;
+      blocked('transport_failure', { endpoint: path });
     } finally {
       clearTimeout(timer);
     }
@@ -170,12 +199,15 @@ export async function verifySubmission(
   for (;;) {
     const { task: value } = await get('ce/task', { id: ceTaskId });
     const task = object(value);
-    if (task.id !== ceTaskId || task.componentKey !== project || task.type !== 'REPORT') blocked();
+    if (task.id !== ceTaskId || task.componentKey !== project || task.type !== 'REPORT') {
+      blocked('task_identity_mismatch', { endpoint: 'ce/task' });
+    }
     if (task.status === 'SUCCESS') {
-      analysisId = id(task.analysisId);
+      try { analysisId = id(task.analysisId); }
+      catch { blocked('invalid_analysis', { endpoint: 'ce/task' }); }
       break;
     }
-    if (task.status !== 'PENDING' && task.status !== 'IN_PROGRESS') blocked();
+    if (task.status !== 'PENDING' && task.status !== 'IN_PROGRESS') blocked('task_failed', { endpoint: 'ce/task' });
     const delay = Math.min(pollInterval, deadline - now());
     if (delay <= 0) blocked();
     await wait(delay);
@@ -183,14 +215,30 @@ export async function verifySubmission(
 
   async function requireLatest() {
     const { analyses } = await get('project_analyses/search', { project, branch: 'main', ps: '1' });
-    if (!Array.isArray(analyses)) blocked();
+    if (!Array.isArray(analyses)) blocked('invalid_response', { endpoint: 'project_analyses/search' });
     const latest = object(analyses[0]);
-    if (latest.key !== analysisId || latest.revision !== sha) blocked();
+    if (latest.key !== analysisId || latest.revision !== sha) {
+      blocked('latest_analysis_mismatch', { endpoint: 'project_analyses/search' });
+    }
   }
 
   await requireLatest();
   const { projectStatus } = await get('qualitygates/project_status', { analysisId });
-  if (object(projectStatus).status !== 'OK') blocked();
+  const gate = object(projectStatus);
+  const gateStatus = gate.status;
+  if (gateStatus !== 'OK') {
+    const failedConditions = Array.isArray(gate.conditions) && gate.conditions.length <= 32
+      ? Array.from(new Set(gate.conditions.flatMap(condition => {
+        if (!condition || typeof condition !== 'object' || Array.isArray(condition)) return [];
+        const item = condition as Record<string, unknown>;
+        return item.status === 'ERROR' && typeof item.metricKey === 'string' &&
+          /^[a-z][a-z0-9_]{0,63}$/.test(item.metricKey) ? [item.metricKey] : [];
+      })))
+      : [];
+    blocked('quality_gate_not_green', { endpoint: 'qualitygates/project_status',
+      gateStatus: gateStatus === 'ERROR' || gateStatus === 'NONE' ? gateStatus : 'unknown',
+      ...(failedConditions.length ? { failedConditions } : {}) });
+  }
   await requireLatest();
   return { project, sha, ceTaskId, analysisId, status: 'OK' as const };
 }
@@ -199,8 +247,10 @@ async function main() {
   try {
     trustedSha(process.env);
     console.log(JSON.stringify(await verifySubmission(process.env, await readReport())));
-  } catch {
-    console.error(JSON.stringify({ project, status: 'BLOCKED' }));
+  } catch (error) {
+    const diagnostic = error instanceof SubmissionVerificationFailure ? error.diagnostic :
+      { reason: 'verification_failed' as const };
+    console.error(JSON.stringify({ project, status: 'BLOCKED', ...diagnostic }));
     process.exitCode = 1;
   }
 }

@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { type SonarOperation, readSonarWireObject, sonarTools } from '../adapters/sonar-receipt.js';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
 import { createHostedSonarProxy } from './hosted-sonar-proxy.js';
@@ -21,6 +22,32 @@ function checkDirectory(fd: number) {
   const stat = fstatSync(fd);
   if (stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o700 || !stat.isDirectory()) invalid();
   return stat;
+}
+
+export function openPrivateSonarLeaseDirectory(root: string, path: string) {
+  if (!absoluteLocalPath(path) || dirname(dirname(path)) !== root) invalid();
+  const scopeName = basename(dirname(path));
+  const slot = basename(path);
+  if (!scopeName.startsWith('m1-tirion-') || !slot.startsWith(sonarProxyLeasePrefix)) invalid();
+  const lease = slot.slice(sonarProxyLeasePrefix.length);
+  if (!/^\d+-\d+-\d+-\d+$/.test(lease)) invalid();
+
+  let leaseFd: number | undefined;
+  try {
+    withPrivateTirionRoleRoot(root, rootFd => {
+      const scopeFd = openSync(`${fdPath(rootFd)}/${scopeName}`, READ_LOCAL | constants.O_DIRECTORY);
+      try {
+        checkDirectory(scopeFd);
+        leaseFd = openSync(`${fdPath(scopeFd)}/${slot}`, READ_LOCAL | constants.O_DIRECTORY);
+        checkDirectory(leaseFd);
+      } finally { closeSync(scopeFd); }
+    });
+  } catch {
+    if (leaseFd !== undefined) closeSync(leaseFd);
+    invalid();
+  }
+  if (leaseFd === undefined) invalid();
+  return { lease, close: () => closeSync(leaseFd!) };
 }
 function withActiveLock<T>(root: string, fn: (fd: number) => T) {
   return withPrivateTirionRoleRoot(root, fd => {

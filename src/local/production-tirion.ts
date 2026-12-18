@@ -49,9 +49,11 @@ function registration(json: string, root: string) {
   const data = commandData(json, 'mcp.show');
   const empty = (value: unknown) => value == null || value === '' || equal(value, {}) || equal(value, []);
   const tools = data.enabled_tools;
+  const expectedTools = Object.keys(sonarTools);
   if (data.name !== 'sonarqube_ci' || data.enabled !== true || data.required !== true || data.transport !== 'stdio' ||
       data.command !== process.execPath || !equal(data.args, [proxyEntry]) || data.cwd !== root ||
-      !Array.isArray(tools) || !equal([...tools].sort(), Object.keys(sonarTools).sort()) ||
+      !Array.isArray(tools) || tools.length !== expectedTools.length || tools.some(tool => typeof tool !== 'string') ||
+      expectedTools.some(tool => !tools.includes(tool)) ||
       !equal(data.env_credentials, [sonarProxyBearerBinding]) || !empty(data.env) ||
       !empty(data.http_headers) || !empty(data.env_http_headers) || !empty(data.url) ||
       Object.entries(data).some(([key, value]) => key !== 'env_credentials' &&

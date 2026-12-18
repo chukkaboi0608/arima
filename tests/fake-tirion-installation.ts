@@ -47,7 +47,8 @@ if (args[0] === 'subagent') {
   } else if (rest[0] === 'mcp') {
     assert.deepEqual(rest,['mcp','show','sonarqube_ci','--json']);
     wrap({name:'sonarqube_ci',enabled:true,required:true,transport:'stdio',command:process.execPath,args:[proxy],cwd:root,
-      enabled_tools:['get_project_quality_gate_status','search_sonar_issues_in_projects'],
+      enabled_tools:fault==='registration-tools' ? ['get_project_quality_gate_status','get_project_quality_gate_status'] :
+        ['get_project_quality_gate_status','search_sonar_issues_in_projects'],
       env:fault==='registration'?{unexpected:'synthetic'}:{},env_credentials:['ARIMA_SONAR_MCP_BEARER'],http_headers:{},env_http_headers:{}});
   } else if (rest[0] === 'permissions') {
     const target=val('--target');
