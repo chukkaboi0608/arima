@@ -33,10 +33,23 @@ async function inspect(type: 'image' | 'container', ref: string, signal?: AbortS
   return value;
 }
 
+const maxPytestTimeoutCapMs = 120_000;
+
+/** Validate the trusted caller's optional cap before starting any work. */
+export function validateBaselinePytestTimeoutCap(timeoutCapMs?: number): void {
+  if (timeoutCapMs !== undefined &&
+      (!Number.isInteger(timeoutCapMs) || timeoutCapMs < 1 || timeoutCapMs > maxPytestTimeoutCapMs)) {
+    throw new RangeError(`Baseline pytest: timeout cap must be an integer in [1, ${maxPytestTimeoutCapMs}] ms.`);
+  }
+}
+
 /** Trusted broker only: use the derived ID and provenance from the approved stage, never worker input. */
-export async function runBaselinePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal?: AbortSignal) {
+export async function runBaselinePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal?: AbortSignal,
+  pytestTimeoutCapMs?: number) {
+  validateBaselinePytestTimeoutCap(pytestTimeoutCapMs);
   signal?.throwIfAborted();
   const plan = buildBaselinePytestPlan(imageId);
+  const attachTimeoutMs = Math.min(plan.timeoutMs, pytestTimeoutCapMs ?? plan.timeoutMs);
   const labels = provenance.map(key => {
     const label = `arima.baseline.${key}` as const;
     const value = stageLabels[label];
@@ -99,7 +112,7 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
         mounts.length > 1 || mounts.some(m => record(m)?.Type !== 'tmpfs' || record(m)?.Destination !== scratch || record(m)?.Source !== '')) {
       throw new Error('Baseline pytest: container isolation or command mismatch.');
     }
-    const run = await execBaselineDocker('start', ['-a', '-i', containerId], { timeoutMs: plan.timeoutMs, signal,
+    const run = await execBaselineDocker('start', ['-a', '-i', containerId], { timeoutMs: attachTimeoutMs, signal,
       stdin: Buffer.from(plan.stdin), stdoutLimitBytes: plan.logLimit, stderrLimitBytes: plan.logLimit });
     requireOk(run, 'start');
     state(await inspect('container', containerId, signal), 'exited');
