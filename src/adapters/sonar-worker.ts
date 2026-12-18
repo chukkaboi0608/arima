@@ -131,7 +131,7 @@ export async function runProductionSonar(store: LedgerStore, configPath: string,
         maxRequests, limits, async () => {
           let capture: Awaited<ReturnType<IsolatedSonarLauncher>>;
           try { capture = await launch(invocation); }
-          catch { throw new Error('Ambiguous supervised Tirion dispatch.'); }
+          catch (error) { throw new Error('Ambiguous supervised Tirion dispatch.', { cause: error }); }
           if (!capture || capture.invocationId !== invocationId || capture.providerProfile !== plan.providerProfile ||
               capture.baseModel !== plan.baseModel) throw new Error('Unpaired supervised Tirion capture.');
           const parsed = parse(capture.jsonl, capture.aggregate);

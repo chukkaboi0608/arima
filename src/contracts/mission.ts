@@ -2,15 +2,14 @@ import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readlinkSync, readSync } from 'node:fs';
 import { basename, dirname } from 'node:path/posix';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from '../local/files.js';
+import { baselinePins, isBaselineSha, scannerBaselineSha, type BaselineSha } from './baseline-pins.js';
 
-const REPOSITORY = 'pytransitions/transitions';
-const BASELINE = 'bd42b38f3627e6bca7274fb4d9af2e105f75da7c';
 const MAX_BYTES = 64 * 1024;
 
 export interface MissionConfig {
   readonly schemaVersion: 1;
-  readonly repository: typeof REPOSITORY;
-  readonly baselineSha: typeof BASELINE;
+  readonly repository: typeof baselinePins[BaselineSha]['repository'];
+  readonly baselineSha: BaselineSha;
   readonly targetRoot: string;
   readonly publicContractPaths: readonly string[];
   readonly allowedPaths: readonly string[];
@@ -168,7 +167,12 @@ export function preflightWithPins(configPath: string, approvalPath: string, nowM
     const configSha256 = createHash('sha256').update(raw).digest('hex');
     const config = exact(raw, CONFIG_KEYS, OPTIONAL_CONFIG_KEYS);
     const root = config.targetRoot;
-    if (config.schemaVersion !== 1 || config.repository !== REPOSITORY || config.baselineSha !== BASELINE ||
+    const { baselineSha } = config;
+    if (config.schemaVersion !== 1 || !isBaselineSha(baselineSha) ||
+        config.repository !== baselinePins[baselineSha].repository ||
+        (baselineSha === scannerBaselineSha &&
+          (config.sonarOrganization !== baselinePins[baselineSha].sonar.organization ||
+           config.sonarProjectKey !== baselinePins[baselineSha].sonar.project)) ||
         !absoluteLocalPath(root) || !relativePaths(config.publicContractPaths) || !relativePaths(config.allowedPaths) ||
         config.testProfile !== 'pytest' || !futureUtc(config.deadlineUtc, nowMs) ||
         !positive(config.requestLimit, 10_000) || !positive(config.concurrency, 2) ||
@@ -190,7 +194,7 @@ export function preflightWithPins(configPath: string, approvalPath: string, nowM
         const stat = fstatSync(ancestor, { bigint: true });
         if (stat.dev === dev && stat.ino === ino) reject();
       });
-      if (approval.schemaVersion !== 1 || approval.baselineSha !== BASELINE || approval.authorized !== true ||
+      if (approval.schemaVersion !== 1 || approval.baselineSha !== baselineSha || approval.authorized !== true ||
           approval.configSha256 !== configSha256 || readlinkSync(fdPath(target)) !== root) reject();
       return { dev, ino };
     });

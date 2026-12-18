@@ -50,13 +50,17 @@ function registration(json: string, root: string) {
   const empty = (value: unknown) => value == null || value === '' || equal(value, {}) || equal(value, []);
   const tools = data.enabled_tools;
   const expectedTools = Object.keys(sonarTools);
+  // Pinned Tirion reports an inert OAuth status object even for a stdio server
+  // that authenticates exclusively with its protected environment binding.
+  if (data.oauth !== undefined && !equal(data.oauth, { server: 'sonarqube_ci', authenticated: false,
+    resource_url: null, issuer: null, client_id: null, has_refresh_token: false, expires_at: null, scopes: [] })) refuse();
   if (data.name !== 'sonarqube_ci' || data.enabled !== true || data.required !== true || data.transport !== 'stdio' ||
       data.command !== process.execPath || !equal(data.args, [proxyEntry]) || data.cwd !== root ||
       !Array.isArray(tools) || tools.length !== expectedTools.length || tools.some(tool => typeof tool !== 'string') ||
       expectedTools.some(tool => !tools.includes(tool)) ||
       !equal(data.env_credentials, [sonarProxyBearerBinding]) || !empty(data.env) ||
       !empty(data.http_headers) || !empty(data.env_http_headers) || !empty(data.url) ||
-      Object.entries(data).some(([key, value]) => key !== 'env_credentials' &&
+      Object.entries(data).some(([key, value]) => key !== 'env_credentials' && key !== 'oauth' &&
         /env|auth|header|token|secret|credential/i.test(key) && !empty(value))) refuse();
 }
 
@@ -158,6 +162,7 @@ export async function withProductionTirion<T>(installation: TirionInstallation, 
         'Return only {"observed":true} for the completed observation. Do not call any tools.';
       if (invocation.prompt !== prompt) refuse();
       active = true; scopeKey = invocation.scope; omegaRun = invocation.omegaRunId;
+      let phase = 'role setup';
       try {
         const stage = join(scope, first ? 'investigation' : 'resume');
         mkdirSync(stage, { mode: 0o700 });
@@ -170,11 +175,13 @@ export async function withProductionTirion<T>(installation: TirionInstallation, 
         const inspect = (name: string, argv: string[]) => runTirionChild(tirion, [...configArgs, ...argv], { cwd: workspace, env,
           output: join(stage, name), timeout: remaining(), limit: 64 * 1024, signal: invocation.signal });
         if (configSet) {
+          phase = 'role configuration';
           checkAskRoute(roleRoot, configSet, providerProfile, baseModel);
           const validation = commandData(await inspect('config-validation.json', ['config', 'validate', '--strict', '--json']), 'config.validate');
           if (validation.ok !== true && validation.valid !== true && validation.status !== 'ok') refuse();
         }
         const execute = async (lease?: string) => {
+          phase = 'Omega child';
           const resultFile = join(stage, 'result.json');
           const tmp = lease ? join(scope, `${sonarProxyLeasePrefix}${lease}`) : scratch;
           if (lease) mkdirSync(tmp, { mode: 0o700 });
@@ -188,6 +195,7 @@ export async function withProductionTirion<T>(installation: TirionInstallation, 
             env: { ...env, TMPDIR: tmp }, output: join(stage, 'omega.json'), timeout: ms,
             limit: brokerLimit, resultFile, resultLimit: captureLimit, signal: invocation.signal });
           if (Date.now() >= stageDeadline || invocation.signal?.aborted) refuse();
+          phase = 'Tirion receipt';
           const jsonl = readOmegaCapture(outer), aggregate = readTirionCapture(resultFile, captureLimit);
           const result = readSonarWireObject(aggregate), restrictions = obj(result.effective_restrictions);
           if (restrictions.no_subagents !== true || restrictions.no_memory_auto_save !== true ||
@@ -204,18 +212,20 @@ export async function withProductionTirion<T>(installation: TirionInstallation, 
         };
         if (!first) return await execute();
         return await withSonarInvocationGrant(roleRoot, { operation, projectKey, deadlineMs: stageDeadline }, async lease => {
+          phase = 'MCP registration';
           registration(await inspect('registration.json', ['mcp', 'show', 'sonarqube_ci', '--json']), roleRoot);
           const permission = async (file: string, target: string, decision: 'Allow' | 'Deny') => {
             const data = commandData(await inspect(file, ['permissions', 'check', 'mcp', '--target', target, '--json']), 'permissions.check');
             if (data.normalized_target !== target || data.decision !== decision) refuse();
           };
+          phase = 'MCP permissions';
           await permission('permission-read.json', tool, 'Allow');
           await permission('permission-mutation.json', mutation, 'Deny');
           return execute(lease);
         });
       } catch (error) {
         finished = true;
-        throw error;
+        throw new Error(`Production Tirion failed at ${phase}.`, { cause: error });
       } finally {
         active = false;
         if (!first || plan.strategy === 'single-stage') finished = true;

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
-import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
+import { isBaselineTree } from '../contracts/baseline-pins.js';
 import { execBaselineDocker, type BaselineDockerExecResult } from './baseline-docker-exec.js';
 import { baselineLifetime, type BaselineJournalBinding } from './baseline-lifetime.js';
 import { buildBaselinePytestPlan, validateBaselinePytestEvidence } from './baseline-pytest-plan.js';
@@ -55,7 +55,7 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
   const labels = provenance.map(key => {
     const label = `arima.baseline.${key}` as const;
     const value = stageLabels[label];
-    const valid = key === 'source-tree' ? value === APPROVED_BASELINE_TREE : key === 'base-image'
+    const valid = key === 'source-tree' ? isBaselineTree(value) : key === 'base-image'
       ? typeof value === 'string' && value.startsWith('sha256:') && fullId(value.slice(7))
       : fullId(value);
     if (!Object.hasOwn(stageLabels, label) || !valid) {

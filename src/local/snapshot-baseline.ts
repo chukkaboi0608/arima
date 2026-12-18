@@ -4,11 +4,9 @@ import {
   type BigIntStats,
 } from 'node:fs';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
+import { baselinePins, upstreamBaselineSha, type BaselineSha } from '../contracts/baseline-pins.js';
 
-// Upstream Git SHA-1 root tree of the approved PyTransitions commit bd42b38f3627e6bca7274fb4d9af2e105f75da7c.
-export const APPROVED_BASELINE_TREE = '6c6ca86a938b6ee92345325d831437372528ac2d';
-// Independent pin of the same source tree in Git SHA-256 object format.
-const APPROVED_BASELINE_TREE_SHA256 = '36e876eb85adc833d8357f9f6a615f69ff26a09328ec67ee4febaafae1f35004';
+export const APPROVED_BASELINE_TREE = baselinePins[upstreamBaselineSha].tree;
 const MiB = 1024 * 1024;
 const maxEntries = 4096;
 const maxDepth = 32;
@@ -58,8 +56,8 @@ function capturedFile(path: string, mode: CapturedSnapshotFile['mode'], bytes: B
 }
 
 /** Verify only the existing private source tree, without running Git or the workload. */
-export function verifyApprovedSnapshot(workspace: string): void {
-  verifySnapshotTree(workspace, APPROVED_BASELINE_TREE_SHA256);
+export function verifyApprovedSnapshot(workspace: string, sha: BaselineSha = upstreamBaselineSha): void {
+  verifySnapshotTree(workspace, baselinePins[sha].treeSha256);
 }
 
 /** The expected digest must be trusted, never taken from the snapshot. The operator must
@@ -69,9 +67,10 @@ export function verifySnapshotTree(workspace: string, expectedTree: string): voi
 }
 
 /** Capture against the pinned SHA-256 digest, then label with the upstream Git OID. */
-export function captureApprovedSnapshot(workspace: string): CapturedSnapshot {
-  const snapshot = captureSnapshotTree(workspace, APPROVED_BASELINE_TREE_SHA256);
-  return Object.freeze({ ...snapshot, treeDigest: APPROVED_BASELINE_TREE });
+export function captureApprovedSnapshot(workspace: string, sha: BaselineSha = upstreamBaselineSha): CapturedSnapshot {
+  const pin = baselinePins[sha];
+  const snapshot = captureSnapshotTree(workspace, pin.treeSha256);
+  return Object.freeze({ ...snapshot, treeDigest: pin.tree });
 }
 
 /** Keep the staging tree private and immutable during capture. Use only a trusted expected

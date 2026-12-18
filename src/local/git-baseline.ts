@@ -5,12 +5,11 @@ import {
   readlinkSync, readSync, rmSync, rmdirSync, symlinkSync, writeFileSync, type BigIntStats,
 } from 'node:fs';
 import { fdPath, READ_LOCAL, withDirectory } from './files.js';
+import { baselinePins, isBaselineSha } from '../contracts/baseline-pins.js';
 
 const SHA = /^[0-9a-f]{40}(?![\s\S])/;
 const REF = /^refs\/heads\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*(?![\s\S])/;
 const MiB = 1024 * 1024;
-// Independent pin of the raw commit payload (without the Git object header).
-const APPROVED_COMMIT_PAYLOAD_SHA256 = '0ab9381d54b1836190ae2964be6c37e1826ac1b0153a623e05ed5e66f4123e17';
 
 export interface CheckoutIdentity { readonly dev: bigint; readonly ino: bigint }
 
@@ -203,8 +202,8 @@ function readObject(git: number, sha: string, scratch: number, cwd: string, chec
     const payload = run(['cat-file', 'commit', sha]);
     // A commit on stdin has no path-based filters; without -w, Git only computes the protocol OID.
     const oid = run(['hash-object', '-t', 'commit', '--stdin'], payload);
-    if (!oid.equals(Buffer.from(`${sha}\n`)) ||
-        createHash('sha256').update(payload).digest('hex') !== APPROVED_COMMIT_PAYLOAD_SHA256) reject();
+    if (!oid.equals(Buffer.from(`${sha}\n`)) || !isBaselineSha(sha) ||
+        createHash('sha256').update(payload).digest('hex') !== baselinePins[sha].commitPayloadSha256) reject();
   } finally {
     for (const fd of fds) closeSync(fd);
   }

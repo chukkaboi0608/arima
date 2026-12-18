@@ -6,16 +6,19 @@ import {
 import { runBaselinePytest, validateBaselinePytestTimeoutCap } from '../adapters/baseline-pytest-run.js';
 import { assertBaselineRecoveryCheckpoint, hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
+import { baselinePins, type BaselineSha } from '../contracts/baseline-pins.js';
 import { preflightWithPins } from '../contracts/mission.js';
 import { effectiveMissionIdentity } from '../contracts/mission-identity.js';
 import { acquireBaselineBrokerLease, LedgerStore, type Mission, type MissionPins } from '../ledger/store.js';
 import { runMissionBaseline } from '../mission-baseline.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 
-async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, binding: BaselineJournalBinding,
+type ProductionPins = Readonly<MissionPins & { baselineSha: BaselineSha }>;
+
+async function executeBaseline(workspace: string, pins: ProductionPins, binding: BaselineJournalBinding,
   signal?: AbortSignal, pytestTimeoutCapMs?: number) {
   signal?.throwIfAborted();
-  const image = await buildBaselineImage(workspace, signal, binding);
+  const image = await buildBaselineImage(workspace, signal, binding, pins.baselineSha);
   const result = await withBaselineCleanup(async () => {
     signal?.throwIfAborted();
     return runBaselinePytest(image.imageId, {
@@ -51,7 +54,7 @@ async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, b
 const recoveryOrder = ['pytest', 'installer', 'image'] as const;
 const stageKeys = ['baseImageId', 'sourceTreeDigest', 'sourceArchiveSha256', 'wheelManifestDigest', 'wheelArchiveSha256'] as const;
 
-async function reconcileBaseline(store: LedgerStore, pins: MissionPins, mission: Mission, signal?: AbortSignal) {
+async function reconcileBaseline(store: LedgerStore, pins: ProductionPins, mission: Mission, signal?: AbortSignal) {
   if (!(Date.parse(pins.deadlineUtc) > Date.now())) throw new Error('Mission deadline has expired.');
   assertBaselineRecoveryCheckpoint(store, pins, mission);
   const operations = store.listUnresolved(pins.id, '', recoveryOrder.length + 1);
@@ -60,6 +63,7 @@ async function reconcileBaseline(store: LedgerStore, pins: MissionPins, mission:
   if (operations.length > recoveryOrder.length) throw invalidBatch();
   for (const operation of operations) {
     const descriptor = validateBaselineOwnershipDescriptor(store.getIntentDescriptor(pins.id, operation.id));
+    if (descriptor.sourceTreeDigest !== baselinePins[pins.baselineSha].tree) throw invalidBatch();
     const expected = baselineLifetimeOperation(descriptor);
     if (operation.kind !== expected.kind || operation.id !== expected.id || batch.has(descriptor.kind)) throw invalidBatch();
     batch.set(descriptor.kind, { id: operation.id, descriptor });
@@ -116,7 +120,7 @@ export async function runProductionBaseline(workspace: string, configPath: strin
     release, 'Production baseline and broker lease release failed.');
 }
 
-async function runLeasedBaseline(workspace: string, ledgerPath: string, pins: Readonly<MissionPins>,
+async function runLeasedBaseline(workspace: string, ledgerPath: string, pins: ProductionPins,
   approved: Readonly<Omit<MissionPins, 'id'>>, signal?: AbortSignal, pytestTimeoutCapMs?: number) {
   const { id: missionId, configSha256, baselineSha, deadlineUtc } = pins;
   const store = new LedgerStore(ledgerPath);
@@ -140,7 +144,7 @@ async function runLeasedBaseline(workspace: string, ledgerPath: string, pins: Re
         preflight: () => approved,
         baseline: async (checked, journal) => {
           try {
-            execution = await executeBaseline(workspace, checked, Object.freeze({ missionId: checked.id, journal }),
+            execution = await executeBaseline(workspace, pins, Object.freeze({ missionId: checked.id, journal }),
               signal, pytestTimeoutCapMs);
             signal?.throwIfAborted();
             return execution.proof;

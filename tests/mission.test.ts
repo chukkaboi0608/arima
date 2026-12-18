@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DEFAULT_RUNTIME_INFERENCE, preflight, preflightWithPins, runtimeInferenceConfig, type MissionConfig } from '../src/contracts/mission.js';
+import { baselinePins, scannerBaselineSha } from '../src/contracts/baseline-pins.js';
 
 const now = Date.parse('2030-01-01T00:00:00Z');
 const linux = { skip: process.platform !== 'linux' };
@@ -53,6 +54,23 @@ test('preflights an authorized configuration without inspecting the checkout', l
   assert.deepEqual(approved.config, config);
   assert.equal(approved.configSha256, createHash('sha256').update(raw).digest('hex'));
   assert.throws(() => preflightWithPins(configPath, approvalPath, now), failure);
+});
+
+test('the scanner baseline needs its own exact approval and target binding', linux, t => {
+  const { config, configPath, approvalPath, sign, rejects } = fixture(t);
+  const scannerPin = baselinePins[scannerBaselineSha];
+  const scanner = { ...config, baselineSha: scannerBaselineSha, repository: scannerPin.repository,
+    sonarOrganization: scannerPin.sonar.organization, sonarProjectKey: scannerPin.sonar.project };
+  sign(JSON.stringify(scanner));
+  rejects();
+  sign(JSON.stringify(scanner), { baselineSha: scannerBaselineSha });
+  assert.deepEqual(preflight(configPath, approvalPath, now), scanner);
+  for (const invalid of [
+    { repository: config.repository }, { sonarProjectKey: config.sonarProjectKey }, { sonarOrganization: config.sonarOrganization },
+  ]) {
+    sign(JSON.stringify({ ...scanner, ...invalid }), { baselineSha: scannerBaselineSha });
+    rejects();
+  }
 });
 
 test('defaults inference to Gemini Flash-Lite and accepts an explicit provider-agnostic route', linux, t => {

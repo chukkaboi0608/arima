@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 import type { LedgerStore, Mission, MissionPins, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
-import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
+import { baselinePins, isBaselineSha } from '../contracts/baseline-pins.js';
 
 const states = ['CREATED', 'PREFLIGHT', 'BASELINED'] as const;
 const nodes = ['preflight', 'baseline'] as const;
@@ -68,14 +68,16 @@ function matches(value: unknown, pattern: RegExp): value is string {
   return typeof value === 'string' && pattern.test(value);
 }
 
-function validateProvenance(value: unknown): ProductionBaselineProvenance {
+function validateProvenance(value: unknown, baselineSha: string): ProductionBaselineProvenance {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Missing production baseline provenance.');
   }
   const { imageId, baseImageId, sourceTreeDigest, sourceArchiveSha256, wheelManifestDigest, wheelArchiveSha256,
     containerId, testsSkipped } = value as Record<string, unknown>;
   if (!matches(imageId, imageIdPattern) || !matches(baseImageId, imageIdPattern) || imageId === baseImageId ||
-      sourceTreeDigest !== APPROVED_BASELINE_TREE || !matches(sourceArchiveSha256, digestPattern) ||
+      typeof sourceTreeDigest !== 'string' || !isBaselineSha(baselineSha) ||
+      sourceTreeDigest !== baselinePins[baselineSha].tree ||
+      !matches(sourceArchiveSha256, digestPattern) ||
       !matches(wheelManifestDigest, digestPattern) || !matches(wheelArchiveSha256, digestPattern) ||
       !matches(containerId, digestPattern) || typeof testsSkipped !== 'number' ||
       !Number.isSafeInteger(testsSkipped) || testsSkipped < 0) {
@@ -110,7 +112,8 @@ function validateBaselineProof(pins: MissionPins, value: unknown, requireProduct
       timedOut !== false || oom !== false || stdoutTruncated !== false || stderrTruncated !== false) {
     throw new Error('Unsuccessful or incomplete baseline broker evidence.');
   }
-  const provenance = rawProvenance !== undefined || requireProductionProof ? validateProvenance(rawProvenance) : undefined;
+  const provenance = rawProvenance !== undefined || requireProductionProof
+    ? validateProvenance(rawProvenance, pins.baselineSha) : undefined;
   // Project only validated, bounded scalars. Nothing else from the callback reaches the SDK or ledger.
   const report = { brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom, stdoutTruncated, stderrTruncated,
     ...(provenance === undefined ? {} : { provenance }) };

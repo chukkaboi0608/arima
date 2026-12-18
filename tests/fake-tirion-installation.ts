@@ -49,7 +49,9 @@ if (args[0] === 'subagent') {
     wrap({name:'sonarqube_ci',enabled:true,required:true,transport:'stdio',command:process.execPath,args:[proxy],cwd:root,
       enabled_tools:fault==='registration-tools' ? ['get_project_quality_gate_status','get_project_quality_gate_status'] :
         ['get_project_quality_gate_status','search_sonar_issues_in_projects'],
-      env:fault==='registration'?{unexpected:'synthetic'}:{},env_credentials:['ARIMA_SONAR_MCP_BEARER'],http_headers:{},env_http_headers:{}});
+      env:fault==='registration'?{unexpected:'synthetic'}:{},env_credentials:['ARIMA_SONAR_MCP_BEARER'],http_headers:{},env_http_headers:{},
+      oauth:{server:'sonarqube_ci',authenticated:fault==='registration-oauth',resource_url:null,issuer:null,client_id:null,
+        has_refresh_token:false,expires_at:null,scopes:[]}});
   } else if (rest[0] === 'permissions') {
     const target=val('--target');
     stamp('permission-trace',target);
