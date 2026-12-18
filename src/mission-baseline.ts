@@ -1,9 +1,9 @@
-import { runMissionWorkflow, type BaselineProof } from './adapters/omega.js';
+import { runMissionWorkflow, type BaselineProof, type ProductionBaselineProof } from './adapters/omega.js';
 import type { LedgerStore, MissionPins } from './ledger/store.js';
 
 type PreflightProof = Readonly<Omit<MissionPins, 'id'>>;
 
-interface OperatorAdapters {
+interface OperatorAdapters<Proof extends BaselineProof> {
   /** Validate operator approval and the pinned checkout; return the pins actually checked. */
   preflight(): PreflightProof | Promise<PreflightProof>;
   /**
@@ -12,12 +12,17 @@ interface OperatorAdapters {
    * brokerSucceeded requires a clean broker run, including attach, inspect and cleanup;
    * the Docker result's container exit code alone does not establish this.
    */
-  baseline(pins: Readonly<MissionPins>): Promise<BaselineProof>;
+  baseline(pins: Readonly<MissionPins>): Promise<Proof>;
 }
+
+type BaselineAdapters =
+  (OperatorAdapters<ProductionBaselineProof> & { requireProductionProof: true }) |
+  (OperatorAdapters<BaselineProof> & { requireProductionProof?: false });
 
 /** Trusted operator entry point for a fresh M1 run; never called by the PREFLIGHT CLI. */
 export async function runMissionBaseline(store: LedgerStore, expected: MissionPins,
-  adapters: OperatorAdapters): Promise<void> {
+  adapters: BaselineAdapters, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const { id, configSha256, baselineSha, deadlineUtc } = expected;
   const pins = Object.freeze({ id, configSha256, baselineSha, deadlineUtc });
   // Do not adopt an existing checkpoint that could have come from different steps.
@@ -26,17 +31,17 @@ export async function runMissionBaseline(store: LedgerStore, expected: MissionPi
     throw new Error('A fresh mission is required for M1 baseline orchestration.');
   }
   let preflightChecked = false;
-  await runMissionWorkflow(store, pins, {
-    requireBaselineProof: true,
-    preflight: async () => {
-      const checked = await adapters.preflight();
-      if (!checked || checked.configSha256 !== configSha256 || checked.baselineSha !== baselineSha ||
-          checked.deadlineUtc !== deadlineUtc) throw new Error('Preflight proof does not match the mission pins.');
-      preflightChecked = true;
-    },
-    baseline: async () => {
-      if (!preflightChecked) throw new Error('Preflight proof is required for this run.');
-      return adapters.baseline(pins);
-    },
-  });
+  const preflight = async () => {
+    const checked = await adapters.preflight();
+    if (!checked || checked.configSha256 !== configSha256 || checked.baselineSha !== baselineSha ||
+        checked.deadlineUtc !== deadlineUtc) throw new Error('Preflight proof does not match the mission pins.');
+    preflightChecked = true;
+  };
+  const baseline = <Proof extends BaselineProof>(operator: OperatorAdapters<Proof>) => async () => {
+    if (!preflightChecked) throw new Error('Preflight proof is required for this run.');
+    return operator.baseline(pins);
+  };
+  await runMissionWorkflow(store, pins, adapters.requireProductionProof
+    ? { requireBaselineProof: true, requireProductionProof: true, preflight, baseline: baseline(adapters) }
+    : { requireBaselineProof: true, preflight, baseline: baseline(adapters) }, signal);
 }

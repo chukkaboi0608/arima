@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { execBaselineDocker, type BaselineDockerSpawn } from '../src/adapters/baseline-docker-exec.js';
+import { buildBaselineInstallPlan } from '../src/adapters/baseline-install.js';
 
 function fixture() {
   const signals: NodeJS.Signals[] = [];
@@ -53,6 +54,27 @@ test('rejects connection overrides and invalid limits without spawning', async (
     await assert.rejects(execBaselineDocker('cp', [], { ...timing, ...options }, f.spawn), RangeError);
   }
   assert.equal(f.calls.length, 0);
+});
+
+test('allows Python -c only in the exact pinned installer create tail', async () => {
+  const f = fixture();
+  const args = ['--name', 'installer', ...buildBaselineInstallPlan().create.slice(1)];
+  const result = execBaselineDocker('create', args, timing, f.spawn);
+  assert.deepEqual(f.calls[0]?.[1], ['--host=unix:///var/run/docker.sock', 'create', ...args]);
+  f.exit(0);
+  assert.equal((await result).ok, true);
+
+  for (const rejected of [
+    ['-c', 'other', ...args],
+    ['--context=other', ...args],
+    [...args.slice(0, -1), `${args.at(-1)}\n`],
+    [...args.slice(0, -5), 'python:latest', ...args.slice(-4)],
+    [...args, 'extra'],
+  ]) {
+    await assert.rejects(execBaselineDocker('create', rejected, timing, f.spawn), /argument or Docker connection/);
+  }
+  await assert.rejects(execBaselineDocker('inspect', args, timing, f.spawn), /argument or Docker connection/);
+  assert.equal(f.calls.length, 1);
 });
 
 test('drains late output, bounds the streams independently, and preserves the CLI exit', async () => {

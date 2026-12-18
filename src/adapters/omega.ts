@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 import { type LedgerStore, type MissionPins } from '../ledger/store.js';
+import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
 
 const states = ['CREATED', 'PREFLIGHT', 'BASELINED'] as const;
 const nodes = ['preflight', 'baseline'] as const;
@@ -8,6 +9,17 @@ const nodes = ['preflight', 'baseline'] as const;
 const checkpointNodes = ['input', ...nodes, 'final'] as const;
 const checkpointStages = [0, 0, 1, 2, 2] as const;
 const checkpointEvent = 'workflow.checkpointed';
+
+export type ProductionBaselineProvenance = Readonly<{
+  imageId: string;
+  baseImageId: string;
+  sourceTreeDigest: string;
+  sourceArchiveSha256: string;
+  wheelManifestDigest: string;
+  wheelArchiveSha256: string;
+  containerId: string;
+  testsSkipped: number;
+}>;
 
 export type BaselineProof = {
   readonly baselineSha: string;
@@ -20,14 +32,18 @@ export type BaselineProof = {
   readonly oom: boolean;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
+  readonly provenance?: ProductionBaselineProvenance;
 };
+
+export type ProductionBaselineProof = BaselineProof & { readonly provenance: ProductionBaselineProvenance };
 
 type MissionSteps = {
   preflight: () => Promise<void>;
   afterPreflightCheckpoint?: () => void | Promise<void>;
 } & (
-  { requireBaselineProof: true; baseline: () => Promise<BaselineProof> } |
-  { requireBaselineProof?: false; baseline: () => Promise<void> }
+  { requireBaselineProof: true; requireProductionProof: true; baseline: () => Promise<ProductionBaselineProof> } |
+  { requireBaselineProof: true; requireProductionProof?: false; baseline: () => Promise<BaselineProof> } |
+  { requireBaselineProof?: false; requireProductionProof?: false; baseline: () => Promise<void> }
 );
 
 interface SavedCheckpoint {
@@ -36,24 +52,63 @@ interface SavedCheckpoint {
   baselineProof?: BaselineProof;
 }
 
-function validateBaselineProof(pins: MissionPins, value: unknown): BaselineProof {
+const imageIdPattern = /^sha256:[0-9a-f]{64}(?![\s\S])/;
+const digestPattern = /^[0-9a-f]{64}(?![\s\S])/;
+
+function matches(value: unknown, pattern: RegExp): value is string {
+  return typeof value === 'string' && pattern.test(value);
+}
+
+function validateProvenance(value: unknown): ProductionBaselineProvenance {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Missing production baseline provenance.');
+  }
+  const { imageId, baseImageId, sourceTreeDigest, sourceArchiveSha256, wheelManifestDigest, wheelArchiveSha256,
+    containerId, testsSkipped } = value as Record<string, unknown>;
+  if (!matches(imageId, imageIdPattern) || !matches(baseImageId, imageIdPattern) || imageId === baseImageId ||
+      sourceTreeDigest !== APPROVED_BASELINE_TREE || !matches(sourceArchiveSha256, digestPattern) ||
+      !matches(wheelManifestDigest, digestPattern) || !matches(wheelArchiveSha256, digestPattern) ||
+      !matches(containerId, digestPattern) || typeof testsSkipped !== 'number' ||
+      !Number.isSafeInteger(testsSkipped) || testsSkipped < 0) {
+    throw new Error('Invalid production baseline provenance.');
+  }
+  return Object.freeze({ imageId, baseImageId, sourceTreeDigest, sourceArchiveSha256, wheelManifestDigest,
+    wheelArchiveSha256, containerId, testsSkipped });
+}
+
+/** Hash trusted broker evidence in a fixed order, retaining the original v1 tuple for fixtures. */
+export function hashBaselineEvidence(pins: MissionPins, proof: Omit<BaselineProof, 'evidenceSha256'>): string {
+  const { baselineSha, brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom,
+    stdoutTruncated, stderrTruncated, provenance } = proof;
+  const fields = [provenance === undefined ? 'm1-baseline-evidence-v1' : 'm1-baseline-evidence-v2',
+    pins.id, pins.configSha256, baselineSha, pins.deadlineUtc,
+    brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom, stdoutTruncated, stderrTruncated];
+  if (provenance !== undefined) {
+    const { imageId, baseImageId, sourceTreeDigest, sourceArchiveSha256, wheelManifestDigest, wheelArchiveSha256,
+      containerId, testsSkipped } = provenance;
+    fields.push(imageId, baseImageId, sourceTreeDigest, sourceArchiveSha256, wheelManifestDigest, wheelArchiveSha256,
+      containerId, testsSkipped);
+  }
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+function validateBaselineProof(pins: MissionPins, value: unknown, requireProductionProof: boolean): BaselineProof {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Missing baseline broker evidence.');
   const { baselineSha, evidenceSha256, brokerSucceeded, exitCode, testsPassed, testsFailed,
-    timedOut, oom, stdoutTruncated, stderrTruncated } = value as Record<string, unknown>;
+    timedOut, oom, stdoutTruncated, stderrTruncated, provenance: rawProvenance } = value as Record<string, unknown>;
   if (baselineSha !== pins.baselineSha || brokerSucceeded !== true || exitCode !== 0 ||
       typeof testsPassed !== 'number' || !Number.isSafeInteger(testsPassed) || testsPassed <= 0 || testsFailed !== 0 ||
       timedOut !== false || oom !== false || stdoutTruncated !== false || stderrTruncated !== false) {
     throw new Error('Unsuccessful or incomplete baseline broker evidence.');
   }
-  // Hash the mission-bound report in a fixed order. Provenance comes from the trusted adapter.
-  const digest = createHash('sha256').update(JSON.stringify([
-    'm1-baseline-evidence-v1', pins.id, pins.configSha256, baselineSha, pins.deadlineUtc,
-    brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom, stdoutTruncated, stderrTruncated,
-  ])).digest('hex');
-  if (evidenceSha256 !== digest) throw new Error('Invalid baseline evidence digest.');
+  const provenance = rawProvenance !== undefined || requireProductionProof ? validateProvenance(rawProvenance) : undefined;
   // Project only validated, bounded scalars. Nothing else from the callback reaches the SDK or ledger.
-  return Object.freeze({ baselineSha, evidenceSha256, brokerSucceeded, exitCode: 0, testsPassed,
-    testsFailed: 0, timedOut, oom, stdoutTruncated, stderrTruncated });
+  const report = { brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom, stdoutTruncated, stderrTruncated,
+    ...(provenance === undefined ? {} : { provenance }) };
+  if (evidenceSha256 !== hashBaselineEvidence(pins, { baselineSha, ...report })) {
+    throw new Error('Invalid baseline evidence digest.');
+  }
+  return Object.freeze({ baselineSha, evidenceSha256, ...report });
 }
 
 function invalidCheckpoint(): never {
@@ -87,19 +142,24 @@ function digest(pins: MissionPins, workflowRunId: string, checkpoint: unknown, r
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-function restore(text: string, pins: MissionPins, stage: number, requireBaselineProof: boolean): SavedCheckpoint {
+function restore(text: string, pins: MissionPins, stage: number, requireBaselineProof: boolean,
+  requireProductionProof: boolean): SavedCheckpoint {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     invalidCheckpoint();
   }
-  const { workflowRunId, resumedFromRunId, checkpoint, checksum, baselineProof: storedProof } = record(value);
+  const envelope = record(value);
+  if (Object.keys(envelope).some(key => !['workflowRunId', 'resumedFromRunId', 'checkpoint', 'checksum', 'baselineProof'].includes(key))) {
+    invalidCheckpoint();
+  }
+  const { workflowRunId, resumedFromRunId, checkpoint, checksum, baselineProof: storedProof } = envelope;
   let baselineProof: BaselineProof | undefined;
   if (storedProof !== undefined) {
     if (stage !== 2) invalidCheckpoint();
     try {
-      baselineProof = validateBaselineProof(pins, storedProof);
+      baselineProof = validateBaselineProof(pins, storedProof, requireProductionProof);
     } catch {
       invalidCheckpoint();
     }
@@ -116,7 +176,8 @@ function restore(text: string, pins: MissionPins, stage: number, requireBaseline
 }
 
 /** Execute local, trusted mission steps. Each invocation creates a fresh SDK app. */
-export async function runMissionWorkflow(store: LedgerStore, expected: MissionPins, steps: MissionSteps): Promise<void> {
+export async function runMissionWorkflow(store: LedgerStore, expected: MissionPins, steps: MissionSteps,
+  signal?: AbortSignal): Promise<void> {
   const { id, configSha256, baselineSha, deadlineUtc } = expected;
   const pins = { id, configSha256, baselineSha, deadlineUtc };
   function guardedMission() {
@@ -133,8 +194,10 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
   let stage = states.findIndex(state => state === mission.state);
   if (stage < 0) throw new Error('Mission is outside the Omega workflow.');
   if (mission.checkpoint === null && stage !== 0) invalidCheckpoint();
-  const requireBaselineProof = steps.requireBaselineProof === true;
-  const saved = mission.checkpoint === null ? undefined : restore(mission.checkpoint, pins, stage, requireBaselineProof);
+  const requireProductionProof = steps.requireProductionProof === true;
+  const requireBaselineProof = steps.requireBaselineProof === true || requireProductionProof;
+  const saved = mission.checkpoint === null ? undefined :
+    restore(mission.checkpoint, pins, stage, requireBaselineProof, requireProductionProof);
   let baselineProof = saved?.baselineProof;
   // The SDK takes the previous ID on resume but emits checkpoints under a fresh ID.
   const resumedFromRunId = saved?.workflowRunId;
@@ -144,10 +207,17 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
   let preflightHook: Promise<void> | undefined;
   let eventFailure: { error: unknown } | undefined;
 
+  function guardCancellation(): void {
+    // Once BASELINED is durable, allow the SDK to finish or resume its final checkpoint.
+    if (stage !== 2) signal?.throwIfAborted();
+  }
+
   function guard(): void {
     if (eventFailure) throw eventFailure.error;
     if (guardedMission().seq !== seq) throw new Error('Mission changed during the Omega workflow.');
+    guardCancellation();
   }
+  guardCancellation();
 
   const workflow = defineWorkflow({
     name: 'Mission initialization', id: 'mission-initialization',
@@ -158,7 +228,8 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
         guard();
         if (stage !== index || completed !== index) invalidCheckpoint();
         const output = await steps[node]();
-        const proof = node === 'baseline' && requireBaselineProof ? validateBaselineProof(pins, output) : undefined;
+        const proof = node === 'baseline' && requireBaselineProof ?
+          validateBaselineProof(pins, output, requireProductionProof) : undefined;
         guard();
         if (proof) baselineProof = proof;
         completed++;
@@ -184,6 +255,8 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
         if (next === 2 && requireBaselineProof && !proof) invalidCheckpoint();
         const text = JSON.stringify({ workflowRunId: runId, resumedFromRunId, checkpoint, baselineProof: proof,
           checksum: digest(pins, runId, checkpoint, resumedFromRunId, proof) });
+        // Serialization can invoke callbacks; check again immediately before the synchronous commit.
+        guardCancellation();
         seq = store.appendEvent(id, seq, checkpointEvent, text, { state: states[next], checkpoint: text });
         const reachedPreflight = stage === 0 && next === 1;
         stage = next;
@@ -205,6 +278,7 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
     ? app.resumeWorkflow(workflow, id, { ...options, checkpoint: saved.checkpoint, runId: saved.workflowRunId,
       allowGraphChange: false, allowUnfingerprintedCheckpoint: false })
     : app.runWorkflow(workflow, id, options)).finally(() => {
+    guardCancellation();
     if (eventFailure) throw eventFailure.error;
   });
   if (result.status !== 'succeeded' || stage !== 2) throw new Error('Omega mission workflow did not succeed.');

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runMissionWorkflow } from '../src/adapters/omega.js';
 import { LedgerStore } from '../src/ledger/store.js';
+import { APPROVED_BASELINE_TREE } from '../src/local/snapshot-baseline.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 
 const pins = {
@@ -162,6 +163,132 @@ function assertOnlyPreflight(store: LedgerStore) {
     assert.ok(!saved.checkpoint.completedNodeIds.includes('baseline'));
   }
 }
+
+const provenance = {
+  imageId: `sha256:${'c'.repeat(64)}`,
+  baseImageId: `sha256:${'d'.repeat(64)}`,
+  sourceTreeDigest: APPROVED_BASELINE_TREE,
+  sourceArchiveSha256: '4'.repeat(64),
+  wheelManifestDigest: 'e'.repeat(64),
+  wheelArchiveSha256: '5'.repeat(64),
+  containerId: '6'.repeat(64),
+  testsSkipped: 2,
+};
+
+function productionEvidence() {
+  const proof = syntheticEvidence();
+  const { baselineSha, brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom,
+    stdoutTruncated, stderrTruncated } = proof;
+  const evidenceSha256 = createHash('sha256').update(JSON.stringify([
+    'm1-baseline-evidence-v2', pins.id, pins.configSha256, baselineSha, pins.deadlineUtc,
+    brokerSucceeded, exitCode, testsPassed, testsFailed, timedOut, oom, stdoutTruncated, stderrTruncated,
+    provenance.imageId, provenance.baseImageId, provenance.sourceTreeDigest, provenance.sourceArchiveSha256,
+    provenance.wheelManifestDigest, provenance.wheelArchiveSha256, provenance.containerId, provenance.testsSkipped,
+  ])).digest('hex');
+  return { ...proof, evidenceSha256, provenance };
+}
+
+const productionAdapters = (baseline: () => Promise<Evidence & { provenance: typeof provenance }>): Adapters =>
+  ({ requireProductionProof: true, preflight: syntheticPreflight, baseline });
+
+test('production M1 records provenance together with the first baseline checkpoint', async t => {
+  const db = fixture(t);
+  const proof = productionEvidence();
+  await runMissionBaseline(db.store, pins, productionAdapters(async () => ({
+    ...proof, provenance: { ...provenance, imageTag: 'unused-tag' },
+  })));
+  const store = db.reopen();
+  const events = store.listEvents(pins.id);
+  const baselined = events.map(event => JSON.parse(event.payload!))
+    .filter(event => event.checkpoint.completedNodeIds.includes('baseline'));
+  assert.ok(baselined.length);
+  for (const checkpoint of baselined) {
+    assert.deepEqual(checkpoint.baselineProof, proof);
+    assert.equal(Object.hasOwn(checkpoint, 'productionBaselineProof'), false);
+    assert.equal(checkpoint.checksum, checkpointChecksum(checkpoint));
+  }
+  assert.equal(events.at(-1)?.payload, store.getMission(pins.id)?.checkpoint);
+});
+
+function checkpointChecksum(saved: { workflowRunId: string; resumedFromRunId?: string;
+  checkpoint: unknown; baselineProof: Evidence }): string {
+  const fields: unknown[] = [pins, saved.workflowRunId, saved.checkpoint];
+  if (saved.resumedFromRunId !== undefined) fields.push(saved.resumedFromRunId);
+  fields.push({ baselineProof: saved.baselineProof });
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+test('Omega restores valid production proof but rejects tampered provenance even with a new checkpoint checksum', async t => {
+  const { store } = fixture(t);
+  const proof = productionEvidence();
+  const controller = new AbortController();
+  const append = store.appendEvent.bind(store);
+  t.mock.method(store, 'appendEvent', (...args: Parameters<LedgerStore['appendEvent']>) => {
+    const seq = append(...args);
+    if (args[4].state === 'BASELINED') controller.abort();
+    return seq;
+  });
+  await runMissionBaseline(store, pins, productionAdapters(async () => proof), controller.signal);
+  const mission = store.getMission(pins.id)!;
+  assert.ok(controller.signal.aborted);
+  assert.deepEqual(JSON.parse(mission.checkpoint!).checkpoint.completedNodeIds, ['input', 'preflight', 'baseline', 'final']);
+  const first = store.listEvents(pins.id).map(event => JSON.parse(event.payload!))
+    .find(saved => saved.checkpoint.completedNodeIds.length === 3);
+  assert.ok(first);
+  let seq = append(pins.id, mission.seq, 'fixture', null, { state: 'BASELINED', checkpoint: JSON.stringify(first) });
+  const step = async () => { assert.fail('completed step was replayed'); };
+  const steps = { requireBaselineProof: true, requireProductionProof: true, preflight: step, baseline: step } as const;
+  await runMissionWorkflow(store, pins, steps, controller.signal);
+  const restored = store.getMission(pins.id)!;
+  const saved = JSON.parse(restored.checkpoint!);
+  assert.deepEqual(saved.baselineProof, proof);
+  seq = restored.seq;
+
+  for (const baselineProof of [syntheticEvidence(), ...[
+    { imageId: `sha256:${'1'.repeat(64)}` }, { baseImageId: `sha256:${'2'.repeat(64)}` },
+    { sourceTreeDigest: '3'.repeat(40) }, { sourceArchiveSha256: '7'.repeat(64) },
+    { wheelManifestDigest: '8'.repeat(64) }, { wheelArchiveSha256: '9'.repeat(64) },
+    { containerId: 'a'.repeat(64) }, { testsSkipped: 0 },
+  ].map(change => ({ ...proof, provenance: { ...provenance, ...change } }))]) {
+    const tampered = { ...saved, baselineProof };
+    tampered.checksum = checkpointChecksum(tampered);
+    seq = append(pins.id, seq, 'fixture', null, { state: 'BASELINED', checkpoint: JSON.stringify(tampered) });
+    await assert.rejects(runMissionWorkflow(store, pins, steps), /Invalid Omega checkpoint/);
+    assert.equal(store.getMission(pins.id)?.seq, seq);
+  }
+});
+
+test('production M1 rejects invalid staged provenance', async t => {
+  for (const [field, value] of Object.entries({ imageId: 'arima-baseline:tag', baseImageId: provenance.imageId,
+    sourceTreeDigest: '0'.repeat(40), wheelManifestDigest: 'invalid', sourceArchiveSha256: 'invalid',
+    wheelArchiveSha256: 'invalid', containerId: 'invalid', testsSkipped: -1 })) {
+    await t.test(field, async t => {
+      const db = fixture(t);
+      await assert.rejects(runMissionBaseline(db.store, pins, productionAdapters(async () => ({
+        ...productionEvidence(), provenance: { ...provenance, [field]: value },
+      }))));
+      assertOnlyPreflight(db.reopen());
+    });
+  }
+});
+
+test('cancellation after proof validation prevents the durable baseline checkpoint', async t => {
+  const db = fixture(t);
+  const controller = new AbortController();
+  const reason = new Error('cancelled just before checkpoint');
+  let returned = false, checks = 0;
+  const listUnresolved = db.store.listUnresolved.bind(db.store);
+  t.mock.method(db.store, 'listUnresolved', (...args: Parameters<LedgerStore['listUnresolved']>) => {
+    // First guard is after validating the tool result; the next is in the checkpoint observer.
+    if (returned && ++checks === 2) controller.abort(reason);
+    return listUnresolved(...args);
+  });
+  await assert.rejects(runMissionBaseline(db.store, pins, productionAdapters(async () => {
+    returned = true;
+    return productionEvidence();
+  }), controller.signal), error => error === reason);
+  assertOnlyPreflight(db.reopen());
+});
 
 test('valid proof returned at the deadline cannot advance the mission', async t => {
   const db = fixture(t);

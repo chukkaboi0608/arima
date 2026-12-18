@@ -1,11 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithStdioTuple } from 'node:child_process';
+import { BASELINE_PYTHON_IMAGE, buildBaselineInstallPlan } from './baseline-install.js';
 
+const installerSuffix = [BASELINE_PYTHON_IMAGE, '-I', '-B', '-c', buildBaselineInstallPlan().create.at(-1)];
 const docker = '/usr/bin/docker';
 const host = '--host=unix:///var/run/docker.sock';
 const byteLimit = 64 * 1024 * 1024;
 const defaultOutputLimit = 64 * 1024;
 const maxTimer = 2 ** 31 - 1;
-const commands = ['create', 'cp', 'start', 'inspect', 'kill', 'rm'] as const;
+const commands = ['create', 'cp', 'start', 'inspect', 'kill', 'rm', 'commit', 'image'] as const;
 export type BaselineDockerCommand = typeof commands[number];
 
 export interface BaselineDockerExecOptions {
@@ -78,12 +80,21 @@ export async function execBaselineDocker(
   spawnChild: BaselineDockerSpawn = spawn,
 ): Promise<BaselineDockerExecResult> {
   if (!commands.includes(command)) throw new TypeError('Unsupported baseline Docker command.');
+  if (command === 'image' && (args.length !== 2 || args[0] !== 'rm' ||
+      typeof args[1] !== 'string' || !/^arima-baseline:[a-f0-9]{32}(?![\s\S])/.test(args[1]))) {
+    throw new TypeError('Baseline Docker image command requires rm and one exact owned tag.');
+  }
   const argv = [host, command, ...args];
-  // Docker global flags can also be parsed after the command. Use long forms for
-  // unrelated options that collide with the global -H/-c shorthands.
-  for (const arg of argv.slice(2)) {
+  // Docker global flags can also be parsed after the command. Exempt only the
+  // Python -c in the exact installer tail, never an earlier Docker argument.
+  const suffixStart = argv.length - installerSuffix.length;
+  const installerCodeFlag = command === 'create' && suffixStart >= 2 &&
+    installerSuffix.every((arg, index) => arg === argv[suffixStart + index]) ? argv.length - 2 : -1;
+  for (let index = 2; index < argv.length; index++) {
+    const arg = argv[index];
     if (typeof arg !== 'string' || arg.includes('\0') ||
-        /^--(?:host|context|config)(?:=|$)/.test(arg) || /^-(?!-)[^=]*[Hc]/.test(arg)) {
+        /^--(?:host|context|config)(?:=|$)/.test(arg) ||
+        (/^-(?!-)[^=]*[Hc]/.test(arg) && !(index === installerCodeFlag && arg === '-c'))) {
       throw new TypeError('Invalid baseline Docker argument or Docker connection override.');
     }
   }

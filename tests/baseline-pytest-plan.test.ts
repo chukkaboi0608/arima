@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  buildBaselinePytestPlan, validateBaselinePytestEvidence, type BaselinePytestEvidence,
+} from '../src/adapters/baseline-pytest-plan.js';
+
+const image = `sha256:${'c'.repeat(64)}`;
+const plan = buildBaselinePytestPlan(image);
+const prefix = 'ARIMA_BASELINE_PYTEST_V1 ';
+const marker = (passed = 42, failed = 0, errors = 0, skipped = 1, exit = 0) =>
+  `${prefix}${JSON.stringify({ passed, failed, errors, skipped, exit })}\n`;
+
+function evidence(text = marker(), exitCode = 0): BaselinePytestEvidence {
+  return {
+    exitCode, timedOut: false, aborted: false, oom: false,
+    stdout: { text, truncated: false }, stderr: { text: 'diagnostic\n', truncated: false },
+  };
+}
+
+test('plans only the fixed isolated invocation by full immutable image ID', () => {
+  assert.deepEqual(plan.create, [
+    'create', '--interactive', '--pull=never', '--network=none', '--read-only', '--ipc=none', '--cap-drop=ALL',
+    '--security-opt=no-new-privileges', '--no-healthcheck', '--user=65534:65534', '--workdir=/work',
+    '--cpus=2', '--memory=256m', '--memory-swap=256m', '--pids-limit=64', '--entrypoint=/usr/local/bin/python',
+    image, '-I', '-B', '-S', '-',
+  ]);
+  assert.deepEqual([plan.timeoutMs, plan.logLimit], [120_000, 65536]);
+  assert.ok(Object.isFrozen(plan) && Object.isFrozen(plan.create));
+  for (const bad of ['python:latest', `python@${image}`, '--privileged', image.slice(0, -1), image.toUpperCase(),
+    ` ${image}`, `${image}\n`, `${image}\0`]) {
+    assert.throws(() => buildBaselinePytestPlan(bad), /full derived baseline image ID/);
+  }
+});
+
+test('accepts only successful positive results with a unique canonical final marker', () => {
+  const good = marker();
+  assert.equal(validateBaselinePytestEvidence(evidence(good)), true);
+  assert.equal(validateBaselinePytestEvidence(evidence(`not a summary\n\n${good}`)), true);
+  assert.equal(validateBaselinePytestEvidence(evidence(marker(1, 0, 0, 0))), true);
+  for (const bad of [
+    '', '42 passed, 1 skipped in 0.02s\n', ` ${good}`, `inline:${good}`, good.trimEnd(),
+    good.replace(/\n$/, '\r\n'), `${good}\n`, `${good}late output\n`, `${good}${good}`,
+    `${prefix}malformed\n${good}`, good.replace('{', '{"passed":42,'), good.replace('{', '{"extra":0,'),
+    good.replace('"errors":0,', ''), good.replace('"passed":42', '"passed": 42'),
+    good.replace('42', '042'), good.replace('42', '4.2e1'), good.replace('42', '"42"'),
+    good.replace('42', 'true'), marker(0), marker(42, 1), marker(42, 0, 1),
+    marker(-1), marker(1_000_000_000), marker(42, 0, 0, -1), marker(42, 0, 0, 1, 1),
+  ]) assert.equal(validateBaselinePytestEvidence(evidence(bad)), false, JSON.stringify(bad));
+});
+
+test('a valid marker never overrides incomplete, canceled, timed out or oversized evidence', () => {
+  const ok = evidence();
+  const oversized = 'é'.repeat(plan.logLimit / 2 + 1);
+  for (const bad of [
+    { exitCode: 1 }, { exitCode: null }, { timedOut: true }, { aborted: true }, { oom: true },
+    { stdout: { ...ok.stdout, truncated: true } }, { stderr: { ...ok.stderr, truncated: true } },
+    { stdout: { text: `${oversized}\n${marker()}`, truncated: false } },
+    { stderr: { text: oversized, truncated: false } },
+    { stdout: { text: '', truncated: false }, stderr: { text: marker(), truncated: false } },
+  ]) assert.equal(validateBaselinePytestEvidence({ ...ok, ...bad }), false);
+  assert.equal(validateBaselinePytestEvidence({ ...ok, aborted: undefined } as unknown as BaselinePytestEvidence), false);
+});
+
+test('wrapper uses structured hook stats from synthetic pytest, not reported text', t => {
+  const root = mkdtempSync(join(tmpdir(), 'baseline-pytest-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const deps = join(root, 'deps');
+  const work = join(root, 'work');
+  mkdirSync(deps);
+  mkdirSync(work);
+  writeFileSync(join(work, 'pytest.py'), 'raise AssertionError("imported pytest from source")\n');
+  writeFileSync(join(deps, 'pytest.py'), `
+import os
+import sys
+from types import SimpleNamespace
+
+
+def hookimpl(**kwargs):
+    assert kwargs == {'wrapper': True, 'tryfirst': True}
+    return lambda hook: hook
+
+
+def main(args, *, plugins):
+    assert sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site
+    assert os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] == '1'
+    assert 'PYTEST_ADDOPTS' not in os.environ and 'PYTEST_PLUGINS' not in os.environ
+    assert args == ['-q', '-p', 'no:cacheprovider', '--capture=sys', ${JSON.stringify(work)}]
+    assert sys.path[-2:] == [${JSON.stringify(deps)}, ${JSON.stringify(work)}]
+    assert len(plugins) == 1
+    mode = os.environ['SYNTHETIC_MODE']
+    print('999 passed in 0.01s', end='')
+    reporter = SimpleNamespace(stats={})
+    def lookup(name):
+        assert name == 'terminalreporter'
+        return None if mode == 'missing' else reporter
+    session = SimpleNamespace(config=SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=lookup)))
+    hook = plugins[0].pytest_sessionfinish(session)
+    next(hook)
+    reporter.stats.update(passed=[None] * 2, skipped=[None])
+    if mode == 'bad':
+        reporter.stats.update(failed=[None], error=[None] * 3)
+    try:
+        hook.send(None)
+    except StopIteration:
+        pass
+    return 1 if mode == 'bad' else 0
+`);
+  const wrapper = plan.stdin.replace('"/tmp/deps"', () => JSON.stringify(deps))
+    .replace('"/work"', () => JSON.stringify(work));
+  const run = (mode: string) => spawnSync('python3', plan.create.slice(-4), {
+    cwd: work, input: wrapper, encoding: 'utf8', timeout: 5000, shell: false,
+    env: { ...process.env, PYTEST_ADDOPTS: '--unexpected', PYTEST_PLUGINS: 'unexpected', SYNTHETIC_MODE: mode },
+  });
+  const good = run('good');
+  if ((good.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+    t.skip('python3 is not installed');
+    return;
+  }
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(good.stdout, `999 passed in 0.01s\n${marker(2)}`);
+  assert.equal(validateBaselinePytestEvidence(evidence(good.stdout, good.status)), true);
+  const bad = run('bad');
+  assert.equal(bad.status, 1, bad.stderr);
+  assert.equal(bad.stdout, `999 passed in 0.01s\n${marker(2, 1, 3, 1, 1)}`);
+  assert.equal(validateBaselinePytestEvidence(evidence(bad.stdout, bad.status)), false);
+  const missing = run('missing');
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stderr, /missing or out-of-range pytest result/);
+  assert.equal(missing.stdout.includes(prefix), false);
+});
