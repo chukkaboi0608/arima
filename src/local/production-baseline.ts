@@ -1,32 +1,17 @@
 import { buildBaselineImage } from '../adapters/baseline-image.js';
 import { runBaselinePytest, validateBaselinePytestTimeoutCap } from '../adapters/baseline-pytest-run.js';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
+import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { preflightWithPins } from '../contracts/mission.js';
 import { LedgerStore, type MissionPins } from '../ledger/store.js';
 import { runMissionBaseline } from '../mission-baseline.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 
-async function withCleanup<T>(run: () => Promise<T>, cleanup: () => void | Promise<void>, message: string): Promise<T> {
-  let failure: { error: unknown } | undefined;
-  try {
-    return await run();
-  } catch (error) {
-    failure = { error };
-    throw error;
-  } finally {
-    try {
-      await cleanup();
-    } catch (error) {
-      throw failure ? new AggregateError([failure.error, error], message) : error;
-    }
-  }
-}
-
 async function executeBaseline(workspace: string, pins: Readonly<MissionPins>, signal?: AbortSignal,
   pytestTimeoutCapMs?: number) {
   signal?.throwIfAborted();
   const image = await buildBaselineImage(workspace, signal);
-  const result = await withCleanup(async () => {
+  const result = await withBaselineCleanup(async () => {
     signal?.throwIfAborted();
     return runBaselinePytest(image.imageId, {
       'arima.baseline.base-image': image.baseImageId,
@@ -73,7 +58,7 @@ export async function runProductionBaseline(workspace: string, configPath: strin
   const approved = Object.freeze({ configSha256, baselineSha, deadlineUtc });
   const pins = Object.freeze({ id: missionId, ...approved });
   const store = new LedgerStore(ledgerPath);
-  return withCleanup(async () => {
+  return withBaselineCleanup(async () => {
     const mission = store.getMission(missionId);
     if (!mission) store.createMission(pins);
     else {

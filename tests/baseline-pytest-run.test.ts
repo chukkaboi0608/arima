@@ -20,12 +20,12 @@ const stageLabels = {
   'arima.baseline.wheel-archive': 'f'.repeat(64),
 };
 
-function fakeDocker(t: TestContext) {
+function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCode?: number; onRemove?: () => void } = {}) {
   const calls: string[][] = [];
   const signals: NodeJS.Signals[] = [];
   let attached!: () => void;
   const attaching = new Promise<void>(resolve => { attached = resolve; });
-  let container: object;
+  let container: { State: Record<string, unknown>; [key: string]: unknown };
   const spawn = (_file: string, [, command, ...args]: readonly string[]) => {
     calls.push([command, ...args]);
     const child = Object.assign(new ChildProcess(), {
@@ -34,9 +34,10 @@ function fakeDocker(t: TestContext) {
       stderr: new PassThrough(),
       kill(signal: NodeJS.Signals) { signals.push(signal); queueMicrotask(close); return true; },
     });
+    let exitCode = 0;
     function close() {
-      child.emit('exit', 0, null);
-      child.emit('close', 0, null);
+      child.emit('exit', exitCode, null);
+      child.emit('close', exitCode, null);
     }
     let stdout = '';
     if (command === 'inspect') {
@@ -60,11 +61,23 @@ function fakeDocker(t: TestContext) {
       stdout = `${containerId}\n`;
     } else if (command === 'start') {
       // Even valid-looking evidence and exit 0 must not turn a timeout into success.
-      child.stdout.write('ARIMA_BASELINE_PYTEST_V1 {"passed":1,"failed":0,"errors":0,"skipped":0,"exit":0}\n');
-      child.stdin.once('finish', attached);
-      return child;
+      const evidence = 'ARIMA_BASELINE_PYTEST_V1 {"passed":1,"failed":0,"errors":0,"skipped":0,"exit":0}\n';
+      if (options.startExitCode === undefined) {
+        child.stdout.write(evidence);
+        child.stdin.once('finish', attached);
+        return child;
+      }
+      stdout = evidence;
+      exitCode = options.startExitCode;
+      container.State.Status = 'exited';
+    } else if (command === 'rm') {
+      exitCode = options.rmExitCode ?? 0;
     }
-    child.stdin.once('finish', () => queueMicrotask(() => { child.stdout.write(stdout); close(); }));
+    child.stdin.once('finish', () => queueMicrotask(() => {
+      if (command === 'rm') options.onRemove?.();
+      child.stdout.write(stdout);
+      close();
+    }));
     return child;
   };
   t.mock.method(childProcess, 'spawn', spawn as unknown as typeof childProcess.spawn);
@@ -109,5 +122,45 @@ for (const cap of [undefined, 1, 25, 120_000]) {
     assert.deepEqual(docker.calls[3], ['start', '-a', '-i', containerId]);
     assert.deepEqual(docker.calls[4], ['inspect', '--type=container', '--format={{json .}}', containerId]);
     assert.deepEqual(docker.calls[5], ['rm', '--force', containerId]);
+  });
+}
+
+test('pytest preserves a failed start when cancellation arrives during owned removal', async t => {
+  const controller = new AbortController();
+  const docker = fakeDocker(t, { startExitCode: 1, onRemove: () => controller.abort(new Error('late cancellation')) });
+  await assert.rejects(runBaselinePytest(imageId, stageLabels, controller.signal), { message: 'Baseline pytest: start failed.' });
+  assert.ok(controller.signal.aborted);
+  assert.deepEqual(docker.signals, []);
+  assert.deepEqual(docker.calls.at(-1), ['rm', '--force', containerId]);
+});
+
+test('pytest honors late cancellation after a successful run and owned removal', async t => {
+  const controller = new AbortController();
+  const reason = new Error('late cancellation');
+  const docker = fakeDocker(t, { startExitCode: 0, onRemove: () => controller.abort(reason) });
+  await assert.rejects(runBaselinePytest(imageId, stageLabels, controller.signal), error => error === reason);
+  assert.deepEqual(docker.signals, []);
+  assert.deepEqual(docker.calls.at(-1), ['rm', '--force', containerId]);
+});
+
+for (const startExitCode of [0, 1]) {
+  test(`pytest reports removal failure after a ${startExitCode ? 'failed' : 'successful'} run`, async t => {
+    const docker = fakeDocker(t, { startExitCode, rmExitCode: 1 });
+    await assert.rejects(runBaselinePytest(imageId, stageLabels), (error: unknown) => {
+      if (startExitCode) {
+        assert.ok(error instanceof AggregateError);
+        assert.equal(error.message, 'Baseline pytest: run and cleanup failed.');
+        assert.deepEqual(error.errors.map((cause: Error) => cause.message),
+          ['Baseline pytest: start failed.', 'Baseline pytest: cleanup failed.']);
+      } else {
+        assert.ok(error instanceof Error);
+        assert.equal(error.constructor, Error);
+        assert.equal(error.message, 'Baseline pytest: cleanup failed.');
+      }
+      return true;
+    });
+    assert.deepEqual(docker.calls.slice(-2), [
+      ['inspect', '--type=container', '--format={{json .}}', containerId], ['rm', '--force', containerId],
+    ]);
   });
 }

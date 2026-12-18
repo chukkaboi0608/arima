@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { APPROVED_BASELINE_TREE } from '../local/snapshot-baseline.js';
 import { execBaselineDocker, type BaselineDockerExecResult } from './baseline-docker-exec.js';
 import { buildBaselinePytestPlan, validateBaselinePytestEvidence } from './baseline-pytest-plan.js';
@@ -88,8 +89,7 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
     }
   }
   signal?.throwIfAborted();
-  let failed = false, failure: unknown;
-  try {
+  const result = await withBaselineCleanup(async () => {
     const create = await execBaselineDocker('create', [`--name=${name}`, `--label=${ownerLabel}=${owner}`,
       `--tmpfs=${scratch}:${scratchOptions}`, `--env=TMPDIR=${scratch}`, ...plan.create.slice(1)], { timeoutMs: 30_000, signal });
     requireOk(create, 'create');
@@ -123,13 +123,11 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
     const { passed, failed, errors, skipped } = JSON.parse(stdout.text.slice(stdout.text.lastIndexOf('ARIMA_BASELINE_PYTEST_V1 ') + 'ARIMA_BASELINE_PYTEST_V1 '.length)) as
       Record<'passed' | 'failed' | 'errors' | 'skipped', number>;
     return { passed, failed, errors, skipped, containerId, imageId };
-  } catch (error) { failed = true; failure = error; throw error; }
-  finally {
-    try {
-      // Never remove by name. Recovery requires the explicit run label, even after a canceled create.
-      const target = owned(await inspect('container', containerId ?? name));
-      requireOk(await execBaselineDocker('rm', ['--force', target], { timeoutMs: 30_000 }), 'cleanup');
-    } catch (error) { throw failed ? new AggregateError([failure, error], 'Baseline pytest: run and cleanup failed.') : error; }
-    signal?.throwIfAborted();
-  }
+  }, async () => {
+    // Never remove by name. Recovery requires the explicit run label, even after a canceled create.
+    const target = owned(await inspect('container', containerId ?? name));
+    requireOk(await execBaselineDocker('rm', ['--force', target], { timeoutMs: 30_000 }), 'cleanup');
+  }, 'Baseline pytest: run and cleanup failed.');
+  signal?.throwIfAborted();
+  return result;
 }
