@@ -70,6 +70,8 @@ if (fs.existsSync(credentials)) {
 }
 assert.equal(value('--config-set'), 'arima_m2');
 assert.equal(value('--mode'), 'ask');
+assert.equal(value('--build-provider-profile'), 'google');
+assert.equal(value('--build-base-model'), 'gemini-3.5-flash-lite');
 assert.equal(value('--shell-sandbox'), 'required');
 assert.equal(value('--prompt-permission-mode'), 'fail-on-ask');
 assert.equal(value('--deny-tool'), '*');

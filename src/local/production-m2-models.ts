@@ -176,7 +176,9 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
       }
       put(join(cwd, 'tirion-settings.toml'), '');
       put(schemaPath, JSON.stringify(outputSchema));
-      const plan = structuredInferencePlan(inference, schemaPath, 1, 'isolated-settings');
+      // Tirion initializes its Build provider even in Ask mode. Pin both routes
+      // to the same approved model so startup needs no default or fallback.
+      const plan = structuredInferencePlan(inference, schemaPath, 1, 'build-flags');
       async function verifyEffectiveRole() {
         if (!modelRoot) return;
         const inspect = async (command: string, args: string[]) => {
