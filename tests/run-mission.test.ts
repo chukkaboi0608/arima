@@ -14,6 +14,7 @@ import { closeAll } from '../src/cli/run-mission.js';
 import { openMissionTaskJournal } from '../src/adapters/omega-durable.js';
 import { verdict } from '../src/m2/judge.js';
 import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
+import { INSTANCE_PROPERTY_IDS } from '../src/m3/property-generator.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 
@@ -468,7 +469,7 @@ test('opt-in deterministic exploration runs through the production scheduler to 
   const adjudicated = all.filter(e => e.kind === 'm3.property-adjudicated').map(e => JSON.parse(e.payload!));
   // Every executable property saturates; the whole observed inventory is planned, executed and adjudicated exactly once.
   assert.equal(new Set(all.filter(e => e.kind === 'm3.exploration-planned').map(e => JSON.parse(e.payload!))
-    .filter((r: { kind: string }) => r.kind === 'exhausted').map((r: { propertyId: string }) => r.propertyId)).size, 8);
+    .filter((r: { kind: string }) => r.kind === 'exhausted').map((r: { propertyId: string }) => r.propertyId)).size, INSTANCE_PROPERTY_IDS.length);
   assert.ok(planned.length > 100);
   assert.equal(adjudicated.length, planned.length);
   assert.equal(new Set(adjudicated.map((a: { semanticKey: string }) => a.semanticKey)).size, planned.length);

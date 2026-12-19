@@ -82,11 +82,14 @@ export function runSimulatedBlackBoxExperiment(
     inQueue = false,
   ): { returned: boolean; exceptionCategory: ExceptionCategory; traceDelta: string[] } => {
     const traceDelta: string[] = [];
-    const rule = spec.transitions.find(t => t.trigger === trigger && t.source === runtime.state);
-    if (!rule) {
+    // Like pytransitions (Event._process): candidate rules are tried in declaration order and the first whose guard passes
+    // executes; a denied rule falls through to the next. Only when every candidate is denied does the call return false.
+    const candidates = spec.transitions.filter(t => t.trigger === trigger && t.source === runtime.state);
+    if (candidates.length === 0) {
       return { returned: false, exceptionCategory: 'none', traceDelta };
     }
-    if (!evalGuard(rule, modelId)) {
+    const rule = candidates.find(candidate => evalGuard(candidate, modelId));
+    if (!rule) {
       traceDelta.push(`guard_blocked:${trigger}`);
       runtime.trace.push(...traceDelta);
       return { returned: false, exceptionCategory: 'none', traceDelta };

@@ -5,7 +5,7 @@ import { catalogueDigest, replayToTarget } from './property-oracle.js';
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 
 export function semanticKey(instance: PropertyInstance): string | null {
-  const ctx = replayToTarget(instance.spec, instance.opIndex);
+  const ctx = replayToTarget(instance.spec, instance.opIndex, { toggleAware: instance.propertyId === 'P-N8-condition-reevaluated-per-call' });
   if (ctx === null) return null;
   const states = new Map<string, number>([[instance.spec.initialState, 0]]);
   const label = (state: string): number => {
@@ -25,12 +25,24 @@ export function semanticKey(instance: PropertyInstance): string | null {
     if (labelValue === undefined) { labelValue = `n${nextFresh++}`; fresh.set(rule.dest, labelValue); }
     return [rule.guard ?? 'none', rule.callback ?? 'none', labelValue] as const;
   });
+  if (instance.propertyId === 'P-N1-first-match-wins' || instance.propertyId === 'P-N2-failed-condition-falls-through') {
+    // Multi-rule behaviour: only the executing rule is observable. Rules after it never run, so their destinations, guards
+    // and callbacks are not distinct behaviours; the one structural fact that matters is whether a later rule would also
+    // have passed (a competitor, the case first-match-wins exists for). Denied rules before it count only as one or
+    // several. This keeps the inventory to behaviourally distinct structures instead of cosmetic variants.
+    const executing = ctx.rules.findIndex(rule => rule.guard !== 'deny');
+    if (executing < 0) return null;
+    const later = ctx.rules.slice(executing + 1).some(rule => rule.guard !== 'deny') ? 'competitor' : 'no-competitor';
+    return hash(JSON.stringify(['semantic-multirule-v1', instance.propertyId, instance.spec.queued, prefixShapes,
+      executing === 0 ? 'none' : executing === 1 ? 'one' : 'several', targetShapes[executing], later]));
+  }
   return hash(JSON.stringify(['semantic-v2', instance.propertyId, instance.spec.queued, prefixShapes, targetShapes]));
 }
 
 export const PLANNER_VERSION = 'exploration-planner-v2';
 /** Generator semantics this planner was validated against; bump when property-generator changes its streams. */
-export const GENERATOR_VERSION = 'property-generator-v1';
+/** v2 adds P-N1, P-N2 and P-N8 streams; P-I* streams are unchanged. */
+export const GENERATOR_VERSION = 'property-generator-v2';
 export interface PlannerOptions {
   readonly propertyIds: readonly InstancePropertyId[];
   readonly seed: number;

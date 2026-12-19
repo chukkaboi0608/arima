@@ -62,6 +62,10 @@ test('checks hold on the reference simulator for supported properties', () => {
         if (check.field === 'state') assert.equal(observation.state, check.expectedValue);
         else if (check.field === 'returned') assert.equal(observation.returned, check.expectedValue);
         else if (check.field === 'exceptionCategory') assert.equal(observation.exceptionCategory, check.expectedValue);
+        // The simulator's trace is a superset of the production runner's (it adds exit:/enter:/internal: entries); traceEquals is
+        // defined on the production vocabulary, so compare the projection. The production runner itself is checked on Docker.
+        else if (check.field === 'traceEquals') assert.equal(JSON.stringify(observation.trace.filter(entry =>
+          entry.startsWith('before:') || entry.startsWith('after:'))), check.expectedValue, property);
         else assert.ok(observation.trace.includes(check.expectedValue as string));
       }
     }
