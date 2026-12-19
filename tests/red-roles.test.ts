@@ -261,13 +261,15 @@ test('Red rounds get their own request identity, rank below earlier rounds and s
   assert.throws(() => redRoleTask('white-red', { ...shared, round: MAX_RED_ROUNDS + 1 }), /Invalid Red round/);
 });
 
-test('Red round allocation keeps the repair reserve and always allows one round', () => {
+test('Red round allocation never takes the repair reserve', () => {
   assert.equal(REPAIR_REQUEST_RESERVE, 6);
   assert.equal(redRoundsPerRole(1, 10), 1);
   assert.equal(redRoundsPerRole(5, 10), 2);
   assert.equal(redRoundsPerRole(20, 46), 20);
   assert.equal(redRoundsPerRole(20, 30), 12);
-  assert.equal(redRoundsPerRole(3, 4), 1);
+  assert.equal(redRoundsPerRole(3, 4), 0);
+  assert.equal(redRoundsPerRole(1, 7), 0);
+  assert.equal(redRoundsPerRole(1, 8), 1);
   for (const [requested, limit] of [[0, 10], [21, 100], [1.5, 10], [1, 0]]) {
     assert.throws(() => redRoundsPerRole(requested, limit), /Invalid Red round allocation/);
   }

@@ -232,7 +232,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       const rounds = redRoundsPerRole(requested, config.requestLimit);
       const m = store.getMission(missionId)!;
       store.appendEvent(missionId, m.seq, 'mission.budget-allocation', JSON.stringify({ requestLimit: config.requestLimit,
-        repairReserve: REPAIR_REQUEST_RESERVE, redRoundsRequested: requested, redRoundsPerRole: rounds, origin }),
+        repairReserve: REPAIR_REQUEST_RESERVE, redRoundsRequested: requested, redRoundsPerRole: rounds, origin,
+        ...(rounds === 0 ? { redSkippedReason: 'repair-reserve' } : {}) }),
       { state: m.state, checkpoint: m.checkpoint });
       for (let round = 1; round <= rounds; round++) {
         tasks.push(redRoleTask('white-red', { ...red, round }), redRoleTask('black-red', { ...red, round }));

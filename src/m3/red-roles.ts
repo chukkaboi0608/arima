@@ -174,11 +174,11 @@ export const REPAIR_REQUEST_RESERVE = 6;
 export const MAX_RED_ROUNDS = 20;
 
 /** Red rounds per role that fit the mission request limit without touching the repair reserve.
- * One round per role is always allowed; that is the behavior before rounds existed. */
+ * Zero rounds are allowed when the budget cannot cover the reserve plus one request per role. */
 export function redRoundsPerRole(requested: number, requestLimit: number): number {
   if (!Number.isSafeInteger(requested) || requested < 1 || requested > MAX_RED_ROUNDS ||
       !Number.isSafeInteger(requestLimit) || requestLimit < 1) throw new Error('Invalid Red round allocation.');
-  return Math.max(1, Math.min(requested, Math.floor((requestLimit - REPAIR_REQUEST_RESERVE) / 2)));
+  return Math.max(0, Math.min(requested, Math.floor((requestLimit - REPAIR_REQUEST_RESERVE) / 2)));
 }
 
 const redTaskId = (role: RedRole, missionId: string, round: number) =>
