@@ -110,11 +110,14 @@ export function buildPresentation(snapshot: MorningVerdictSnapshot, options: Pre
   });
 }
 
+/** Locale-independent ordering, so the canonical digest is identical on every host. */
+const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') {
     const object = value as Record<string, unknown>;
-    return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${canonical(object[key])}`).join(',')}}`;
+    return `{${Object.keys(object).sort(byCodeUnit).map(key => `${JSON.stringify(key)}:${canonical(object[key])}`).join(',')}}`;
   }
   return JSON.stringify(value);
 }
