@@ -213,6 +213,9 @@ function run(a) {
     const taskFd = openSync(taskPath, 'r');
     const child = spawnSync(TIRION, ['--config-set', provider.configSet, '--in-process', '--mode', 'build', '--access', 'workspace',
       '--shell-sandbox', 'required', '--prompt-permission-mode', 'fail-on-ask', '--no-subagents', '--no-memory-auto-save',
+      // No shell for development sessions: Tirion edits files only. Claude Code runs every build, test and git
+      // step outside the session. (A sandboxed shell could still write the worktree's git metadata.)
+      '--deny-tool', 'shell',
       '--max-model-requests', String(max), '--build-provider-profile', provider.profile, '--build-base-model', provider.model,
       '--session-storage-dir', join(dir, 'sessions'), '--timeout', String(timeout), '--format', 'result-json', '--prompt', '-'], {
       cwd: worktree, stdio: [taskFd, 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: (timeout + 60) * 1000,
