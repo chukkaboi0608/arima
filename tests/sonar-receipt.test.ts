@@ -61,6 +61,24 @@ test('takes the Omega run ID from the caller rather than the capture', () => {
   assert.throws(() => validateSonarReceipt(f.jsonl(), aggregate, '', gate, project), invalid);
 });
 
+test('accounts for provider usage when no subscription estimate is reported', () => {
+  const f = fixture();
+  const { subscription_covered_usd_micros: _covered, ...turn } = f.result.usage.turn;
+  const raw = JSON.stringify({ ...f.result, usage: { turn } });
+  const receipt = validateSonarReceipt(f.jsonl(), raw, runId, gate, project);
+  assert.equal(receipt.usage.coveredEstimate, null);
+  assert.equal(receipt.usage.providerAttempts, 1);
+  assert.equal(receipt.monetarySpend, 'unknown');
+});
+
+test('provider schema adjustment does not replace exact tool or acknowledgement validation', () => {
+  const f = fixture();
+  f.events.splice(-1, 0, { type: 'warning', data: { kind: 'provider_adjustment' } });
+  assert.equal(f.validate().receiptSha256, digest);
+  f.events.splice(-1, 0, { type: 'warning', data: { kind: 'sandbox_degradation' } });
+  assert.throws(f.validate, invalid);
+});
+
 test('rejects wrong or extra arguments and tool name lookalikes', () => {
   for (const [operation, args] of [
     [gate, { projectKey: 'other' }], [gate, { projectKey: project, extra: true }],

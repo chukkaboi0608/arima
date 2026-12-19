@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { readSonarWireObject, sonarTools, type SonarOperation } from '../adapters/sonar-receipt.js';
+import { readSonarWireObject, sonarQuery, sonarTools, type SonarOperation } from '../adapters/sonar-receipt.js';
 
 const hosted = 'https://api.sonarqube.us/mcp';
 const requestLimit = 8192;
@@ -61,16 +61,19 @@ function singleMessage(body: string, type: string) {
 /** One isolated invocation. Construct only inside the authorization proxy
  * process, after the protected credential binding has been resolved there.
  * The credential is not transport configuration, role state, or a spawn input. */
-export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number }>,
-  protectedBearer: string, send: typeof fetch = fetch, timeoutMs = 15_000, claimExclusive?: () => void) {
-  const { operation, projectKey, deadlineMs } = grant;
+export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number; componentPath?: string }>,
+  protectedBearer: string, send: typeof fetch = fetch, timeoutMs = 15_000, claimExclusive?: () => void,
+  diagnostic?: (code: string) => void) {
+  const { operation, projectKey, deadlineMs, componentPath } = grant;
   if (!Object.hasOwn(sonarTools, operation) || !/^[A-Za-z0-9_.:-]{1,400}(?![\s\S])/.test(projectKey) ||
       !/^[A-Za-z0-9_.~+/-]{16,4096}={0,2}(?![\s\S])/.test(protectedBearer) ||
       !Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15_000) refuse();
   const gate = operation === 'get_project_quality_gate_status';
-  const exact = gate ? { projectKey } : { projectKeys: [projectKey], pageSize: 5 };
-  const properties = gate ? { projectKey: { type: 'string', const: projectKey } } : {
-    projectKeys: { type: 'array', const: [projectKey] }, pageSize: { type: 'integer', const: 5 },
+  const exact = sonarQuery(operation, projectKey, componentPath);
+  const projectSchema = { type: 'string', enum: [componentPath === undefined ? projectKey : `${projectKey}:${componentPath}`] };
+  const properties = gate ? { projectKey: projectSchema } : {
+    [componentPath === undefined ? 'projectKeys' : 'files']: { type: 'array', items: projectSchema },
+    pageSize: { type: 'integer', enum: [5] },
   };
   let serial = 0, busy = false, claimed = false, advertised = false;
   let phase: 'new' | 'initializing' | 'ready' | 'failed' = 'new';
@@ -92,6 +95,7 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
         response.status !== (notification ? 202 : 200) ||
         (returned !== null && (!/^[\x21-\x7e]{1,256}(?![\s\S])/.test(returned) || returned.includes(protectedBearer))) ||
         (method !== 'initialize' && returned !== null && returned !== session)) {
+      diagnostic?.(`host-response-${response.status}`);
       void response.body?.cancel().catch(() => {});
       refuse();
     }
@@ -105,15 +109,26 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
   }
 
   return async function handle(raw: string): Promise<string | undefined> {
+    let attempted = 'unrecognized';
     try {
       if (busy || phase === 'failed' || raw.length > requestLimit || Buffer.byteLength(raw) > requestLimit ||
           raw.includes(protectedBearer) || Date.now() >= deadlineMs) refuse();
       const req = readSonarWireObject(raw);
       keys(req, ['jsonrpc', 'id', 'method', 'params']);
-      const { method, id, params } = req;
+      const { method, id } = req;
+      if (typeof method === 'string' && ['initialize', 'notifications/initialized', 'tools/list', 'tools/call',
+        'ping', 'server/discover'].includes(method)) attempted = method;
       if (req.jsonrpc !== '2.0' || JSON.stringify(req).includes(protectedBearer) ||
           (method === 'notifications/initialized' ? Object.hasOwn(req, 'id') :
             !(typeof id === 'string' && id.length > 0 && id.length <= 128) && !Number.isSafeInteger(id))) refuse();
+      let params = req.params;
+      if (params !== undefined) {
+        // MCP clients attach protocol metadata such as progress tokens. It
+        // never participates in the argument grant or leaves this proxy.
+        const { _meta, ...semanticParams } = object(params);
+        if (_meta !== undefined) object(_meta);
+        params = semanticParams;
+      }
       const empty = params === undefined || isDeepStrictEqual(params, {});
       busy = true;
       try {
@@ -142,7 +157,15 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
           result = {};
         } else if (method === 'tools/list' && phase === 'ready' && empty) {
           const page = await upstream(method);
-          if (!Array.isArray(page.tools) || page.tools.filter(tool => object(tool).name === operation).length !== 1) refuse();
+          if (!Array.isArray(page.tools) || page.tools.filter(tool => object(tool).name === operation).length !== 1) {
+            diagnostic?.('assigned-tool-not-advertised');
+            refuse();
+          }
+          if (componentPath !== undefined) {
+            const assigned = object(page.tools.find(tool => object(tool).name === operation));
+            const inputs = object(object(assigned.inputSchema).properties);
+            if (!Object.hasOwn(inputs, 'files')) refuse();
+          }
           advertised = true;
           result = { tools: [{ name: operation, description: 'Read the assigned Sonar project once.',
             inputSchema: { type: 'object', required: Object.keys(exact), additionalProperties: false, properties } }] };
@@ -160,6 +183,9 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
         if (reply.includes(protectedBearer)) refuse();
         return reply;
       } finally { busy = false; }
-    } catch { return refuse(); } // Never include upstream errors, headers, bodies or request values in diagnostics.
+    } catch {
+      diagnostic?.(`refused-${attempted}`);
+      return refuse();
+    }
   };
 }

@@ -91,11 +91,13 @@ function openGrant(root: string, lease?: string) {
     }
     if (len === bytes.length) invalid();
     const data = readSonarWireObject(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, len)));
-    const { operation, projectKey, deadlineMs } = data;
-    if (Object.keys(data).length !== 3 || typeof operation !== 'string' || !Object.hasOwn(sonarTools, operation) ||
+    const { operation, projectKey, deadlineMs, componentPath } = data;
+    if (Object.keys(data).length !== (componentPath === undefined ? 3 : 4) ||
+        (componentPath !== undefined && typeof componentPath !== 'string') ||
+        typeof operation !== 'string' || !Object.hasOwn(sonarTools, operation) ||
         typeof projectKey !== 'string' || typeof deadlineMs !== 'number' || !Number.isSafeInteger(deadlineMs) ||
         deadlineMs <= Date.now()) invalid();
-    return { grant: { operation: operation as SonarOperation, projectKey, deadlineMs }, claim() {
+    return { grant: { operation: operation as SonarOperation, projectKey, deadlineMs, componentPath }, claim() {
       withActiveLock(root, current => withGrantFile(current, grantFd => {
         const now = fstatSync(current, { bigint: true });
         const grant = fstatSync(grantFd, { bigint: true });
@@ -113,9 +115,9 @@ function openGrant(root: string, lease?: string) {
 
 /** Called inside the dedicated stdio child, never inside Omega or Tirion. */
 export async function runSonarProxyStdio(root: string, bearer: string, input: AsyncIterable<Uint8Array>,
-  output: (line: string) => Promise<void>, send: typeof fetch = fetch, lease?: string) {
+  output: (line: string) => Promise<void>, send: typeof fetch = fetch, lease?: string, diagnostic?: (code: string) => void) {
   const { grant, claim } = openGrant(root, lease);
-  const handle = createHostedSonarProxy(grant, bearer, send, 15_000, claim);
+  const handle = createHostedSonarProxy(grant, bearer, send, 15_000, claim, diagnostic);
   let count = 0;
   let size = 0;
   const buffer = Buffer.alloc(frameLimit);

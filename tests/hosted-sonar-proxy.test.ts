@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,8 +18,10 @@ const rpc = (method: string, params?: object) => JSON.stringify({ jsonrpc: '2.0'
 const refused = { message: 'MCP request refused or hosted response invalid.' };
 
 type Fault = 'redirect' | 'id' | 'session' | 'oversize' | 'incomplete-sse' | 'secret' | 'timeout';
-function fixture(fault?: Fault) {
+function fixture(fault?: Fault, componentPath?: string) {
   const sent: Array<{ method: string; id?: number; params?: unknown }> = [];
+  const expectedCall = componentPath === undefined ? call :
+    { name: operation, arguments: { files: [`${projectKey}:${componentPath}`], pageSize: 5 } };
   const syntheticHttp: typeof fetch = async (url, init) => {
     assert.equal(url, 'https://api.sonarqube.us/mcp');
     assert.equal(init?.method, 'POST');
@@ -41,9 +44,10 @@ function fixture(fault?: Fault) {
         assert.equal(new Headers(init?.headers).get('mcp-protocol-version'), protocolVersion);
         return new Response(null, { status: 202 });
       case 'ping': return reply({});
-      case 'tools/list': return reply({ tools: [{ name: operation }, { name: 'unassigned' }], nextCursor: 'not-exposed' });
+      case 'tools/list': return reply({ tools: [{ name: operation, inputSchema: { properties: { files: { type: 'array' } } } },
+        { name: 'unassigned' }], nextCursor: 'not-exposed' });
       case 'tools/call': {
-        assert.deepEqual(request.params, call);
+        assert.deepEqual(request.params, expectedCall);
         const result = { content: [{ type: 'text', text: 'synthetic observation' }] };
         if (fault === 'redirect') return new Response(null, { status: 307, headers: { location: 'https://invalid.example' } });
         if (fault === 'id') return reply(result, {}, request.id + 1);
@@ -59,11 +63,11 @@ function fixture(fault?: Fault) {
       default: return assert.fail('unexpected upstream method');
     }
   };
-  const handle = createHostedSonarProxy({ operation, projectKey, deadlineMs: Date.now() + 5000 }, sentinel, syntheticHttp, 50);
+  const handle = createHostedSonarProxy({ operation, projectKey, deadlineMs: Date.now() + 5000, componentPath }, sentinel, syntheticHttp, 50);
   return { handle, sent, syntheticHttp, async ready() {
     await handle(rpc('initialize', { protocolVersion, clientInfo: { name: 'untrusted' }, capabilities: { roots: {} } }));
     assert.equal(await handle(rpc('notifications/initialized')), undefined);
-    return handle(rpc('tools/list'));
+    return handle(rpc('tools/list', { _meta: { progressToken: 'client-only' } }));
   } };
 }
 
@@ -73,21 +77,32 @@ test('hosts exactly the assigned tool, forwards only the exact grant, and cannot
   const tools = JSON.parse((await ready())!).result.tools;
   assert.deepEqual(tools.map((tool: { name: string }) => tool.name), [operation]);
   assert.equal(tools[0].inputSchema.additionalProperties, false);
-  assert.deepEqual(tools[0].inputSchema.properties.projectKeys.const, [projectKey]);
+  assert.deepEqual(tools[0].inputSchema.properties.projectKeys.items, { type: 'string', enum: [projectKey] });
   await handle(rpc('ping'));
   await assert.rejects(handle(rpc('resources/list')), refused);
   await assert.rejects(handle(rpc('tools/list', { cursor: 'not-exposed' })), refused);
+  await assert.rejects(handle(rpc('tools/list', { _meta: 'invalid-metadata' })), refused);
   await assert.rejects(handle(rpc('tools/call', { ...call, name: 'unassigned' })), refused);
   await assert.rejects(handle(rpc('tools/call', { ...call, arguments: { ...call.arguments, pageSize: 6 } })), refused);
   await assert.rejects(handle(rpc('tools/call', { ...call, arguments: { ...call.arguments, organization: 'extra' } })), refused);
   await assert.rejects(handle(rpc('tools/call', { ...call, arguments: { ...call.arguments, projectKeys: ['other'] } })), refused);
   await assert.rejects(handle(rpc('ping').replace('"method":', '"method":"ping","method":')), refused);
   await assert.rejects(handle(' '.repeat(8193)), refused);
-  const result = (await handle(rpc('tools/call', call)))!;
+  const result = (await handle(rpc('tools/call', { ...call, _meta: { progressToken: 'client-only' } })))!;
   assert.match(result, /synthetic observation/);
   assert.ok(!result.includes(sentinel) && !result.includes('upstream-only'));
   await assert.rejects(handle(rpc('tools/call', call)), refused);
   assert.deepEqual(sent.map(request => request.method), ['initialize', 'notifications/initialized', 'tools/list', 'ping', 'tools/call']);
+});
+
+test('a file-scoped Scout grant sends only the approved fully qualified component', async () => {
+  const file = 'transitions/extensions/states.py';
+  const { handle, ready, sent } = fixture(undefined, file);
+  await ready();
+  await assert.rejects(handle(rpc('tools/call', call)), refused);
+  await assert.rejects(handle(rpc('tools/call', { name: operation, arguments: { files: ['other:states.py'], pageSize: 5 } })), refused);
+  await handle(rpc('tools/call', { name: operation, arguments: { files: [`${projectKey}:${file}`], pageSize: 5 } }));
+  assert.equal(sent.filter(row => row.method === 'tools/call').length, 1);
 });
 
 test('rejects invalid hosted responses without leaking credentials or reopening the grant', async t => {
@@ -138,6 +153,23 @@ test('finds only the active private, owned, non-symlink Sonar lease beneath the 
     symlinkSync(outside, leasePath);
     assert.throws(() => openCurrentSonarLeaseDirectory(root));
     assert.deepEqual(readdirSync(outside), []);
+  });
+});
+
+test('stdio entry point uses the registered directory and refuses a different directory', async t => {
+  const root = roleRoot(t), scope = join(root, 'm1-tirion-fixture');
+  mkdirSync(scope, { mode: 0o700 });
+  const entry = fileURLToPath(new URL('../src/cli/sonar-mcp.js', import.meta.url));
+  const run = (cwd: string) => spawnSync(process.execPath, [entry], {
+    cwd, env: { ARIMA_SONAR_MCP_BEARER: sentinel }, input: '', encoding: 'utf8', timeout: 4000,
+  });
+  await withSonarInvocationGrant(root, grant(), async lease => {
+    mkdirSync(join(scope, `${sonarProxyLeasePrefix}${lease}`), { mode: 0o700 });
+    assert.equal(run(root).status, 0);
+    const denied = run(scope);
+    assert.equal(denied.status, 1);
+    assert.match(denied.stderr, /lease-unavailable/);
+    assert.ok(!denied.stderr.includes(sentinel));
   });
 });
 

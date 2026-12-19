@@ -5,6 +5,14 @@ export const sonarTools = Object.freeze({
 
 export type SonarOperation = keyof typeof sonarTools;
 
+export function sonarQuery(operation: SonarOperation, projectKey: string, componentPath?: string) {
+  if (componentPath !== undefined && (operation !== 'search_sonar_issues_in_projects' || typeof componentPath !== 'string' ||
+      componentPath.length > 512 || !componentPath.split('/').every(part => /^[A-Za-z0-9_.-]+(?![\s\S])/u.test(part) && part !== '.' && part !== '..' &&
+        !part.startsWith('-') && part.toLowerCase() !== '.git'))) reject();
+  return operation === 'get_project_quality_gate_status' ? { projectKey } : componentPath === undefined
+    ? { projectKeys: [projectKey], pageSize: 5 } : { files: [`${projectKey}:${componentPath}`], pageSize: 5 };
+}
+
 export interface SonarReceipt {
   toolName: (typeof sonarTools)[SonarOperation];
   runId: string;
@@ -15,7 +23,7 @@ export interface SonarReceipt {
     cachedInputTokens: number;
     outputTokens: number;
     providerAttempts: number;
-    coveredEstimate: number;
+    coveredEstimate: number | null;
   };
   monetarySpend: 'unknown';
 }
@@ -52,14 +60,14 @@ function count(value: unknown): number {
   return value;
 }
 
-function exactArgs(value: unknown, operation: SonarOperation, projectKey: string): void {
+function exactArgs(value: unknown, operation: SonarOperation, projectKey: string, componentPath?: string): void {
   const args = object(value);
-  if (operation === 'get_project_quality_gate_status') {
-    if (Object.keys(args).length !== 1 || args.projectKey !== projectKey) reject();
-  } else if (Object.keys(args).length !== 2 || args.pageSize !== 5 || !Array.isArray(args.projectKeys) ||
-    args.projectKeys.length !== 1 || args.projectKeys[0] !== projectKey) {
-    reject();
-  }
+  const expected = sonarQuery(operation, projectKey, componentPath);
+  if (Object.keys(args).length !== Object.keys(expected).length ||
+      Object.entries(expected).some(([name, want]) => {
+        const actual = args[name];
+        return Array.isArray(want) ? !Array.isArray(actual) || actual.length !== 1 || actual[0] !== want[0] : actual !== want;
+      })) reject();
 }
 
 function readObject(json: string): JsonObject {
@@ -107,6 +115,7 @@ export function validateSonarReceipt(
   trustedRunId: string,
   operation: SonarOperation,
   projectKey: string,
+  componentPath?: string,
 ): SonarReceipt {
   if (!Object.hasOwn(sonarTools, operation) || typeof projectKey !== 'string' || projectKey.length === 0 ||
     projectKey.length > 400 || /[^a-zA-Z0-9_.:-]/u.test(projectKey) || !boundedJson(jsonl) ||
@@ -133,7 +142,7 @@ export function validateSonarReceipt(
         const data = object(event.data);
         if (startedCallId !== undefined || data.name !== toolName) reject();
         startedCallId = id(data.call_id);
-        exactArgs(data.arguments, operation, projectKey);
+        exactArgs(data.arguments, operation, projectKey, componentPath);
         break;
       }
       case 'tool_call_completed': {
@@ -158,6 +167,9 @@ export function validateSonarReceipt(
       case 'session_usage':
       case 'started':
       case 'text_delta':
+        break;
+      case 'warning':
+        if (object(event.data).kind !== 'provider_adjustment') reject();
         break;
       default:
         reject();
@@ -195,7 +207,8 @@ function readUsage(result: JsonObject): SonarReceipt['usage'] {
     cachedInputTokens: count(usage.cached_input_tokens),
     outputTokens: count(usage.output_tokens),
     providerAttempts: count(usage.provider_request_attempts),
-    coveredEstimate: count(usage.subscription_covered_usd_micros),
+    coveredEstimate: Object.hasOwn(usage, 'subscription_covered_usd_micros')
+      ? count(usage.subscription_covered_usd_micros) : null,
   };
   if (safeUsage.cachedInputTokens > safeUsage.inputTokens || safeUsage.providerAttempts < 1) reject();
   return safeUsage;
@@ -212,9 +225,13 @@ export function validateSonarSchemaResume(jsonl: string, aggregate: string, expe
   const data = object(header.data);
   if (header.type !== 'stream_header' || data.schema_version !== 1 || data.session_id !== expectedSession) reject();
   for (const line of lines.slice(1, -1)) {
-    switch (readObject(line).type) {
+    const event = readObject(line);
+    switch (event.type) {
       case 'accepted': case 'completed': case 'effective_restrictions': case 'pricing_status':
       case 'session_usage': case 'started': case 'text_delta': break;
+      case 'warning':
+        if (object(event.data).kind !== 'provider_adjustment') reject();
+        break;
       default: reject();
     }
   }

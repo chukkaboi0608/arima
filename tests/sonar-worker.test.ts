@@ -261,7 +261,7 @@ for (const mode of ['build', 'ask'] as const) {
     const trace = readFileSync(join(f.roleRoot, 'omega-trace'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(trace.map(record => record.resume), mode === 'ask' ? [false, true] : [false]);
     assert.equal(trace[0].childArgs.includes('--config-set'), mode === 'ask');
-    assert.equal(trace[0].childArgs.includes('--build-provider-profile'), mode === 'build');
+    assert.ok(trace[0].childArgs.includes('--build-provider-profile'));
     assert.deepEqual(Object.keys(trace[0].env).sort(), ['HOME', 'TIRION_HOME', 'TMPDIR']);
     assert.match(readFileSync(join(f.roleRoot, 'permission-trace'), 'utf8'), /change_sonar_issue_status/);
     assert.ok(!readdirSync(f.roleRoot).some(name => name.startsWith('m1-tirion-') || name === '.m1-sonar-active'));
@@ -270,7 +270,7 @@ for (const mode of ['build', 'ask'] as const) {
 }
 
 test('concrete launcher refuses invalid bootstrap and failed, unpaired, or incomplete captures', async t => {
-  for (const fault of ['config', 'registration', 'registration-tools', 'registration-oauth', 'permission', 'mutation', 'envelope', 'nonzero', 'timeout', 'truncated', 'unpaired', 'sandbox']) {
+  for (const fault of ['config', 'registration', 'registration-tools', 'registration-oauth', 'permission', 'mutation', 'envelope', 'nonzero', 'timeout', 'truncated', 'unpaired', 'sandbox', 'model-route']) {
     await t.test(fault, async t => {
       const f = await fixture(t, openai);
       const fake = fakeTirionInstallation(f.roleRoot, openai.providerProfile, openai.baseModel, fault,

@@ -18,6 +18,8 @@ const val = (name) => args[args.indexOf(name) + 1];
 const emit = value => fs.writeSync(1,JSON.stringify(value) + '\n');
 const session = 'sess_0123456789abcdef';
 const root = process.env.TIRION_HOME;
+const key = require('node:crypto').createHash('sha256').update(process.cwd()).digest('hex').slice(0,32);
+const local = path.join(root,'workspaces','workspace-'+key,'config','local-settings.toml');
 const stamp = (file, value) => fs.appendFileSync(path.join(root,file),JSON.stringify(value)+'\n',{mode:0o600});
 assert.deepEqual(Object.keys(process.env).sort(), ['HOME','TIRION_HOME','TMPDIR']);
 assert.equal(process.env.HOME, root);
@@ -35,18 +37,27 @@ if (args[0] === 'subagent') {
     if (child.status !== 0) { process.stderr.write(child.stderr); process.exitCode=6; }
     else emit({status:'succeeded', subagentSession:{id:'subagent_session_12345678-1234-1234-1234-123456789abc'},
       result:{status:'succeeded',exitCode:0,cancelled:false,timedOut:false,stdout:child.stdout,stderr:'',
-        stdoutTruncated:fault==='truncated', stderrTruncated:false}});
+        evidence:{stdoutBytes:Buffer.byteLength(child.stdout)+(fault==='truncated'?1:0),stderrBytes:0}}});
   }
 } else {
   let rest = args;
   if (rest[0] === '--config-set') { assert.equal(rest[1], configSet); rest=rest.slice(2); }
   const wrap = data => emit({schema:1,command:fault==='envelope'?'unexpected.command':rest[0]+'.'+rest[1],data});
-  if (rest[0] === 'config') {
+  if (rest[0] === 'config' && rest[1] === 'init') {
+    assert.deepEqual(rest,['config','init','--local','--json']);
+    fs.mkdirSync(path.dirname(local),{recursive:true,mode:0o700});
+    const contents = '# fixture\n';
+    fs.writeFileSync(local,contents,{flag:'wx',mode:0o600});
+    wrap({scope:'local',path:local,contents});
+  } else if (rest[0] === 'config') {
     assert.deepEqual(rest,['config','validate','--strict','--json']);
     wrap({ok:fault!=='config'});
+  } else if (rest[0] === 'mcp' && rest[1] === 'list') {
+    const disabled = fs.readFileSync(local,'utf8').includes('enabled = false');
+    wrap([{name:'sonarqube_ci',enabled:!disabled,required:true}]);
   } else if (rest[0] === 'mcp') {
     assert.deepEqual(rest,['mcp','show','sonarqube_ci','--json']);
-    wrap({name:'sonarqube_ci',enabled:true,required:true,transport:'stdio',command:process.execPath,args:[proxy],cwd:root,
+    wrap({name:'sonarqube_ci',enabled:true,required:true,transport:'stdio',permission_default:'deny',command:process.execPath,args:[proxy],cwd:root,
       enabled_tools:fault==='registration-tools' ? ['get_project_quality_gate_status','get_project_quality_gate_status'] :
         ['get_project_quality_gate_status','search_sonar_issues_in_projects'],
       env:fault==='registration'?{unexpected:'synthetic'}:{},env_credentials:['ARIMA_SONAR_MCP_BEARER'],http_headers:{},env_http_headers:{},
@@ -68,9 +79,11 @@ if (args[0] === 'subagent') {
       assert.equal(val('--resume'),session); assert.equal(val('--deny-tool'),'*');
       assert.equal(val('--output-schema-retries'),'0'); assert.ok(!args.includes('--allow-tool'));
       assert.ok(!fs.existsSync(grantFile));
+      assert.match(fs.readFileSync(local,'utf8'),/enabled = false/);
       assert.equal(fs.readFileSync(path.join(sessions,'test-session'),'utf8'),session);
     } else {
       assert.equal(val('--allow-tool'),tool);
+      assert.ok(fs.readFileSync(local,'utf8').includes('MCP('+tool+')'));
       assert.match(path.basename(process.env.TMPDIR),/^sonar-lease-/);
       const grant = JSON.parse(fs.readFileSync(grantFile,'utf8'));
       assert.equal(grant.projectKey,'synthetic:project');
@@ -85,6 +98,7 @@ if (args[0] === 'subagent') {
     }
     emit({type:'run_outcome',data:{outcome:{status:'completed'}}});
     fs.writeFileSync(val('--result-file'), JSON.stringify({schema_version:1,session_id:fault==='unpaired'?'other':session,
+      provider:profile,configured_model:model,effective_model:fault==='model-route'?'unexpected':model,
       outcome:{status:'completed'},exit_code:0,exit_classification:'success',final_text:'{"observed":true}',
       sandbox_degraded:fault==='sandbox',approval_bypass:false,permissions:{mode:'fail-on-ask',auto_approved:0,denied:0},
       tools:{calls:count,successes:count,errors:0,denials:0},effective_restrictions:{deny_patterns:resume?['*']:[],
@@ -93,7 +107,7 @@ if (args[0] === 'subagent') {
   }
 }
 `;
-  const script = `#!${process.execPath}\nconst {proxy,configSet,tool,fault}=${JSON.stringify({ proxy, configSet: set, tool, fault })};\n${source}`;
+  const script = `#!${process.execPath}\nconst {proxy,configSet,tool,fault,profile,model}=${JSON.stringify({ proxy, configSet: set, tool, fault, profile, model })};\n${source}`;
   for (const file of [omega, tirion]) { writeFileSync(file, script); chmodSync(file, 0o700); }
   mkdirSync(join(root, 'config'), { mode: 0o700 });
   writeFileSync(join(root, 'config', 'user-settings.toml'), `[config_sets.${set}.roles]\nask = ${JSON.stringify(`${profile}/${model}`)}\n`, { mode: 0o600 });

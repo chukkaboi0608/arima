@@ -2,9 +2,9 @@
 
 ## Role bootstrap contract
 
-- Use a dedicated Linux role account and an explicitly supplied, canonical,
-  role-owned directory at mode `0700`. No symlink components. This directory
-  is the only `TIRION_HOME`; the proxy also requires `HOME` to be that directory.
+- Use a dedicated Linux role account and a canonical role-owned directory at
+  mode `0700` without symlink components. This is the only `TIRION_HOME` for
+  Tirion and the verified working directory of the registered stdio proxy.
 - The sole `sonarqube_ci` MCP registration is a stdio child running the built
   `src/cli/sonar-mcp.ts` entry point with no application arguments. The role
   operator provisions its protected binding with Tirion's `mcp secret set`

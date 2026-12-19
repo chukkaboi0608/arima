@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { sonarTools, type SonarOperation } from '../adapters/sonar-receipt.js';
+import { sonarQuery, sonarTools, type SonarOperation } from '../adapters/sonar-receipt.js';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { fdPath, READ_LOCAL } from './files.js';
 import { sonarProxyClaimFile, sonarProxyClaimSeed, sonarProxyGrantFile, sonarProxyLock, withPrivateTirionRoleRoot } from './hosted-sonar-stdio.js';
@@ -7,10 +7,12 @@ import { sonarProxyClaimFile, sonarProxyClaimSeed, sonarProxyGrantFile, sonarPro
 /** The callback must not return until the trusted supervisor and proxy exit.
  * A stale lock is never reused or blindly removed on startup. */
 export async function withSonarInvocationGrant<T>(root: string,
-  grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number }>, run: (lease: string) => Promise<T>): Promise<T> {
-  const { operation, projectKey, deadlineMs } = grant;
+  grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number; componentPath?: string }>,
+  run: (lease: string) => Promise<T>): Promise<T> {
+  const { operation, projectKey, deadlineMs, componentPath } = grant;
   if (!Object.hasOwn(sonarTools, operation) || !/^[A-Za-z0-9_.:-]{1,400}(?![\s\S])/.test(projectKey) ||
       !Number.isSafeInteger(deadlineMs) || deadlineMs <= Date.now()) throw new Error('Invalid hosted Sonar grant.');
+  sonarQuery(operation, projectKey, componentPath);
   const rootStat = withPrivateTirionRoleRoot(root, fd => fstatSync(fd, { bigint: true }));
   const directory = (fd: number) => `${fdPath(fd)}/${sonarProxyLock}`;
   const same = (a: ReturnType<typeof statGrant>, b: ReturnType<typeof statGrant>) =>
@@ -47,7 +49,7 @@ export async function withSonarInvocationGrant<T>(root: string,
       try {
         const initial = statGrant(file);
         if ((initial.mode & 0o7777n) !== 0o600n) throw new Error('Unsupported umask for Sonar grant.');
-        writeFileSync(file, JSON.stringify({ operation, projectKey, deadlineMs }));
+        writeFileSync(file, JSON.stringify({ operation, projectKey, deadlineMs, componentPath }));
         ownGrant = statGrant(file);
         ownGrant = statGrant(file);
       } finally { closeSync(file); }

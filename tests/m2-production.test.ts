@@ -45,6 +45,8 @@ const args = process.argv.slice(2);
 const value = name => args[args.indexOf(name) + 1];
 const emit = value => fs.writeSync(1, JSON.stringify(value) + '\n');
 const home = process.env.HOME;
+const key = require('node:crypto').createHash('sha256').update(process.cwd()).digest('hex').slice(0,32);
+const local = home+'/workspaces/workspace-'+key+'/config/local-settings.toml';
 assert.deepEqual(Object.keys(process.env).sort(), ['HOME', 'TIRION_HOME', 'TMPDIR']);
 assert.equal(process.env.TIRION_HOME, home);
 assert.equal(args[0], 'subagent' === args[0] ? 'subagent' : '--config-set');
@@ -75,22 +77,30 @@ if (args[0] === 'subagent') {
     {type:'run_outcome',data:{outcome:{status:'completed'}}},
   ];
   fs.writeFileSync(flags[flags.indexOf('--result-file') + 1], JSON.stringify({session_id:session,schema_version:1,
+    provider:'openai',configured_model:'gpt-4.1-mini',effective_model:'gpt-4.1-mini',
     exit_code:0,exit_classification:'success',outcome:{status:'completed'},sandbox_degraded:false,approval_bypass:false,
     final_text:'{"observed":true}',permissions:{mode:'fail-on-ask',auto_approved:0,denied:0},
     tools:{calls:1,successes:1,errors:0,denials:0},
     effective_restrictions:{max_model_requests:4,no_subagents:true,no_memory_auto_save:true},
     usage:{turn:{input_tokens:21,cached_input_tokens:5,output_tokens:4,provider_request_attempts:1,subscription_covered_usd_micros:0}},
   }), {mode:0o600});
+  const stdout=events.map(x=>JSON.stringify(x)).join('\n')+'\n';
   emit({status:'succeeded',subagentSession:{id:'subagent_session_12345678-1234-1234-1234-123456789abc'},
-    result:{status:'succeeded',exitCode:0,cancelled:false,timedOut:false,stdout:events.map(x=>JSON.stringify(x)).join('\n')+'\n',
-      stderr:'',stdoutTruncated:false,stderrTruncated:false}});
+    result:{status:'succeeded',exitCode:0,cancelled:false,timedOut:false,stdout,stderr:'',
+      evidence:{stdoutBytes:Buffer.byteLength(stdout),stderrBytes:0}}});
 } else {
   assert.equal(args[1], configSet);
   const command = args[2] + '.' + args[3];
   let data;
-  if (command === 'config.validate') data = {ok:true};
+  if (command === 'config.init') {
+    const contents = '# fixture\n';
+    fs.mkdirSync(require('node:path').dirname(local),{recursive:true,mode:0o700});
+    fs.writeFileSync(local,contents,{flag:'wx',mode:0o600});
+    data = {scope:'local',path:local,contents};
+  } else if (command === 'config.validate') data = {ok:true};
+  else if (command === 'mcp.list') data = [{name:'sonarqube_ci',enabled:true,required:true}];
   else if (command === 'mcp.show') data = {name:'sonarqube_ci',enabled:true,required:true,transport:'stdio',
-    command:process.execPath,args:[proxy],cwd:home,enabled_tools:['get_project_quality_gate_status',operation],
+    permission_default:'deny',command:process.execPath,args:[proxy],cwd:home,enabled_tools:['get_project_quality_gate_status',operation],
     env_credentials:['ARIMA_SONAR_MCP_BEARER']};
   else if (command === 'permissions.check') {
     const target = value('--target');

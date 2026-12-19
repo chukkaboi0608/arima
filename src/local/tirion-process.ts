@@ -33,6 +33,26 @@ export function readTirionCapture(path: string, limit: number): string {
   } finally { closeSync(fd); }
 }
 
+/** The pinned Omega CLI is a Node launcher with an env-based shebang. Invoke
+ * it through this process's Node binary so the role keeps its empty PATH. */
+export function runOmegaChild(file: string, argv: string[], options: Parameters<typeof runTirionChild>[2]) {
+  return runTirionChild(process.execPath, [file, ...argv], options);
+}
+
+/** The installed CLI exposes captured byte counts in result.evidence. Compare
+ * both complete streams against those counts before parsing worker output. */
+export function completeOmegaStdout(result: Record<string, unknown>): string | undefined {
+  const { stdout, stderr, evidence, stdoutTruncated, stderrTruncated } = result;
+  if (typeof stdout !== 'string' || typeof stderr !== 'string' ||
+      (stdoutTruncated !== undefined && stdoutTruncated !== false) ||
+      (stderrTruncated !== undefined && stderrTruncated !== false) ||
+      !evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return;
+  const counts = evidence as Record<string, unknown>;
+  if (counts.stdoutBytes !== Buffer.byteLength(stdout) || counts.stderrBytes !== Buffer.byteLength(stderr) ||
+      Buffer.byteLength(stdout) > 1024 * 1024 || Buffer.byteLength(stderr) > 64 * 1024) return;
+  return stdout;
+}
+
 /** Isolate the child's umask without touching the coordinator's process-wide umask. */
 export async function runTirionChild(file: string, argv: string[], options: {
   cwd: string; env: Record<string,string>; output: string; timeout: number; limit: number;
