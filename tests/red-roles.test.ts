@@ -12,8 +12,9 @@ import { IndependentSubmissionStore } from '../src/m3/adjudication.js';
 import { ExplorationCoverage } from '../src/m3/interaction.js';
 import type { Invariant } from '../src/m3/contracts.js';
 import {
-  blackRedContext, hydrateRedSubmissions, MAX_RED_ROUNDS, normalizeRedHypotheses, RED_SUBMISSION_EVENT, redRoleTask,
-  redRoundsPerRole, REPAIR_REQUEST_RESERVE, whiteRedContext, type RedModels,
+  blackRedContext, hydrateRedCorroborations, hydrateRedSubmissions, MAX_RED_ROUNDS, normalizeRedHypotheses,
+  planMissionBudget, RED_CORROBORATION_EVENT, RED_SUBMISSION_EVENT, redRoleTask, redRoundsPerRole,
+  REPAIR_REQUEST_RESERVE, whiteRedContext, type RedModels,
 } from '../src/m3/red-roles.js';
 import { DEFAULT_RESOURCE_LIMITS } from '../src/m4/scheduler.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
@@ -108,6 +109,30 @@ async function baselined(t: import('node:test').TestContext, id: string) {
     dataClassification: 'synthetic', inference: { providerProfile: 'google', baseModel: 'gemini-3.5-flash-lite' } };
   return { store, pins, missionConfig };
 }
+
+test('corroborations are restored into the corroborating role history after restart', async t => {
+  const { store, pins } = await baselined(t, 'red-corroboration-hydrate');
+  const coverage = new ExplorationCoverage();
+  const submissions = new IndependentSubmissionStore();
+  const black = normalizeRedHypotheses('black-red', reply('sess_aaaaaaaaaaaaaaaa', [flat()]), submissions, coverage).accepted[0]!;
+  coverage.record(black, { source: 'black-red', hypothesisId: black.id });
+  const corroboration = normalizeRedHypotheses('white-red', reply('sess_bbbbbbbbbbbbbbbb', [flat()]), submissions, coverage).corroborations[0]!;
+  const append = (signature: string) => {
+    const m = store.getMission(pins.id)!;
+    store.appendEvent(pins.id, m.seq, RED_CORROBORATION_EVENT, JSON.stringify({ role: 'white-red', round: 1,
+      sessionId: 'sess_x', hypothesisId: corroboration.hypothesisId, signature, hypothesis: corroboration.hypothesis,
+      corroborates: corroboration.corroborates, origin: 'simulated' }), { state: m.state, checkpoint: m.checkpoint });
+  };
+  append(corroboration.signature);
+  const restored = new ExplorationCoverage();
+  assert.equal(hydrateRedCorroborations(store, pins.id, restored), 1);
+  assert.equal(restored.summary('white-red').experiments, 1);
+  restored.record(black, { source: 'black-red', hypothesisId: black.id });
+  const repeat = restored.assess(corroboration.hypothesis, 'white-red');
+  assert.equal(repeat.accepted ? null : repeat.reason, 'duplicate-experiment');
+  append('0'.repeat(64));
+  assert.throws(() => hydrateRedCorroborations(store, pins.id, new ExplorationCoverage()), /Invalid persisted Red corroboration/);
+});
 
 test('a Red role turn is reserved, journaled and persisted once; restart hydrates instead of re-asking', async t => {
   const { store, pins, missionConfig } = await baselined(t, 'red-turn');
@@ -273,10 +298,26 @@ test('Red round allocation never takes the repair reserve', () => {
   assert.equal(redRoundsPerRole(5, 10), 2);
   assert.equal(redRoundsPerRole(20, 46), 20);
   assert.equal(redRoundsPerRole(20, 30), 12);
-  assert.equal(redRoundsPerRole(3, 4), 0);
+  assert.equal(redRoundsPerRole(3, 4), 2);
   assert.equal(redRoundsPerRole(1, 7), 0);
   assert.equal(redRoundsPerRole(1, 8), 1);
   for (const [requested, limit] of [[0, 10], [21, 100], [1.5, 10], [1, 0]]) {
     assert.throws(() => redRoundsPerRole(requested, limit), /Invalid Red round allocation/);
+  }
+});
+
+test('small budgets defer stages explicitly instead of claiming a reserve', () => {
+  assert.deepEqual(planMissionBudget(3, 4, true), { requestLimit: 4, repairReserve: 0, redRoundsPerRole: 2,
+    deferred: [{ stage: 'repair', reason: 'request-budget', required: 6, available: 4 }] });
+  assert.deepEqual(planMissionBudget(1, 7, true), { requestLimit: 7, repairReserve: 6, redRoundsPerRole: 0,
+    deferred: [{ stage: 'red', reason: 'request-budget', required: 2, available: 1 }] });
+  assert.deepEqual(planMissionBudget(1, 1, true).deferred, [
+    { stage: 'repair', reason: 'request-budget', required: 6, available: 1 },
+    { stage: 'red', reason: 'request-budget', required: 2, available: 1 },
+  ]);
+  assert.deepEqual(planMissionBudget(2, 10, false), { requestLimit: 10, repairReserve: 6, redRoundsPerRole: 0, deferred: [] });
+  for (let limit = 1; limit <= 40; limit++) for (let requested = 1; requested <= 20; requested++) {
+    const plan = planMissionBudget(requested, limit, true);
+    assert.ok(plan.repairReserve + 2 * plan.redRoundsPerRole <= limit);
   }
 });

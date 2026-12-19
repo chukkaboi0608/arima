@@ -71,14 +71,14 @@ const hypothesis: Hypothesis = { id: 'hyp-start-dest', role: 'black-red', sessio
   failurePredicate: { opIndex: 0, field: 'state', expectedValue: 'active' }, estimatedEffort: 1, novelty: 2,
   rationale: 'Verify deterministic transition reaches expected destination state.' };
 
-function fixture(t: import('node:test').TestContext, missionId: string) {
+function fixture(t: import('node:test').TestContext, missionId: string, requestLimit = 10) {
   const root = mkdtempSync('/tmp/arima-run-mission-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dirs = Object.fromEntries(['target', 'operator', 'workspace', 'report', 'state', 'roles', 'scratch', 'black-red']
     .map(name => { const path = join(root, name); mkdirSync(path, { mode: 0o700 }); return [name, path]; }));
   const config: MissionConfig = { schemaVersion: 1, repository: baselinePins[baselineSha].repository, baselineSha,
     targetRoot: dirs.target, publicContractPaths: ['README.md'], allowedPaths: ['transitions/core.py'], testProfile: 'pytest',
-    deadlineUtc, requestLimit: 10, concurrency: 1, paidInr: 0, publish: false, sonarRegion: 'US',
+    deadlineUtc, requestLimit, concurrency: 1, paidInr: 0, publish: false, sonarRegion: 'US',
     sonarProjectKey: baselinePins[baselineSha].sonar.project, sonarOrganization: baselinePins[baselineSha].sonar.organization,
     dataClassification: 'synthetic' };
   const configPath = join(dirs.operator, 'mission.json'), approvalPath = join(dirs.operator, 'approval.json');
@@ -206,6 +206,23 @@ test('fresh mission: baseline, guided discovery, repair/Judge dispatch in REPAIR
   assert.equal(m2States.length, 1);
   assert.equal(events(f.ledger, f.pins.id).length, seq);
   assert.deepEqual(second.report.hashes, first.report.hashes);
+});
+
+test('a request limit below the repair reserve defers repair explicitly and never dispatches it', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-small-budget', 4);
+  g.__arimaRunMissionBaseline = async () => {
+    await baseline(f.ledger, f.pins);
+    return { missionId: f.pins.id, state: 'BASELINED' };
+  };
+  g.__arimaRunMissionM2 = () => assert.fail('repair must not be dispatched');
+  const result = await runMissionCli(f.guidedArgs);
+  assert.equal(result.repairVerdict, null);
+  const deferred = events(f.ledger, f.pins.id).filter(e => e.kind === 'mission.stage-deferred');
+  assert.equal(deferred.length, 1);
+  assert.deepEqual(JSON.parse(deferred[0].payload!),
+    { stage: 'repair', reason: 'request-budget', required: 6, available: 4, origin: 'simulated' });
 });
 
 test('restart after a crash skips completed discovery and resumes PREFLIGHT on the same mission', async t => {

@@ -13,7 +13,7 @@ import {
 import { isBaselineSha } from '../contracts/baseline-pins.js';
 import { effectiveMissionIdentity } from '../contracts/mission-identity.js';
 import { preflightWithPins } from '../contracts/mission.js';
-import { acquireBaselineBrokerLease, LedgerStore, type MissionPins, type MissionState } from '../ledger/store.js';
+import { acquireBaselineBrokerLease, eventsOfKinds, LedgerStore, type MissionPins, type MissionState } from '../ledger/store.js';
 import { absoluteLocalPath } from '../local/files.js';
 import { verifyPinnedCommit } from '../local/git-baseline.js';
 import { runProductionBaseline } from '../local/production-baseline.js';
@@ -23,7 +23,7 @@ import { captureApprovedSnapshot, type CapturedSnapshot } from '../local/snapsho
 import { IndependentSubmissionStore } from '../m3/adjudication.js';
 import { ExplorationCoverage } from '../m3/interaction.js';
 import {
-  discoveryTask, hydrateRedSubmissions, MAX_RED_ROUNDS, REPAIR_REQUEST_RESERVE, redRoleTask, redRoundsPerRole,
+  discoveryTask, hydrateRedCorroborations, hydrateRedSubmissions, MAX_RED_ROUNDS, planMissionBudget, redRoleTask,
 } from '../m3/red-roles.js';
 import { identifier, matches } from '../m2/contracts.js';
 import type { Verdict } from '../m2/judge.js';
@@ -201,6 +201,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       coverage.record(hypothesis, { source: hypothesis.role, hypothesisId: hypothesis.id });
       tasks.push(discoveryTask(hypothesis, invariants, `${hypothesis.role} hypothesis`));
     }
+    hydrateRedCorroborations(store, missionId, coverage);
     if (guided) {
       const m = store.getMission(missionId)!;
       store.appendEvent(missionId, m.seq, 'mission.guided-investigation', JSON.stringify({ source: 'operator-file',
@@ -213,6 +214,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       }
     }
     const redEnabled = values.has('--role-root');
+    const requested = Number(values.get('--red-rounds') ?? '1');
+    const budget = planMissionBudget(requested, config.requestLimit, redEnabled);
     if (origin === 'live' && (redEnabled || tasks.length)) {
       const before = store.listUnresolved(missionId, '', 100);
       if (before.length) throw new Error('Mission has unresolved operations before discovery image staging.');
@@ -227,24 +230,30 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         models: () => origin === 'live'
           ? productionM2Models({ ...install, modelAuthRoot: get('--model-auth-root') }, config, get('--scratch'))
           : simulatedM2ModelLaunch(install, config, get('--scratch')) };
-      // Budget allocation (P0-G): Red rounds take only what the repair path's reserve leaves.
-      const requested = Number(values.get('--red-rounds') ?? '1');
-      const rounds = redRoundsPerRole(requested, config.requestLimit);
+      const rounds = budget.redRoundsPerRole;
       const m = store.getMission(missionId)!;
       store.appendEvent(missionId, m.seq, 'mission.budget-allocation', JSON.stringify({ requestLimit: config.requestLimit,
-        repairReserve: REPAIR_REQUEST_RESERVE, redRoundsRequested: requested, redRoundsPerRole: rounds, origin,
-        ...(rounds === 0 ? { redSkippedReason: 'repair-reserve' } : {}) }),
+        repairReserve: budget.repairReserve, redRoundsRequested: requested, redRoundsPerRole: rounds, origin,
+        ...(rounds === 0 && budget.repairReserve > 0 ? { redSkippedReason: 'repair-reserve' } : {}),
+        ...(rounds === 0 ? { deferred: budget.deferred } : {}) }),
       { state: m.state, checkpoint: m.checkpoint });
       for (let round = 1; round <= rounds; round++) {
         tasks.push(redRoleTask('white-red', { ...red, round }), redRoleTask('black-red', { ...red, round }));
       }
+    }
+    const alreadyDeferred = new Set([...eventsOfKinds(store, missionId, ['mission.stage-deferred'])].map(e => (JSON.parse(e.payload ?? '{}') as { stage?: string }).stage));
+    for (const deferral of budget.deferred) {
+      if (alreadyDeferred.has(deferral.stage)) continue;
+      const m = store.getMission(missionId)!;
+      store.appendEvent(missionId, m.seq, 'mission.stage-deferred', JSON.stringify({ ...deferral, origin }),
+        { state: m.state, checkpoint: m.checkpoint });
     }
     const scout: M2ScoutInstallation | undefined = values.has('--role-root') ? {
       ledgerPath, missionId,
       tirion: { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion'), modelAuthRoot: get('--model-auth-root') },
       local: { workspace, scratch: get('--scratch') },
     } : undefined;
-    tasks.push({ id: 'm2-repair', operationId: `m2-repair-${missionId}`, kind: 'repair', role: 'blue', requiresAi: origin === 'live',
+    if (budget.repairReserve > 0) tasks.push({ id: 'm2-repair', operationId: `m2-repair-${missionId}`, kind: 'repair', role: 'blue', requiresAi: origin === 'live',
       estimatedDurationMs: 15 * 60_000, novel: false, estimatedRequests: 1,
       priority: { impact: 1, evidenceConfidence: 1, novelty: 0, riskRelevance: 1, estimatedEffort: 3, repeatPenalty: 0,
         rationale: 'M2 Scout, Blue, challenge and Judge on the approved scope' },

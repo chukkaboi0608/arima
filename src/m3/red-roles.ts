@@ -7,13 +7,14 @@ import { M2RoleAuthUnavailable, type RedRoleInput, type RedRoleReply } from '../
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { m2StageJournal, type RunStage } from '../m2/stage-journal.js';
 import { IndependentSubmissionStore } from './adjudication.js';
-import { type CoverageOrigin, ExplorationCoverage, featureCatalogue, MIN_INTERACTION_FEATURES } from './interaction.js';
+import { experimentSignature, type CoverageOrigin, ExplorationCoverage, featureCatalogue, MIN_INTERACTION_FEATURES } from './interaction.js';
 import {
   CALLBACK_BEHAVIORS, GUARD_NAMES, MAX_EXPERIMENT_OPS, validateHypothesis, type Hypothesis, type Invariant,
 } from './contracts.js';
 
 export type RedRole = 'white-red' | 'black-red';
 export const RED_SUBMISSION_EVENT = 'm3.hypotheses-submitted';
+export const RED_CORROBORATION_EVENT = 'm3.corroboration';
 const OUTLINE_BYTES = 10 * 1024, TEST_NAME_BYTES = 3 * 1024, CONTRACT_BYTES = 10 * 1024, MAX_REPLY_BYTES = 64 * 1024;
 
 /** Static description of the fixed structured runner; contains no target source. */
@@ -171,6 +172,31 @@ export function hydrateRedSubmissions(store: LedgerStore, missionId: string, sub
   return hypotheses;
 }
 
+/** Rebuild each role's corroborations from the ledger into its own coverage history. Each stored hypothesis is
+ * revalidated and its signature recomputed; a mismatch means the ledger is not trustworthy and fails closed. */
+export function hydrateRedCorroborations(store: LedgerStore, missionId: string, coverage: ExplorationCoverage): number {
+  let count = 0;
+  for (const event of eventsOfKinds(store, missionId, [RED_CORROBORATION_EVENT])) {
+    if (!event.payload) throw new Error('Invalid persisted Red corroboration.');
+    try {
+      const payload = record(JSON.parse(event.payload));
+      const role = payload.role;
+      const signature = payload.signature;
+      const hypothesis = validateHypothesis(payload.hypothesis);
+      if ((role !== 'white-red' && role !== 'black-red') || typeof signature !== 'string' ||
+          !/^[0-9a-f]{64}$/iu.test(signature) || hypothesis.role !== role ||
+          experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate) !== signature) {
+        throw new Error('Invalid persisted Red corroboration.');
+      }
+      coverage.noteCorroboration(signature, role);
+      count++;
+    } catch {
+      throw new Error('Invalid persisted Red corroboration.');
+    }
+  }
+  return count;
+}
+
 export interface RedModels {
   whiteRed(input: Readonly<RedRoleInput & { sourceOutline: string; testNames: readonly string[] }>, run: RunStage, signal: AbortSignal): Promise<RedRoleReply>;
   blackRed(input: Readonly<RedRoleInput & { publicContract: string }>, run: RunStage, signal: AbortSignal): Promise<RedRoleReply>;
@@ -181,12 +207,31 @@ export interface RedModels {
 export const REPAIR_REQUEST_RESERVE = 6;
 export const MAX_RED_ROUNDS = 20;
 
-/** Red rounds per role that fit the mission request limit without touching the repair reserve.
- * Zero rounds are allowed when the budget cannot cover the reserve plus one request per role. */
-export function redRoundsPerRole(requested: number, requestLimit: number): number {
+/** How a mission's request limit is split between the repair path and Red rounds. */
+export interface MissionBudgetPlan {
+  readonly requestLimit: number;
+  readonly repairReserve: number;
+  readonly redRoundsPerRole: number;
+  readonly deferred: readonly { readonly stage: 'repair' | 'red'; readonly reason: 'request-budget'; readonly required: number; readonly available: number }[];
+}
+
+/** Allocates the mission request limit: repair first when it can be funded, Red rounds from what remains. A stage
+ * that cannot be funded is deferred explicitly; no reserve is ever claimed beyond the limit. */
+export function planMissionBudget(requested: number, requestLimit: number, redEnabled: boolean): MissionBudgetPlan {
   if (!Number.isSafeInteger(requested) || requested < 1 || requested > MAX_RED_ROUNDS ||
       !Number.isSafeInteger(requestLimit) || requestLimit < 1) throw new Error('Invalid Red round allocation.');
-  return Math.max(0, Math.min(requested, Math.floor((requestLimit - REPAIR_REQUEST_RESERVE) / 2)));
+  const deferred: MissionBudgetPlan['deferred'][number][] = [];
+  const repairReserve = requestLimit >= REPAIR_REQUEST_RESERVE ? REPAIR_REQUEST_RESERVE : 0;
+  if (repairReserve === 0) deferred.push({ stage: 'repair', reason: 'request-budget', required: REPAIR_REQUEST_RESERVE, available: requestLimit });
+  const available = requestLimit - repairReserve;
+  const rounds = redEnabled ? Math.min(requested, Math.floor(available / 2)) : 0;
+  if (redEnabled && rounds === 0) deferred.push({ stage: 'red', reason: 'request-budget', required: 2, available });
+  return Object.freeze({ requestLimit, repairReserve, redRoundsPerRole: rounds, deferred: Object.freeze(deferred) });
+}
+
+/** Red rounds per role; below the repair reserve, repair is deferred and Red receives the available budget. */
+export function redRoundsPerRole(requested: number, requestLimit: number): number {
+  return planMissionBudget(requested, requestLimit, true).redRoundsPerRole;
 }
 
 const redTaskId = (role: RedRole, missionId: string, round: number) =>
@@ -267,7 +312,7 @@ export function redRoleTask(role: RedRole, options: Readonly<{
         accepted: result.accepted, rejected: result.rejected, rejectedReasons: result.rejectedReasons,
         corroborated: result.corroborations.length, origin, utcMs: Date.now() });
       for (const item of result.corroborations) {
-        append(store, pins.id, 'm3.corroboration', { role, round, sessionId: reply.session, hypothesisId: item.hypothesisId,
+        append(store, pins.id, RED_CORROBORATION_EVENT, { role, round, sessionId: reply.session, hypothesisId: item.hypothesisId,
           signature: item.signature, hypothesis: item.hypothesis, corroborates: item.corroborates, origin });
       }
       return { status: 'completed',
