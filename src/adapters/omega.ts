@@ -332,7 +332,14 @@ export interface ScheduledMissionOptions {
   readonly origin: 'live' | 'simulated';
   readonly tasks: readonly ScheduledMissionTask[];
   /** Lazily planned deterministic work, refilled while fewer than `lowWater` of its tasks are outstanding. */
-  readonly exploration?: Readonly<{ refill: (limit: number) => readonly ScheduledMissionTask[]; lowWater?: number }>;
+  readonly exploration?: Readonly<{
+    refill: (limit: number) => readonly ScheduledMissionTask[];
+    lowWater?: number;
+    /** Ordered stages after exploration: called once exploration offers nothing, every exploration task has settled and every
+     * task of the previous batch has settled; an empty batch ends the stages. Only repair tasks are accepted, through the
+     * same admission path. */
+    afterExploration?: () => readonly ScheduledMissionTask[];
+  }>;
   readonly resources: () => ResourceSnapshot;
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
@@ -820,6 +827,14 @@ export async function runScheduledMissionWorkflow(
 
             const explorationIds = new Set<string>();
             let explorationDone = false;
+            const afterIds = new Set<string>();
+            let afterDone = false;
+            const outstandingOf = (ids: ReadonlySet<string>) => [...ids].filter(taskId => {
+              const pendingTask = taskById.get(taskId);
+              if (!pendingTask) return false;
+              const operation = pendingTask.operationId ?? pendingTask.id;
+              return !scheduler.hasCompletedOperation(operation) && !scheduler.hasUncertainOperation(operation);
+            }).length;
             for (;;) {
               if (options.exploration && !explorationDone) {
                 const lowWater = options.exploration.lowWater ?? 2;
@@ -839,6 +854,18 @@ export async function runScheduledMissionWorkflow(
                     explorationIds.add(task.id);
                     await admitTask(task);
                   }
+                }
+              }
+              const after = options.exploration?.afterExploration;
+              if (after && explorationDone && !afterDone && outstandingOf(explorationIds) === 0 && outstandingOf(afterIds) === 0) {
+                const batch = after();
+                if (batch.length === 0) afterDone = true;
+                for (const task of batch) {
+                  if (task.kind !== 'repair' || !task.execute || task.blackBox || taskById.has(task.id)) {
+                    throw new Error('Invalid post-exploration task.');
+                  }
+                  afterIds.add(task.id);
+                  await admitTask(task);
                 }
               }
               if (signal?.aborted) {

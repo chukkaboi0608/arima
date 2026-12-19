@@ -113,3 +113,27 @@ test('authoritative evidence whose finding was rewritten in place is refused', a
     } finally { g.close(); }
   } finally { f.close(); }
 });
+
+test('every persisted adjudication of an approved property is re-derived, so a forged downgrade cannot hide a violation', async () => {
+  const f = exploration('wrong-destination');
+  try {
+    await runAll(f.source().refill(6));
+    assert.ok(f.source().authoritativeFindings().length > 0); // genuine evidence recovers
+    const genuine = f.adjudications().find(payload => payload.classification === 'verified')!;
+    for (const forged of [
+      { ...genuine, classification: 'rejected', finding: { ...(genuine.finding as Record<string, unknown>), classification: 'rejected' } },
+      { ...genuine, classification: 'ambiguity', finding: { ...(genuine.finding as Record<string, unknown>), classification: 'ambiguity' } },
+    ]) {
+      const g = exploration('wrong-destination');
+      try {
+        // Same deterministic plan; every instance except the genuine violation executes, then the forged downgrade is appended.
+        for (const task of g.source().refill(6)) {
+          if (!task.id.includes((genuine.semanticKey as string).slice(0, 32))) await task.execute!({} as never);
+        }
+        g.store.appendEvent(g.id, g.store.getMission(g.id)!.seq, EXPLORATION_ADJUDICATED_EVENT, JSON.stringify(forged),
+          { state: 'BASELINED', checkpoint: null });
+        assert.throws(() => g.source(), /Invalid persisted exploration adjudication/u, String(forged.classification));
+      } finally { g.close(); }
+    }
+  } finally { f.close(); }
+});

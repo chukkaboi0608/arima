@@ -5,9 +5,10 @@ import { buildBaselineImage, type BaselineImage } from '../adapters/baseline-ima
 import { discoveryImageDecision, imageContentIdentity } from '../adapters/discovery-image-identity.js';
 import { openMissionTaskJournal } from '../adapters/omega-durable.js';
 import { runBlackBoxInDocker } from '../local/production-m3-runner.js';
-import { runSimulatedBlackBoxExperiment } from '../m3/black-box-runner.js';
+import { productionTraceView, runSimulatedBlackBoxExperiment } from '../m3/black-box-runner.js';
+import { behavioralRepairContext, simulatedMissionFault } from './mission-stage-ports.js';
 import { explorationSource, type ExplorationSource, type RunPair } from '../m3/exploration-tasks.js';
-import { repairSource, type ConfirmedFinding, type RepairContext } from '../m3/repair-tasks.js';
+import { repairSource, type ConfirmedFinding } from '../m3/repair-tasks.js';
 import { INSTANCE_PROPERTY_IDS } from '../m3/property-generator.js';
 import { loadPropertyApproval, type PropertyApproval } from '../m3/property-adjudication.js';
 import { approvedPropertyOracles } from '../m3/property-approval.js';
@@ -322,7 +323,11 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       tirion: { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion'), modelAuthRoot: get('--model-auth-root') },
       local: { workspace, scratch: get('--scratch') },
     } : undefined;
-    if (budget.repairReserve > 0) tasks.push({ id: 'm2-repair', operationId: `m2-repair-${missionId}`, kind: 'repair', role: 'blue', requiresAi: origin === 'live',
+    // With exploration configured, M2 is held back and offered last (see the composed refill below): its first act removes the
+    // discovery image, which exploration and behavioural repair still need. Without exploration it is an ordinary task.
+    let heldM2Task: ScheduledMissionTask | undefined;
+    if (budget.repairReserve > 0) (exploreSeed !== null ? (task: ScheduledMissionTask) => { heldM2Task = task; }
+      : (task: ScheduledMissionTask) => { tasks.push(task); })({ id: 'm2-repair', operationId: `m2-repair-${missionId}`, kind: 'repair', role: 'blue', requiresAi: origin === 'live',
       estimatedDurationMs: 15 * 60_000, novel: false, estimatedRequests: 1,
       priority: { impact: 1, evidenceConfidence: 1, novelty: 0, riskRelevance: 1, estimatedEffort: 3, repeatPenalty: 0,
         rationale: 'M2 Scout, Blue, challenge and Judge on the approved scope' },
@@ -368,11 +373,14 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     if (exploreSeed !== null) {
       const discoveryImage = image;
       if (origin === 'live' && !discoveryImage) throw new Error('Live exploration requires the mission discovery image.');
+      // Production injects no fault; tests replace mission-stage-ports to exercise discovery-to-repair. Never applied live.
+      const simulatedFault = origin === 'simulated' ? simulatedMissionFault() : undefined;
       const runPair: RunPair = async (instance, seeds, runSignal) => {
         const run = (seed: number, runIndex: 0 | 1) => origin === 'live'
           ? runBlackBoxInDocker({ imageId: discoveryImage!.imageId, targetSha: pinnedSha, spec: instance.spec, seed,
             ...(runSignal ? { signal: runSignal } : {}) })
-          : Promise.resolve(runSimulatedBlackBoxExperiment(instance.spec, { targetSha: pinnedSha, seed, runIndex }));
+          : Promise.resolve(productionTraceView(runSimulatedBlackBoxExperiment(instance.spec, { targetSha: pinnedSha, seed, runIndex,
+            ...(simulatedFault ? { fault: simulatedFault } : {}) })));
         return [await run(seeds[0], 0), await run(seeds[1], 1)] as const;
       };
       const planner = { propertyIds: INSTANCE_PROPERTY_IDS, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
@@ -399,12 +407,17 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const source = exploration;
     const confirmed = (): readonly ConfirmedFinding[] => source?.authoritativeFindings() ?? [];
     const repairs = source ? repairSource({ store, missionId, approval: propertyApproval, oracles: propertyOracles, confirmed,
-      context: async () => (globalThis as { __arimaRunMissionBehavioralRepair?: () => Promise<RepairContext | null> })
-        .__arimaRunMissionBehavioralRepair?.() ?? null }) : null;
+      context: behavioralRepairContext }) : null;
     const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
       origin, tasks, taskJournal, signal: signal ?? new AbortController().signal,
-      ...(source ? { exploration: { refill: (limit: number) => { const tasks = source.refill(limit);
-        return tasks.length ? tasks : repairs!.refill(limit); } } } : {}),
+      // Strict stage order: exploration until saturation, then behavioural repair of confirmed findings, then M2 (once).
+      ...(source ? { exploration: { refill: (limit: number) => source.refill(limit), afterExploration: () => {
+        const repair = repairs!.refill(4);
+        if (repair.length) return repair;
+        const m2 = heldM2Task;
+        heldM2Task = undefined;
+        return m2 ? [m2] : [];
+      } } } : {}),
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),

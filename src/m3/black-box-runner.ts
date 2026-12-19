@@ -243,3 +243,11 @@ export function runSimulatedBlackBoxExperiment(
     artifactIds: Object.freeze([`exp:${runId}`]),
   });
 }
+
+/** The reference simulator's trace is a superset of the production Docker runner's (it adds exit:, enter:, internal:,
+ * guard_blocked: and enqueue: entries). Where simulated evidence stands in for production evidence, view it in the production
+ * vocabulary (before:/after:) so exact-trace oracles compare like with like. */
+export function productionTraceView<T extends { readonly observations: readonly { readonly trace: readonly string[] }[] }>(result: T): T {
+  return { ...result, observations: result.observations.map(observation => ({ ...observation,
+    trace: observation.trace.filter(entry => entry.startsWith('before:') || entry.startsWith('after:')) })) };
+}

@@ -59,10 +59,14 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
       payload = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
     } catch { payload = null; }
     const key = payload?.semanticKey;
-    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/u.test(key) || adjudicated.has(key)) {
+    if (payload === null || typeof key !== 'string' || !/^[0-9a-f]{64}$/u.test(key) || adjudicated.has(key)) {
       throw new Error('Invalid persisted exploration adjudication.');
     }
-    if (payload?.classification === 'verified' || payload?.classification === 'suspected') {
+    // Every adjudication that could carry authority is re-derived: an authoritative outcome, and ANY outcome of an approved
+    // property (a forged "rejected" or "ambiguity" could otherwise hide a real violation). Unapproved, non-authoritative
+    // adjudications are measurement only.
+    const approvedProperty = typeof payload.propertyId === 'string' && options.approval?.approved.has(payload.propertyId) === true;
+    if (payload.classification === 'verified' || payload.classification === 'suspected' || approvedProperty) {
       const instance = replayed.find(item => item.semanticKey === key);
       const runs = payload.runs;
       const finding = payload.finding;
@@ -80,10 +84,11 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
         const recomputed = adjudicatePropertyInstance({ instance: instance.instance, component: options.component ?? 'transitions.core',
           oracle: options.oracles.find(o => o.id === instance.instance.oracleInvariantId), approval: options.approval,
           baselineSha: options.baselineSha, evidenceMode: options.evidenceMode, runs: runs as unknown as readonly [ExperimentResult, ExperimentResult] });
-        if (canonicalJson(recomputed) !== canonicalJson(finding) || payload.classification !== (finding as Finding).classification) {
+        if (canonicalJson(recomputed) !== canonicalJson(finding) || payload.classification !== (finding as Finding).classification ||
+            instance.propertyId !== payload.propertyId) {
           throw new Error('invalid');
         }
-        authoritative.push(Object.freeze({ propertyId: instance.propertyId, semanticKey: key, finding: recomputed, instance: instance.instance }));
+        if (recomputed.classification === 'verified' || recomputed.classification === 'suspected') authoritative.push(Object.freeze({ propertyId: instance.propertyId, semanticKey: key, finding: recomputed, instance: instance.instance }));
       } catch { throw new Error('Invalid persisted exploration adjudication.'); }
     }
     adjudicated.add(key);

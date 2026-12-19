@@ -16,6 +16,7 @@ import { verdict } from '../src/m2/judge.js';
 import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
 import { INSTANCE_PROPERTY_IDS } from '../src/m3/property-generator.js';
 import { catalogueDigest, findProperty, propertyDefinitionDigest } from '../src/m3/property-oracle.js';
+import { parsePropertyApproval } from '../src/m3/property-adjudication.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 
@@ -29,6 +30,8 @@ type Globals = typeof globalThis & {
   __arimaRunMissionM2?: (...args: unknown[]) => Promise<unknown>;
   __arimaRunMissionModels?: (...args: unknown[]) => unknown;
   __arimaRunMissionSnapshot?: (...args: unknown[]) => unknown;
+  __arimaRunMissionRepairContext?: (...args: unknown[]) => Promise<unknown>;
+  __arimaRunMissionFault?: string;
 };
 const g = globalThis as Globals;
 
@@ -54,6 +57,11 @@ async function loadCli() {
       }
       if (specifier === '../local/production-m2.js') {
         return stub('export const runProductionM2 = (...a) => globalThis.__arimaRunMissionM2(...a);');
+      }
+      if (specifier === './mission-stage-ports.js') {
+        return stub('export const behavioralRepairContext = (...a) => globalThis.__arimaRunMissionRepairContext'
+          + ' ? globalThis.__arimaRunMissionRepairContext(...a) : Promise.resolve(null);'
+          + ' export const simulatedMissionFault = () => globalThis.__arimaRunMissionFault;');
       }
     }
     return nextResolve(specifier, context);
@@ -453,7 +461,12 @@ test('opt-in deterministic exploration runs through the production scheduler to 
   const f = fixture(t, 'run-mission-explore');
   g.__arimaRunMissionBaseline = async () => { await baseline(f.ledger, f.pins); return { missionId: f.pins.id, state: 'BASELINED' }; };
   let m2Calls = 0;
-  g.__arimaRunMissionM2 = async () => { m2Calls++; return verdict('blocked', true, 'synthetic-config-not-dispatched'); };
+  let adjudicatedWhenM2Started = -1;
+  g.__arimaRunMissionM2 = async () => {
+    m2Calls++;
+    adjudicatedWhenM2Started = events(f.ledger, f.pins.id).filter(e => e.kind === 'm3.property-adjudicated').length;
+    return verdict('blocked', true, 'synthetic-config-not-dispatched');
+  };
   await assert.rejects(runMissionCli([...f.args, '--explore-seed', '-1']), Error);
   await assert.rejects(runMissionCli([...f.args, '--explore-seed', '4294967296']), Error);
   const started = Date.now();
@@ -478,6 +491,8 @@ test('opt-in deterministic exploration runs through the production scheduler to 
   assert.ok(adjudicated.every((a: { classification: string }) => a.classification === 'ambiguity'));
   assert.equal(result.scheduled!.adjudications, 0); // exploration contributes no discovery finding
   assert.equal(m2Calls, 1); // the funded repair stage still runs once, as in every mission, and is blocked here
+  // Strict stage order: M2 (which removes the discovery image) starts only after exploration has finished.
+  assert.equal(adjudicatedWhenM2Started, adjudicated.length);
   t.diagnostic(`simulated exploration: ${planned.length} behaviours adjudicated in ${elapsedMs} ms`);
   // A terminal mission never re-plans or re-executes.
   const again = await runMissionCli([...f.args, '--explore-seed', '3']);
@@ -602,5 +617,73 @@ test('mission recovery rejects a changed, omitted or newly added property approv
     await assert.rejects(runMissionCli([...f.args, '--explore-seed', '3', ...(c.file === null ? [] : ['--property-approval', path])]),
       /Property approval differs from the mission's recorded approval/u, c.name);
     assert.equal(events(f.ledger, f.pins.id).some(e => e.kind === 'm3.exploration-planned'), false, c.name);
+  }
+});
+
+test('confirmed findings enter behavioural repair after exploration and before M2; without a Blue they are deferred', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(() => { close(); g.__arimaRunMissionFault = undefined; g.__arimaRunMissionRepairContext = undefined; });
+  const property = 'P-N2-failed-condition-falls-through';
+  const approvalJson = JSON.stringify({ schemaVersion: 2, baselineSha, catalogueSha256: catalogueDigest(), approvedBy: 'operator',
+    approvedUtc: '2026-12-19T20:00:00Z', approvedProperties: [{ id: property,
+      definitionSha256: propertyDefinitionDigest(findProperty(property)!) }] });
+  g.__arimaRunMissionFault = 'guard-inversion'; // fixture defect: the simulator inverts every condition
+  for (const blue of [false, true]) {
+    const f = fixture(t, `run-mission-repair-${blue ? 'blue' : 'deferred'}`);
+    g.__arimaRunMissionBaseline = async () => { await baseline(f.ledger, f.pins); return { missionId: f.pins.id, state: 'BASELINED' }; };
+    let stagesWhenM2Started: string[] = [];
+    g.__arimaRunMissionM2 = async () => {
+      stagesWhenM2Started = events(f.ledger, f.pins.id).map(e => e.kind);
+      return verdict('blocked', true, 'synthetic-config-not-dispatched');
+    };
+    const repairCalls: number[] = [];
+    g.__arimaRunMissionRepairContext = blue ? async () => {
+      repairCalls.push(1);
+      // A fixture Blue context: the "baseline image" carries the injected defect, the candidate does not.
+      const file = (path: string, text: string) => ({ path, mode: 0o644, size: Buffer.byteLength(text), readBytes: () => Buffer.from(text) });
+      const { runSimulatedBlackBoxExperiment, productionTraceView } = await import('../src/m3/black-box-runner.js');
+      const scratch = join(f.dirs.scratch, `repair-${repairCalls.length}`);
+      mkdirSync(scratch, { mode: 0o700 });
+      return { approval: parsePropertyApproval(approvalJson), baselineSha, baselineImageId: 'img-BUG', scratch,
+        baseline: { treeDigest: 'b'.repeat(64), files: [file('tests/test_core.py', 'T'), file('transitions/core.py', 'BUG')] },
+        baselinePytest: { passed: 1, failed: 0, skipped: 0 }, editable: ['transitions/core.py'], contractPaths: ['README.md'],
+        regression: [], challenge: [], seeds: [5, 6],
+        ports: {
+          blue: async ({ worktree }: { worktree: string }) => {
+            writeFileSync(join(worktree, 'transitions/core.py'), 'FIXED');
+            return { author: 'fixture-blue' };
+          },
+          buildImage: async (snapshot: { files: readonly { path: string; readBytes(): Buffer }[] }) => ({
+            imageId: `img-${snapshot.files.find(x => x.path === 'transitions/core.py')!.readBytes().toString('utf8')}`,
+            cleanup: async () => {} }),
+          runPair: async (imageId: string, instance: { spec: Parameters<typeof runSimulatedBlackBoxExperiment>[0] }, seeds: number[]) =>
+            [0, 1].map(i => productionTraceView(runSimulatedBlackBoxExperiment(instance.spec, { targetSha: baselineSha, seed: seeds[i]!,
+              runIndex: i, ...(imageId.includes('BUG') ? { fault: 'guard-inversion' as const } : {}) }))),
+          pytest: async () => ({ passed: 1, failed: 0, skipped: 0 }),
+        } };
+    } : undefined;
+    const path = join(f.dirs.operator, 'property-approval.json');
+    writeFileSync(path, approvalJson, { mode: 0o600 });
+    const result = await runMissionCli([...f.args, '--explore-seed', '3', '--property-approval', path]);
+    assert.equal(result.state, 'COMPLETED');
+    const all = events(f.ledger, f.pins.id);
+    const verified = new Set(all.filter(e => e.kind === 'm3.property-adjudicated').map(e => JSON.parse(e.payload!))
+      .filter((a: { classification: string }) => a.classification === 'verified').map((a: { findingId: string }) => a.findingId));
+    assert.ok(verified.size > 0, 'the injected defect must produce verified findings');
+    const outcomes = all.filter(e => e.kind === 'm3.repair-deferred' || e.kind === 'm3.repair-verdict').map(e => JSON.parse(e.payload!));
+    // Every confirmed finding reaches the repair stage exactly once.
+    assert.deepEqual(new Set(outcomes.map((o: { findingId: string }) => o.findingId)), verified);
+    assert.equal(outcomes.length, verified.size);
+    if (blue) {
+      assert.equal(repairCalls.length, verified.size);
+      assert.ok(outcomes.every((o: { reason: string; decision: string }) => o.decision === 'blocked' && o.reason === 'remote-gate-not-run'));
+    } else {
+      assert.ok(outcomes.every((o: { reason: string }) => o.reason === 'behavioural-blue-not-authorized'));
+    }
+    // Strict stage order: all exploration, then all repairs, then M2.
+    const lastAdjudication = all.map(e => e.kind).lastIndexOf('m3.property-adjudicated');
+    const firstRepair = all.findIndex(e => e.kind === 'm3.repair-deferred' || e.kind === 'm3.repair-planned');
+    assert.ok(firstRepair > lastAdjudication);
+    assert.equal(stagesWhenM2Started.filter(k => k === 'm3.repair-deferred' || k === 'm3.repair-verdict').length, verified.size);
   }
 });
