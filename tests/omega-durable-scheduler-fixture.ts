@@ -23,7 +23,7 @@ export const hypothesis: Hypothesis = { id: 'hyp-start-dest', role: 'black-red',
   failurePredicate: { opIndex: 0, field: 'state', expectedValue: 'active' }, estimatedEffort: 1, novelty: 2,
   rationale: 'Verify deterministic transition reaches expected destination state.' };
 
-export type KillPoint = 'none' | 'before-step:black' | 'after-step:black' | 'before-external-dispatch' |
+export type KillPoint = 'none' | 'before-step:black' | 'after-step:black' | 'after-adjudication:black' | 'before-external-dispatch' |
   'after-external-dispatch' | 'after-receipt' | 'after-step:external';
 
 type MissionFile = { config: MissionConfig; pins: MissionPins };

@@ -54,6 +54,22 @@ test('killed after Omega completed a deterministic step but before ARIMA settled
     event.payload.operationId === BLACK_BOX_OP && event.payload.decision === 'settle-from-journal'));
 });
 
+test('killed between adjudication and settlement: settled from the ledger, never adjudicated twice', async t => {
+  const dir = scenario(t);
+  crash(dir, 'after-adjudication:black', false);
+  const result = await runMission(dir, 'none', false);
+  const events = ledgerEvents(dir);
+  const adjudications = events.filter(event => event.kind === 'mission.discovery-adjudicated' &&
+    event.payload.taskId === BLACK_BOX_OP);
+  assert.equal(adjudications.length, 1);
+  assert.ok(adjudications[0]!.payload.finding);
+  assert.equal((adjudications[0]!.payload.runs as unknown[]).length, 2);
+  assert.equal(count(events, 'mission.task-attempt', BLACK_BOX_OP), 1);
+  assert.ok(events.some(event => event.kind === 'mission.task-completed' &&
+    event.payload.taskId === BLACK_BOX_OP && event.payload.reconciledFrom === 'arima-ledger-adjudication'));
+  assert.equal(result.terminalState, 'COMPLETED');
+});
+
 test('killed before external dispatch: the ledger proves nothing was sent, so it runs once', async t => {
   const dir = scenario(t);
   crash(dir, 'before-external-dispatch', true);

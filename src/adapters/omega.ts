@@ -13,6 +13,7 @@ import {
 } from '../m3/adjudication.js';
 import { runSimulatedBlackBoxExperiment, type SimulatedFault } from '../m3/black-box-runner.js';
 import type { ExperimentResult, Finding, Hypothesis, Invariant } from '../m3/contracts.js';
+import { recoverDiscovery } from '../m3/recovered-finding.js';
 import { loadMemoryForBaseline, type MemorySnapshot } from '../m4/memory.js';
 import {
   evaluateOvernightReadiness,
@@ -357,7 +358,7 @@ export interface ScheduledMissionOptions {
   readonly signal?: AbortSignal;
   /** Durable Omega task-step journal; absent preserves ledger-only behavior. */
   readonly taskJournal?: OmegaDurableTaskJournalStore;
-  readonly boundaryProbe?: (boundary: 'before-step' | 'after-step', operationId: string) => void;
+  readonly boundaryProbe?: (boundary: 'before-step' | 'after-step' | 'after-adjudication', operationId: string) => void;
 }
 
 export interface ScheduledMissionResult {
@@ -583,6 +584,19 @@ export async function runScheduledMissionWorkflow(
               appendEvent('mission.readiness', { ...readinessReport, origin });
             }
 
+            const resolveOracle = (task: ScheduledMissionTask) => task.blackBox?.oracle ??
+              loadedMemory?.activeInvariants.find(inv => inv.id === task.blackBox?.hypothesis.oracleInvariantId);
+            const adjudicatedByTask = new Map<string, unknown>();
+            for (const event of eventsOfKinds(store, id, ['mission.discovery-adjudicated'])) {
+              let payload: unknown;
+              try { payload = JSON.parse(event.payload ?? 'null'); } catch { throw new Error('Invalid persisted discovery adjudication.'); }
+              if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid persisted discovery adjudication.');
+              const row = payload as Record<string, unknown>;
+              if (typeof row.taskId === 'string') {
+                if (adjudicatedByTask.has(row.taskId)) throw new Error('Invalid persisted discovery adjudication.');
+                adjudicatedByTask.set(row.taskId, row);
+              }
+            }
             const taskById = new Map<string, ScheduledMissionTask>();
             const transientAttempts = new Map<string, number>();
             const attempts = new Map<string, number>();
@@ -689,17 +703,18 @@ export async function runScheduledMissionWorkflow(
             const settleFromJournal = (task: ScheduledMissionTask, result: JsonValue): boolean => {
               const opId = task.operationId ?? task.id;
               if (task.blackBox) {
-                if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+                if (!result || typeof result !== 'object' || Array.isArray(result) ||
+                    (result as Record<string, unknown>).kind !== 'black-box') return false;
                 const row = result as Record<string, unknown>;
-                const findingValue = row.finding;
-                if (row.kind !== 'black-box' || !findingValue || typeof findingValue !== 'object' || Array.isArray(findingValue)) return false;
-                const finding = findingValue as Finding;
-                if (typeof finding.id !== 'string' || typeof finding.classification !== 'string') return false;
-                findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding });
-                appendEvent('mission.discovery-adjudicated', { taskId: task.id, findingId: finding.id,
-                  classification: finding.classification, outcome: discoveryOutcome(finding), utcMs: nowMs(),
-                  origin: row.origin === 'live' || row.origin === 'simulated' ? row.origin : origin,
-                  reconciledFrom: 'omega-journal' });
+                // The mission's origin, never the journaled claim, decides which evidence is admissible.
+                const recovered = recoverDiscovery({ value: row, hypothesis: task.blackBox.hypothesis,
+                  oracle: resolveOracle(task), baselineSha, origin });
+                if (!recovered) return false;
+                const runOrigin = recovered.runs[0].origin;
+                findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: recovered.finding });
+                appendEvent('mission.discovery-adjudicated', { taskId: task.id, findingId: recovered.finding.id,
+                  classification: recovered.finding.classification, outcome: discoveryOutcome(recovered.finding), utcMs: nowMs(),
+                  origin: runOrigin, finding: recovered.finding, runs: recovered.runs, reconciledFrom: 'omega-journal' });
               } else {
                 if (!result || typeof result !== 'object' || Array.isArray(result) ||
                     (result as Record<string, unknown>).kind !== 'execute' ||
@@ -715,6 +730,24 @@ export async function runScheduledMissionWorkflow(
             for (const task of options.tasks) {
               taskById.set(task.id, task);
               const opId = task.operationId ?? task.id;
+              if (task.blackBox && adjudicatedByTask.has(task.id) && task.operationState !== 'completed' &&
+                  !scheduler.hasCompletedOperation(opId)) {
+                const payload = adjudicatedByTask.get(task.id);
+                const recovered = recoverDiscovery({ value: payload, hypothesis: task.blackBox.hypothesis,
+                  oracle: resolveOracle(task), baselineSha, origin });
+                if (recovered) {
+                  findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: recovered.finding });
+                  scheduler.markOperationCompleted(opId);
+                  appendEvent('mission.task-completed', { taskId: task.id, operationId: opId, kind: task.kind,
+                    utcMs: nowMs(), origin, reconciledFrom: 'arima-ledger-adjudication' });
+                  skippedCompletedTaskIds.push(task.id);
+                } else {
+                  scheduler.markOperationUncertain(opId);
+                  appendEvent('mission.task-uncertain', { taskId: task.id, operationId: opId,
+                    reason: 'adjudication-without-settlement', origin });
+                }
+                continue;
+              }
               const latest = attempts.get(opId);
               if (options.taskJournal && latest !== undefined) {
                 let recovery = await decideTaskRecovery({ journal: options.taskJournal, missionId: id,
@@ -817,9 +850,9 @@ export async function runScheduledMissionWorkflow(
               emitHeartbeat(nextState);
 
               let taskOutcome: ScheduledTaskOutcome;
-              const runBlackBox = async (): Promise<{ finding: Finding; runOrigin: 'live' | 'simulated' }> => {
-                const { hypothesis, oracle, seed = 1, timeoutMs, simulatedFault } = task.blackBox!;
-                const resolvedOracle = oracle ?? loadedMemory?.activeInvariants.find(inv => inv.id === hypothesis.oracleInvariantId);
+              const runBlackBox = async (): Promise<{ finding: Finding; runOrigin: 'live' | 'simulated'; runs: [ExperimentResult, ExperimentResult] }> => {
+                const { hypothesis, seed = 1, timeoutMs, simulatedFault } = task.blackBox!;
+                const resolvedOracle = resolveOracle(task);
                 const runOnce = async (runIndex: number): Promise<ExperimentResult> => {
                   if (origin === 'live') {
                     if (!options.blackRedIsolation) {
@@ -853,7 +886,7 @@ export async function runScheduledMissionWorkflow(
                   baselineSha,
                   runs: [run1, run2],
                 });
-                return { finding, runOrigin: run1.origin };
+                return { finding, runOrigin: run1.origin, runs: [run1, run2] };
               };
               if (options.taskJournal) {
                 const attempt = (attempts.get(opId) ?? 0) + 1;
@@ -862,12 +895,12 @@ export async function runScheduledMissionWorkflow(
                 appendEvent('mission.task-attempt', { taskId: task.id, operationId: opId, attempt, epochId, origin });
                 options.boundaryProbe?.('before-step', opId);
                 let capturedOutcome: ScheduledTaskOutcome | undefined;
-                let capturedFinding: { finding: Finding; runOrigin: 'live' | 'simulated' } | undefined;
+                let capturedFinding: { finding: Finding; runOrigin: 'live' | 'simulated'; runs: [ExperimentResult, ExperimentResult] } | undefined;
                 const step = await runTaskStep({ journal: options.taskJournal, missionId: id, operationId: epochId,
                   takeOver: false, handler: async () => {
                     if (task.blackBox) {
                       capturedFinding = await runBlackBox();
-                      return JSON.parse(JSON.stringify({ kind: 'black-box', finding: capturedFinding.finding,
+                      return JSON.parse(JSON.stringify({ kind: 'black-box', finding: capturedFinding.finding, runs: capturedFinding.runs,
                         origin: capturedFinding.runOrigin })) as JsonValue;
                     }
                     if (task.execute) capturedOutcome = await task.execute({ mode: decision.mode, origin,
@@ -879,25 +912,27 @@ export async function runScheduledMissionWorkflow(
                 else {
                   options.boundaryProbe?.('after-step', opId);
                   if (task.blackBox) {
-                    const info = capturedFinding ?? (step.result && typeof step.result === 'object' && !Array.isArray(step.result) &&
-                      (step.result as Record<string, unknown>).finding ? { finding: (step.result as Record<string, unknown>).finding as Finding,
-                        runOrigin: origin } : undefined);
-                    if (info) {
-                      findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: info.finding });
-                      appendEvent('mission.discovery-adjudicated', { taskId: task.id, findingId: info.finding.id,
-                        classification: info.finding.classification, outcome: discoveryOutcome(info.finding), utcMs: nowMs(),
-                        origin: info.runOrigin, ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}) });
+                    const replayed = capturedFinding ?? recoverDiscovery({ value: step.result, hypothesis: task.blackBox.hypothesis,
+                      oracle: resolveOracle(task), baselineSha, origin });
+                    if (replayed) {
+                      findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: replayed.finding });
+                      appendEvent('mission.discovery-adjudicated', { taskId: task.id, findingId: replayed.finding.id,
+                        classification: replayed.finding.classification, outcome: discoveryOutcome(replayed.finding), utcMs: nowMs(),
+                        origin: capturedFinding?.runOrigin ?? origin, finding: replayed.finding, runs: replayed.runs,
+                        ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}) });
+                      options.boundaryProbe?.('after-adjudication', opId);
                       taskOutcome = { status: 'completed' };
-                    } else taskOutcome = { status: 'uncertain', reason: 'omega-replayed-without-outcome' };
+                    } else taskOutcome = { status: 'uncertain', reason: 'omega-replayed-without-valid-evidence' };
                   } else taskOutcome = capturedOutcome ?? { status: 'uncertain', reason: 'omega-replayed-without-outcome' };
                 }
               } else if (task.blackBox) {
-                const { finding, runOrigin } = await runBlackBox();
+                const { finding, runOrigin, runs } = await runBlackBox();
                 const hypothesis = task.blackBox.hypothesis;
                 findingsEntries.push({ hypothesis, finding });
                 appendEvent('mission.discovery-adjudicated', { taskId: task.id, findingId: finding.id,
                   classification: finding.classification, outcome: discoveryOutcome(finding), utcMs: nowMs(), origin: runOrigin,
-                  ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}) });
+                  finding, runs, ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}) });
+                options.boundaryProbe?.('after-adjudication', opId);
                 taskOutcome = { status: 'completed' };
               } else if (task.execute) {
                 taskOutcome = await task.execute({
