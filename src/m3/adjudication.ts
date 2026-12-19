@@ -246,7 +246,8 @@ export function discoveryOutcome(finding: Pick<Finding, 'classification' | 'obse
     case 'duplicate': return 'duplicate';
     case 'ambiguity': return 'ambiguity';
     default:
-      if (finding.observed === 'target-sha-mismatch' || finding.observed.startsWith('run-status=')) return 'infrastructure';
+      if (finding.observed === 'target-sha-mismatch' || finding.observed.startsWith('run-status=') ||
+          finding.observed.startsWith('invalid-evidence=')) return 'infrastructure';
       if (finding.observed.startsWith('oracle-status=')) return 'ambiguity';
       return 'hypothesis-rejected';
   }
