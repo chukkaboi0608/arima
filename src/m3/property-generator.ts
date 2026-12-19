@@ -17,7 +17,7 @@ export type InstancePropertyId = keyof typeof INSTANCE_PROPERTIES;
 export const INSTANCE_PROPERTY_IDS = Object.freeze(Object.keys(INSTANCE_PROPERTIES) as InstancePropertyId[]);
 
 export interface InstanceCheck {
-  readonly field: 'state' | 'returned' | 'exceptionCategory' | 'traceIncludes';
+  readonly field: 'state' | 'returned' | 'exceptionCategory' | 'traceIncludes' | 'traceEquals';
   readonly expectedValue: string | boolean;
 }
 export interface PropertyInstance {
@@ -116,7 +116,10 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
           { field: 'exceptionCategory', expectedValue: 'controlled_after_change' }];
     }
   })();
-  const first = checks[0] as InstanceCheck;
+  // The signature's predicate names the first single-field check; an exact-trace check is never the first one.
+  const first = checks.find((check): check is InstanceCheck & { field: Hypothesis['failurePredicate']['field'] } =>
+    check.field !== 'traceEquals');
+  if (first === undefined) throw new Error('Property instance has no single-field check.');
   const predicate: Hypothesis['failurePredicate'] = { opIndex: k, field: first.field, expectedValue: first.expectedValue };
   const signature = createHash('sha256').update(JSON.stringify([propertyId, experimentSignature(spec, predicate)])).digest('hex');
   return freeze({ propertyId, oracleInvariantId: INSTANCE_PROPERTIES[propertyId], spec, opIndex: k,

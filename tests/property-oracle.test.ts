@@ -30,7 +30,7 @@ test('the oracle derives exactly the generator\'s checks for every executable pr
 test('non-executable, exploratory and unknown properties yield nothing', () => {
   const instance = [...enumerateInstances('P-I1-unconditional-enters-dest', 3, 1000)][0];
   assert.ok(instance);
-  for (const id of ['P-N1-first-match-wins', 'M3-model-isolation-shared-machine', 'M1-renaming-invariance', 'P-N3-invalid-trigger-raises', 'nope'])
+  for (const id of ['M4-added-model-initial-state', 'M3-model-isolation-shared-machine', 'M1-renaming-invariance', 'P-N3-invalid-trigger-raises', 'nope'])
     assert.equal(deriveExpectedObservations(id, instance.spec, instance.opIndex), null);
   assert.equal(deriveExpectedObservations(instance.propertyId, instance.spec, -1), null);
   assert.equal(deriveExpectedObservations(instance.propertyId, instance.spec, instance.spec.operations.length), null);

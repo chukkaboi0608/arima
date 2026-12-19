@@ -66,6 +66,10 @@ export function evaluateDerivedChecks(checks: readonly InstanceCheck[], opIndex:
       rendered.push(`returned=${JSON.stringify(obs.returned)}`); held &&= obs.returned === check.expectedValue;
     } else if (check.field === 'exceptionCategory') {
       rendered.push(`exception=${obs.exceptionCategory}`); held &&= obs.exceptionCategory === check.expectedValue;
+    } else if (check.field === 'traceEquals') {
+      const actual = JSON.stringify(obs.trace);
+      rendered.push(`trace=${actual}`);
+      held &&= actual === check.expectedValue;
     } else {
       const value = String(check.expectedValue); const includes = obs.trace.includes(value);
       rendered.push(`traceIncludes(${value})=${includes}`); held &&= includes;

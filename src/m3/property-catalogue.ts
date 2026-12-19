@@ -23,7 +23,7 @@ export type PropertyAuthority = 'authoritative-candidate' | 'exploratory' | 'una
 export interface PropertyDefinition {
   readonly id: string;
   readonly kind: PropertyKind;
-  /** The approved invariant this property instantiates, or null for a new invariant or a metamorphic relation. */
+  /** The approved invariant this property instantiates, or, for a new invariant, the id under which its approved definition becomes the oracle; null for a metamorphic relation. */
   readonly oracleInvariantId: string | null;
   readonly authority: PropertyAuthority;
   readonly executable: boolean;
@@ -126,21 +126,35 @@ export const PROPERTY_CATALOGUE: readonly PropertyDefinition[] = Object.freeze([
     support: [`${README} L1017`, `${TESTS} L1238`, `${CORE} Transition.execute L276-280 (state changed before after callbacks)`],
   }),
   definition({
-    id: 'P-N1-first-match-wins', kind: 'new-invariant', oracleInvariantId: null,
-    authority: 'authoritative-candidate', executable: false, blockedBy: 'generator and oracle support for several rules per (T,S) not yet built',
+    id: 'P-N1-first-match-wins', kind: 'new-invariant', oracleInvariantId: 'inv-first-match-wins',
+    authority: 'authoritative-candidate', executable: true, blockedBy: null,
     statement: 'When several transitions for an unqueued trigger leave the current state, only the first whose condition passes executes.',
-    preconditions: ['queued is false', 'rules(T,S) has two or more rules; the first has guard absent or allow, callback absent or record and dest D1'],
-    expected: ['returned is true', 'state is D1 (D1 is S for a reflexive first rule)', 'exceptionCategory is none'],
+    preconditions: ['queued is false', 'rules(T,S) has two or more rules; the first has guard absent or allow and callback absent or record; later rules may have any guard, callback or destination'],
+    expected: ['returned is true', "state is D1, the first rule's destination (S for a reflexive or internal first rule)", 'trace is exactly the prefix trace followed by before:T and after:T'],
     support: [`${README} L605-614`, `${CORE} Event._process L438-445 (break after the first successful execute)`],
   }),
   definition({
-    id: 'P-N2-failed-condition-falls-through', kind: 'new-invariant', oracleInvariantId: null,
-    authority: 'authoritative-candidate', executable: false, blockedBy: 'generator and oracle support for several rules per (T,S) not yet built',
+    id: 'P-N2-failed-condition-falls-through', kind: 'new-invariant', oracleInvariantId: 'inv-failed-condition-falls-through',
+    authority: 'authoritative-candidate', executable: true, blockedBy: null,
     statement: 'When the first transitions for an unqueued trigger have failing conditions, the first later transition whose condition passes executes.',
     preconditions: ['queued is false', 'rules(T,S) starts with one or more rules with guard deny, followed by a rule with ' +
-      `${simpleRule} and dest Dp; deny-guarded rules have callback absent or record`],
-    expected: ['returned is true', 'state is Dp', 'exceptionCategory is none'],
+      `${simpleRule} and dest Dp; deny-guarded rules have callback absent or record; later rules may have any guard, callback or destination`],
+    expected: ['returned is true', 'state is Dp (S for a reflexive or internal Dp rule)', 'trace is exactly the prefix trace followed by before:T and after:T'],
     support: [`${TESTS} L199 test_multiple_add_transitions_from_state`, `${CORE} Transition.execute L271-272, Event._process L438-445`],
+  }),
+  definition({
+    id: 'P-N8-condition-reevaluated-per-call', kind: 'new-invariant', oracleInvariantId: 'inv-condition-reevaluated-per-call',
+    authority: 'authoritative-candidate', executable: true, blockedBy: null,
+    statement: 'A transition condition is evaluated on every call of its trigger: when it passes on one call and fails on the next ' +
+      'call from the same state, the first call executes the transition and the second does not.',
+    preconditions: ['queued is false', 'exactly one rule for (T,S) (no fallback transition); its guard is toggle_once, its callback ' +
+      'absent or record and its destination S or internal', 'the target operation is the second of two consecutive calls of T on the ' +
+      'target model; the first call is the only earlier evaluation of the toggle key (model, T, S)', 'no other rule uses toggle_once; ' +
+      'this replaces the universal toggle_once exclusion for this rule only'],
+    expected: ['returned is false', 'state is S', 'trace is exactly the prefix trace, which ends with the first call\'s before:T and ' +
+      'after:T; the second call adds nothing'],
+    support: [`${CORE} Transition.execute L268-272 (_eval_conditions at L271 runs on every execute)`,
+      `${README} L763-790 (a transition executes only if its conditions pass; re-evaluation per call is source-supported)`],
   }),
   definition({
     id: 'M3-model-isolation-shared-machine', kind: 'metamorphic', oracleInvariantId: null,

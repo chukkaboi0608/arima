@@ -38,14 +38,17 @@ export interface TargetContext {
   readonly state: string;
   /** The single transition applied by each prefix trigger on the target model, in order. */
   readonly prefixRules: readonly TransitionRule[];
+  readonly prefixTrace: readonly string[];
+  readonly consumedToggleKeys: readonly string[];
   /** Transitions for the target trigger from `state`, in declaration order. */
   readonly rules: readonly TransitionRule[];
   readonly targetModel: string;
   readonly targetTrigger: string;
 }
 /** The universal preconditions of the catalogue; null when any fails. */
-export function replayToTarget(spec: ExperimentSpec, opIndex: number): TargetContext | null {
-  if (spec.transitions.some(rule => rule.guard !== undefined && rule.guard !== 'allow' && rule.guard !== 'deny')) return null;
+export function replayToTarget(spec: ExperimentSpec, opIndex: number, options: { readonly toggleAware?: boolean } = {}): TargetContext | null {
+  if (spec.transitions.some(rule => rule.guard !== undefined && rule.guard !== 'allow' && rule.guard !== 'deny' &&
+    !(options.toggleAware && rule.guard === 'toggle_once'))) return null;
   const triggers = [...spec.transitions.map(rule => rule.trigger), ...spec.operations.flatMap(op => op.op === 'trigger' ? [op.trigger] : [])];
   if (triggers.some(trigger => trigger.startsWith('to_') || trigger.startsWith('is_') || trigger.startsWith('may_') ||
     trigger === 'trigger' || trigger === 'may_trigger' || trigger === 'state')) return null;
@@ -54,6 +57,8 @@ export function replayToTarget(spec: ExperimentSpec, opIndex: number): TargetCon
   if (target?.op !== 'trigger' || !spec.modelIds.includes(target.model) || target.enqueueTrigger !== undefined) return null;
   let state = spec.initialState;
   const prefixRules: TransitionRule[] = [];
+  const prefixTrace: string[] = [];
+  const consumed = new Set<string>();
   for (let i = 0; i < opIndex; i++) {
     const op = spec.operations[i];
     if (op === undefined || op.op === 'add_model' || op.op === 'remove_model' || (op.op === 'trigger' && op.enqueueTrigger !== undefined)) return null;
@@ -62,20 +67,29 @@ export function replayToTarget(spec: ExperimentSpec, opIndex: number): TargetCon
     const matches = spec.transitions.filter(rule => rule.trigger === op.trigger && rule.source === state);
     if (matches.length !== 1) return null;
     const rule = matches[0];
-    if (rule === undefined || (rule.guard !== undefined && rule.guard !== 'allow') ||
-      (rule.callback !== undefined && rule.callback !== 'record') || rule.dest === null) return null;
+    // Universal precondition: prefix destinations are non-null. Only P-N8's toggle-aware replay admits its internal first call.
+    if (rule === undefined || (rule.callback !== undefined && rule.callback !== 'record') ||
+      (rule.dest === null && !options.toggleAware)) return null;
+    if (rule.guard === 'deny') return null;
+    if (rule.guard === 'toggle_once') {
+      if (!options.toggleAware) return null;
+      const key = `${op.model}:${rule.trigger}:${rule.source}`;
+      if (consumed.has(key)) return null;
+      consumed.add(key);
+    }
     prefixRules.push(rule);
-    state = rule.dest;
+    prefixTrace.push(`before:${op.trigger}`, `after:${op.trigger}`);
+    if (rule.dest !== null) state = rule.dest;
   }
   const rules = spec.transitions.filter(rule => rule.trigger === target.trigger && rule.source === state);
-  return Object.freeze({ state, prefixRules: Object.freeze(prefixRules), rules: Object.freeze(rules),
-    targetModel: target.model, targetTrigger: target.trigger });
+  return Object.freeze({ state, prefixRules: Object.freeze(prefixRules), prefixTrace: Object.freeze(prefixTrace),
+    consumedToggleKeys: Object.freeze([...consumed]), rules: Object.freeze(rules), targetModel: target.model, targetTrigger: target.trigger });
 }
 
 export function deriveExpectedObservations(propertyId: string, spec: ExperimentSpec, opIndex: number): readonly InstanceCheck[] | null {
   const def = findProperty(propertyId);
   if (def === undefined || !def.executable || def.authority !== 'authoritative-candidate') return null;
-  const context = replayToTarget(spec, opIndex);
+  const context = replayToTarget(spec, opIndex, { toggleAware: propertyId === 'P-N8-condition-reevaluated-per-call' });
   if (context === null) return null;
   const { state, rules } = context;
   const target = { trigger: context.targetTrigger };
@@ -83,10 +97,38 @@ export function deriveExpectedObservations(propertyId: string, spec: ExperimentS
     (rule.guard === undefined || rule.guard === 'allow') && (rule.callback === undefined || rule.callback === 'record');
   const check = (field: InstanceCheck['field'], expectedValue: string | boolean): InstanceCheck => Object.freeze({ field, expectedValue });
   const T = target.trigger;
+  const passes = (rule: (typeof rules)[number]): boolean => rule.guard === undefined || rule.guard === 'allow';
+  const quiet = (rule: (typeof rules)[number]): boolean => rule.callback === undefined || rule.callback === 'record';
+  const exec = (trigger: string): string[] => [...context.prefixTrace, `before:${trigger}`, `after:${trigger}`];
   const one = rules.length === 1 ? rules[0] : undefined;
   const enter = one !== undefined && one.dest !== null && one.dest !== state && ok(one);
   let result: InstanceCheck[] | null = null;
   switch (propertyId) {
+    case 'P-N1-first-match-wins':
+      if (!spec.queued && rules.length >= 2 && rules[0] !== undefined && passes(rules[0]) && quiet(rules[0]))
+        result = [check('returned', true), check('state', rules[0].dest ?? state), check('traceEquals', JSON.stringify(exec(T)))];
+      break;
+    case 'P-N2-failed-condition-falls-through': {
+      const j = rules.findIndex(rule => rule.guard !== 'deny');
+      const candidate = j >= 0 ? rules[j] : undefined;
+      if (!spec.queued && j >= 1 && candidate !== undefined &&
+        rules.slice(0, j).every(rule => rule.guard === 'deny' && quiet(rule)) && passes(candidate) && quiet(candidate))
+        result = [check('returned', true), check('state', candidate.dest ?? state), check('traceEquals', JSON.stringify(exec(T)))];
+      break;
+    }
+    case 'P-N8-condition-reevaluated-per-call': {
+      const previous = spec.operations[opIndex - 1];
+      const lastRule = context.prefixRules.at(-1);
+      const key = `${context.targetModel}:${T}:${state}`;
+      const noEarlierUse = context.prefixRules.slice(0, -1).every(rule => rule.trigger !== T || rule.source !== state);
+      const noOtherToggle = spec.transitions.every(rule => rule === one || rule.guard !== 'toggle_once');
+      if (!spec.queued && rules.length === 1 && one?.guard === 'toggle_once' && quiet(one) &&
+        (one.dest === null || one.dest === state) && previous?.op === 'trigger' && previous.model === context.targetModel &&
+        previous.trigger === T && context.consumedToggleKeys.includes(key) && lastRule?.trigger === T &&
+        lastRule.source === state && noEarlierUse && noOtherToggle)
+        result = [check('returned', false), check('state', state), check('traceEquals', JSON.stringify(context.prefixTrace))];
+      break;
+    }
     case 'P-I1-unconditional-enters-dest':
       if (!spec.queued && enter && one !== undefined) result = [check('returned', true), check('state', one.dest as string)];
       break;
