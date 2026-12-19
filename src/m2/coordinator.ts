@@ -3,7 +3,7 @@ import { basename, dirname, join } from 'node:path';
 import { ProviderAttemptBudgetExceeded } from '../adapters/inference.js';
 import { assertM1WorkerMission } from '../adapters/omega.js';
 import { runtimeInferenceConfig, type MissionConfig } from '../contracts/mission.js';
-import { acquireBaselineBrokerLease, intentDescriptorSha256, LedgerStore, type MissionPins } from '../ledger/store.js';
+import { acquireBaselineBrokerLease, eventsOfKinds, intentDescriptorSha256, LedgerStore, type MissionPins } from '../ledger/store.js';
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { buildCandidate, freezeFiles, integrityFailure, manifest } from './candidate.js';
 import { digest, exact, hash, hex, identifier, invalid, investigation, isOrigin, matches, scout, sha, type Finding } from './contracts.js';
@@ -65,14 +65,7 @@ export interface M2Plan {
 }
 
 function history(store: LedgerStore, missionId: string) {
-  const events = [];
-  for (let cursor = 0, i = 0; i < 10; i++) {
-    const page = store.listEvents(missionId, cursor);
-    events.push(...page);
-    if (page.length < 100) return events;
-    cursor = page[page.length - 1].seq;
-  }
-  invalid();
+  return [...eventsOfKinds(store, missionId, ['m2.*'])];
 }
 
 export async function runM2(ledger: string, input: M2Plan, ports: M2Ports): Promise<Verdict> {

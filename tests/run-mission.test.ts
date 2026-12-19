@@ -11,8 +11,12 @@ import type { MissionConfig } from '../src/contracts/mission.js';
 import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
 import { runReportCli } from '../src/cli/report.js';
 import { verdict } from '../src/m2/judge.js';
+import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
+
+const outcomes = (counts: Partial<Record<DiscoveryOutcome, number>>) =>
+  countDiscoveryOutcomes(Object.entries(counts).flatMap(([k, n]) => Array<DiscoveryOutcome>(n!).fill(k as DiscoveryOutcome)));
 
 // Production baseline (Docker) and M2 (Tirion) are replaced at module resolution only;
 // the real CLI parsing, preflight, worker gate, scheduler, ledger, adjudication and report run.
@@ -172,7 +176,8 @@ test('fresh mission: baseline, guided discovery, repair/Judge dispatch in REPAIR
   assert.deepEqual(first.repairVerdict, verdict('blocked', true, 'synthetic-config-not-dispatched'));
   assert.deepEqual([...first.scheduled!.completedOperationIds].sort(),
     ['discovery-hyp-start-dest', 'm2-repair-run-mission-fresh']);
-  assert.equal(first.scheduled!.findings, 1);
+  assert.equal(first.scheduled!.adjudications, 1);
+  assert.deepEqual(first.scheduled!.discoveryOutcomes, outcomes({ 'hypothesis-rejected': 1 }));
   const kinds = events(f.ledger, f.pins.id).map(e => e.kind);
   const guided = kinds.indexOf('mission.guided-investigation');
   const adjudicated = kinds.indexOf('mission.discovery-adjudicated');
@@ -329,7 +334,8 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   const submitted = all.filter(e => e.kind === 'm3.hypotheses-submitted').map(e => JSON.parse(e.payload!));
   assert.deepEqual(submitted.map(x => [x.role, x.accepted.length, x.rejected]).sort(), [['black-red', 1, 0], ['white-red', 1, 0]]);
   assert.equal(all.filter(e => e.kind === 'mission.discovery-adjudicated').length, 2);
-  assert.equal(result.scheduled!.findings, 2);
+  assert.equal(result.scheduled!.adjudications, 2);
+  assert.deepEqual(result.scheduled!.discoveryOutcomes, outcomes({ 'hypothesis-rejected': 2 }));
   assert.equal(captures, 1);
   const store = new LedgerStore(f.ledger);
   try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 2); } finally { store.close(); }

@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  intentDescriptorSha256, LedgerStore, MISSION_STATES,
+  eventsOfKinds, intentDescriptorSha256, LedgerStore, MISSION_STATES,
   type LedgerEvent, type MissionState, type OperationIntentDescriptor,
 } from '../src/ledger/store.js';
 
@@ -60,35 +60,59 @@ function fixture(t: TestContext) {
   } };
 }
 
-test('migrates a fresh ledger to v2 and upgrades v1 without changing mission data', t => {
+test('migrates a fresh ledger to v3 and upgrades v1 and v2 without changing mission data', t => {
   const f = fixture(t);
   const store = f.open();
   store.createMission(pins);
   f.close(store);
-  const db = new DatabaseSync(f.path);
-  try {
-    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
-    assert.equal(db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
-    db.exec('DROP TABLE inference_attempts; PRAGMA user_version = 1');
-  } finally {
-    db.close();
+  const hasKindIndex = (db: DatabaseSync) =>
+    Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'events_by_kind'").get());
+  for (const downgrade of ['DROP INDEX events_by_kind; DROP TABLE inference_attempts; PRAGMA user_version = 1',
+    'DROP INDEX events_by_kind; PRAGMA user_version = 2']) {
+    const db = new DatabaseSync(f.path);
+    try {
+      assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
+      assert.equal(db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
+      assert.equal(hasKindIndex(db), true);
+      db.exec(downgrade);
+    } finally {
+      db.close();
+    }
+    const migrated = f.open();
+    assert.equal(migrated.getMission(pins.id)?.state, 'CREATED');
+    f.close(migrated);
   }
-  const migrated = f.open();
-  assert.equal(migrated.getMission(pins.id)?.state, 'CREATED');
-  f.close(migrated);
   const check = new DatabaseSync(f.path);
   try {
-    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 2);
-    for (const version of [-1, 3]) {
+    assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, 3);
+    assert.equal(hasKindIndex(check), true);
+    for (const version of [-1, 4]) {
       check.exec(`PRAGMA user_version = ${version}`);
       assert.throws(f.open, /Unsupported ledger schema version/);
       assert.equal(check.prepare('PRAGMA user_version').get()?.user_version, version);
     }
-    check.exec('PRAGMA user_version = 2');
+    check.exec('PRAGMA user_version = 3');
   } finally {
     check.close();
   }
   assert.deepEqual(f.open().getMission(pins.id), { ...pins, seq: 0, state: 'CREATED', checkpoint: null });
+});
+
+test('pages events by exact kind and kind prefix in sequence order', t => {
+  const f = fixture(t);
+  const store = f.open();
+  store.createMission(pins);
+  const kinds = ['mission.heartbeat', 'm2.plan', 'mission.heartbeat', 'm2.verdict', 'm20.other', 'm3.x', 'm2.local'];
+  kinds.forEach((kind, index) => store.appendEvent(pins.id, index, kind, null, { state: 'CREATED', checkpoint: null }));
+  const seqs = (list: { seq: number }[]) => list.map(event => event.seq);
+  assert.deepEqual(seqs(store.listEventsOfKinds(pins.id, ['m2.*'])), [2, 4, 7]);
+  assert.deepEqual(seqs(store.listEventsOfKinds(pins.id, ['m2.*', 'm3.x'], 2, 2)), [4, 6]);
+  assert.deepEqual(seqs([...eventsOfKinds(store, pins.id, ['mission.heartbeat', 'm20.other'])]), [1, 3, 5]);
+  for (const bad of [[], ['m2.*', ''], ['bad kind'], ['.*'], Array(33).fill('m2.plan')]) {
+    assert.throws(() => store.listEventsOfKinds(pins.id, bad), /Invalid ledger input/);
+  }
+  assert.throws(() => store.listEventsOfKinds(pins.id, ['m2.*'], 0, 1001), /Invalid ledger input/);
+  f.close(store);
 });
 
 test('requires a private directory and rejects aliased database files', t => {

@@ -106,7 +106,7 @@ export interface RunMissionResult {
   readonly phase: 'baseline-unresolved' | 'scheduled' | 'already-terminal';
   readonly state: MissionState;
   readonly scheduled: Omit<ScheduledMissionResult, 'readiness' | 'findings' | 'degradedIntervals' | 'providerFailureDecisions'> & {
-    readonly findings: number; readonly readinessBlockers: readonly string[];
+    readonly adjudications: number; readonly readinessBlockers: readonly string[];
   } | null;
   readonly repairVerdict: Verdict | null;
   readonly report: Readonly<{ outDir: string; eventCutoff: number; hashes: Record<string, string> }>;
@@ -264,7 +264,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const { readiness: readinessReport, findings, degradedIntervals: _d, providerFailureDecisions: _p, ...summary } = scheduled;
     void readinessReport;
     return { missionId, origin, phase: 'scheduled', state: scheduled.terminalState,
-      scheduled: { ...summary, findings: findings.length, readinessBlockers: scheduled.readiness?.blockers ?? [] },
+      scheduled: { ...summary, adjudications: findings.length, readinessBlockers: scheduled.readiness?.blockers ?? [] },
       repairVerdict, report: report() };
   } finally {
     try { await image?.cleanup(); } finally {

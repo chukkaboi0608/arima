@@ -53,7 +53,7 @@ export interface ExternalOperation extends OperationIntent {
   remoteId: string | null;
 }
 
-const VERSION = 2;
+const VERSION = 3;
 const MAX_TEXT = 64 * 1024;
 const MAX_DESCRIPTOR_BYTES = 16 * 1024;
 const MAX_DESCRIPTOR_DEPTH = 32;
@@ -84,6 +84,9 @@ const INFERENCE_SCHEMA = `
   ) STRICT;
   CREATE INDEX inference_attempt_window ON inference_attempts (missionId, createdAtMs);
 `;
+
+// Version 3: lets long missions read one kind of event without scanning every heartbeat.
+const KIND_INDEX = 'CREATE INDEX events_by_kind ON events (missionId, kind, seq);';
 
 const SCHEMA = `
   CREATE TABLE missions (
@@ -118,6 +121,7 @@ const SCHEMA = `
   ) STRICT;
   CREATE INDEX unresolved_operations ON operations (missionId, id) WHERE resultSeq IS NULL;
   ${INFERENCE_SCHEMA}
+  ${KIND_INDEX}
 `;
 
 export interface InferenceBudgetLimits {
@@ -308,8 +312,9 @@ export class LedgerStore {
       this.#transaction(() => {
         const version = this.#db.prepare('PRAGMA user_version').get()?.user_version;
         if (version === VERSION) return;
-        if (version === 1) {
-          this.#db.exec(INFERENCE_SCHEMA);
+        if (version === 1 || version === 2) {
+          if (version === 1) this.#db.exec(INFERENCE_SCHEMA);
+          this.#db.exec(KIND_INDEX);
           this.#db.exec(`PRAGMA user_version = ${VERSION}`);
           return;
         }
@@ -361,6 +366,25 @@ export class LedgerStore {
     requireInput(matches(missionId, ID) && sequence(afterSeq) && pageSize(limit));
     return this.#db.prepare(`SELECT seq, kind, payload, timestampUtc FROM events
       WHERE missionId = ? AND seq > ? ORDER BY seq LIMIT ?`).all(missionId, afterSeq, limit)
+      .map(data => row<LedgerEvent>(data));
+  }
+
+  /** Page through events of the given kinds (exact names, or `prefix.*`), in sequence order. */
+  listEventsOfKinds(missionId: string, kinds: readonly string[], afterSeq = 0, limit = 500): LedgerEvent[] {
+    requireInput(matches(missionId, ID) && sequence(afterSeq) && Number.isInteger(limit) && limit >= 1 && limit <= 1000 &&
+      Array.isArray(kinds) && kinds.length >= 1 && kinds.length <= 32 &&
+      kinds.every(kind => typeof kind === 'string' && matches(kind.endsWith('.*') ? kind.slice(0, -2) : kind, KIND)));
+    const exact = kinds.filter(kind => !kind.endsWith('.*'));
+    const prefixes = kinds.filter(kind => kind.endsWith('.*')).map(kind => kind.slice(0, -1));
+    // A prefix "m2." covers kinds k with "m2." <= k < "m2/": a range on the kind index.
+    const clauses = [
+      ...(exact.length ? [`kind IN (${exact.map(() => '?').join(',')})`] : []),
+      ...prefixes.map(() => '(kind >= ? AND kind < ?)'),
+    ];
+    const bounds = prefixes.flatMap(prefix => [prefix, `${prefix.slice(0, -1)}/`]);
+    return this.#db.prepare(`SELECT seq, kind, payload, timestampUtc FROM events
+      WHERE missionId = ? AND seq > ? AND (${clauses.join(' OR ')}) ORDER BY seq LIMIT ?`)
+      .all(missionId, afterSeq, ...exact, ...bounds, limit)
       .map(data => row<LedgerEvent>(data));
   }
 
@@ -516,4 +540,14 @@ function safeCount(value: unknown): value is number {
 
 function positiveLimit(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 10_000_000;
+}
+
+/** Every event of the given kinds, in sequence order, read in pages. */
+export function* eventsOfKinds(store: LedgerStore, missionId: string, kinds: readonly string[]): Generator<LedgerEvent> {
+  for (let cursor = 0; ;) {
+    const page = store.listEventsOfKinds(missionId, kinds, cursor, 500);
+    yield* page;
+    if (page.length < 500) return;
+    cursor = page[page.length - 1].seq;
+  }
 }

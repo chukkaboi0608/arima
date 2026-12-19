@@ -1,13 +1,19 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
 import { MISSION_STATES } from '../ledger/store.js';
+import { DISCOVERY_OUTCOMES, type DiscoveryOutcome } from '../m3/adjudication.js';
 import { count, digest, exact, hex, identifier, matches, sha } from '../m2/contracts.js';
 
 const eventName = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/u;
 const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u;
 const PLANNED_MAX_MS = 7 * 3_600_000;
+// The rendered timeline keeps the first and last key events; the full ledger stays the record.
+const TIMELINE_HEAD = 100;
+const TIMELINE_TAIL = 300;
+const EVENT_PAGE = 1000;
+const UNATTENDED_REASONS = ['insufficient-heartbeats', 'duration-below-6h', 'no-useful-autonomous-activity'] as const;
 const MAX_DIAGNOSTIC_BYTES = 16 * 1024;
 const invalid = (): never => { throw new Error('Invalid Morning Verdict evidence.'); };
 
@@ -247,7 +253,7 @@ export interface MorningVerdictSnapshot {
     readonly timezone: 'UTC';
     readonly plannedMaxMs: number;
     readonly activeTimeMeasured: false;
-    readonly unattendedIntervalMeasured: false;
+    readonly unattendedIntervalMeasured: boolean;
   };
   readonly counts: {
     readonly accepted: number;
@@ -272,6 +278,33 @@ export interface MorningVerdictSnapshot {
     readonly instructions: string;
   };
   readonly timeline: readonly { readonly seq: number; readonly kind: string; readonly timeUtc: string }[];
+  /** Key events left out of the rendered timeline (heartbeats are never listed, only counted). */
+  readonly timelineOmitted: number;
+  readonly eventKindCounts: readonly { readonly kind: string; readonly count: number }[];
+  /** Behavioral discovery adjudications. Only `confirmed` is a defect. */
+  readonly discovery: {
+    readonly adjudicated: number;
+    readonly outcomes: Readonly<Record<DiscoveryOutcome, number>>;
+    /** Adjudications recorded before outcomes were written; rejected ones cannot be split further. */
+    readonly legacyRejected: number;
+  };
+  /** Projection of the latest mission.finalized event, if the mission finished. */
+  readonly finish: {
+    readonly event: number;
+    readonly terminalState: string;
+    readonly finalizeReason: string | null;
+    readonly deferReason: string | null;
+    readonly unattended: {
+      readonly longestContinuousMs: number;
+      readonly startUtc: string | null;
+      readonly endUtc: string | null;
+      readonly usefulActivityCount: number;
+      readonly qualifiesSixHours: boolean;
+      readonly reachesSevenHourTarget: boolean;
+      readonly disqualificationReason: string | null;
+      readonly brokenByInterventions: number;
+    } | null;
+  } | null;
   readonly providerDiagnostic?: ProviderDiagnosticRecord;
 }
 
@@ -353,14 +386,33 @@ export function readMorningVerdict(
     db.exec('BEGIN');
     const m = db.prepare('SELECT baselineSha,configSha256,state,seq,checkpoint,deadlineUtc FROM missions WHERE id=?').get(missionId);
     if (!m || !matches(m.baselineSha, sha) || !matches(m.configSha256, hex) || !matches(m.deadlineUtc, timestamp) ||
-        !MISSION_STATES.some(state => state === m.state) || !count(m.seq, 1000)) return invalid();
+        !MISSION_STATES.some(state => state === m.state) || !count(m.seq, Number.MAX_SAFE_INTEGER)) return invalid();
     const pins = { id: missionId, baselineSha: m.baselineSha, configSha256: m.configSha256, deadlineUtc: m.deadlineUtc };
-    const events = db.prepare('SELECT seq,kind,timestampUtc,payload FROM events WHERE missionId=? ORDER BY seq LIMIT 1001').all(missionId);
-    if (events.length !== m.seq) return invalid();
-    const timeline = events.map((event, index) => {
-      if (event.seq !== index + 1 || !matches(event.kind, eventName) || !matches(event.timestampUtc, timestamp)) return invalid();
-      return { seq: Number(event.seq), kind: String(event.kind), timeUtc: String(event.timestampUtc) };
-    });
+    // Read every event in pages and check the sequence has no gaps. Heartbeats are validated and
+    // counted but not kept: a long mission writes many, and no report fact depends on one.
+    const page = db.prepare('SELECT seq,kind,timestampUtc,payload FROM events WHERE missionId=? AND seq>? ORDER BY seq LIMIT ?');
+    const events: Record<string, SQLOutputValue>[] = [];
+    const kindCounts = new Map<string, number>();
+    let total = 0;
+    let firstUtc: string | null = null;
+    let lastUtc: string | null = null;
+    for (;;) {
+      const rows = page.all(missionId, total, EVENT_PAGE);
+      for (const event of rows) {
+        if (event.seq !== ++total || !matches(event.kind, eventName) || !matches(event.timestampUtc, timestamp)) return invalid();
+        firstUtc ??= String(event.timestampUtc);
+        lastUtc = String(event.timestampUtc);
+        kindCounts.set(String(event.kind), (kindCounts.get(String(event.kind)) ?? 0) + 1);
+        if (event.kind !== 'mission.heartbeat') events.push(event);
+      }
+      if (rows.length < EVENT_PAGE) break;
+    }
+    if (total !== m.seq) return invalid();
+    const keyEvents = events.map(event => ({ seq: Number(event.seq), kind: String(event.kind), timeUtc: String(event.timestampUtc) }));
+    const timelineOmitted = Math.max(0, keyEvents.length - TIMELINE_HEAD - TIMELINE_TAIL);
+    const timeline = timelineOmitted ? [...keyEvents.slice(0, TIMELINE_HEAD), ...keyEvents.slice(-TIMELINE_TAIL)] : keyEvents;
+    const eventKindCounts = [...kindCounts].map(([kind, n]) => ({ kind, count: n }))
+      .sort((a, b) => b.count - a.count || (a.kind < b.kind ? -1 : 1));
     const proof = (m.checkpoint === null ? null : object(m.checkpoint).baselineProof) as ProductionBaselineProof | null | undefined;
     let baseline: MorningVerdictSnapshot['baseline'] = null;
     if (proof) {
@@ -466,8 +518,58 @@ export function readMorningVerdict(
     const counted = Number(inference.counted);
     const reported = Number(inference.reported);
     const unknownReserved = Number(inference.unknownReserved);
-    const startUtc = timeline.length ? timeline[0].timeUtc : null;
-    const endUtc = timeline.length ? timeline[timeline.length - 1].timeUtc : null;
+    const startUtc = firstUtc;
+    const endUtc = lastUtc;
+
+    const outcomes = Object.fromEntries(DISCOVERY_OUTCOMES.map(outcome => [outcome, 0])) as Record<DiscoveryOutcome, number>;
+    let adjudicated = 0;
+    let legacyRejected = 0;
+    const legacy: Record<string, DiscoveryOutcome> = { verified: 'confirmed', suspected: 'suspected', ambiguity: 'ambiguity', duplicate: 'duplicate' };
+    for (const event of events) {
+      if (event.kind !== 'mission.discovery-adjudicated') continue;
+      const p = object(event.payload);
+      if (p.isManualRestartDrill === true) continue;
+      adjudicated++;
+      const outcome = DISCOVERY_OUTCOMES.find(value => value === p.outcome) ??
+        (typeof p.classification === 'string' && Object.hasOwn(legacy, p.classification) ? legacy[p.classification] : undefined);
+      if (outcome) outcomes[outcome]++;
+      else if (p.classification === 'rejected' && p.outcome === undefined) legacyRejected++;
+      else return invalid();
+    }
+    const finalizedEvent = latestFirst.find(event => event.kind === 'mission.finalized');
+    let finish: MorningVerdictSnapshot['finish'] = null;
+    if (finalizedEvent) {
+      const f = object(finalizedEvent.payload);
+      const reason = (value: unknown) => value === null || value === undefined ? null : (matches(value, eventName) ? value : invalid());
+      if (!MISSION_STATES.some(state => state === f.terminalState)) return invalid();
+      let unattended: NonNullable<MorningVerdictSnapshot['finish']>['unattended'] = null;
+      if (f.unattendedInterval !== undefined) {
+        const u = f.unattendedInterval as Record<string, unknown>;
+        const utc = (value: unknown) => value === null ? null : (matches(value, timestamp) ? value : invalid());
+        if (!u || typeof u !== 'object' || !count(u.longestContinuousMs, Number.MAX_SAFE_INTEGER) ||
+            !count(u.usefulActivityCount, Number.MAX_SAFE_INTEGER) || !count(u.brokenByInterventions, Number.MAX_SAFE_INTEGER) ||
+            typeof u.qualifiesSixHours !== 'boolean' || typeof u.reachesSevenHourTarget !== 'boolean' ||
+            !(u.disqualificationReason === null || UNATTENDED_REASONS.some(r => r === u.disqualificationReason)) ||
+            (u.qualifiesSixHours && (u.disqualificationReason !== null || u.longestContinuousMs < 6 * 3_600_000))) return invalid();
+        unattended = {
+          longestContinuousMs: u.longestContinuousMs,
+          startUtc: utc(u.longestStartUtc),
+          endUtc: utc(u.longestEndUtc),
+          usefulActivityCount: u.usefulActivityCount,
+          qualifiesSixHours: u.qualifiesSixHours,
+          reachesSevenHourTarget: u.reachesSevenHourTarget,
+          disqualificationReason: u.disqualificationReason as string | null,
+          brokenByInterventions: u.brokenByInterventions,
+        };
+      }
+      finish = {
+        event: Number(finalizedEvent.seq),
+        terminalState: String(f.terminalState),
+        finalizeReason: reason(f.finalizeReason),
+        deferReason: reason(f.deferReason),
+        unattended,
+      };
+    }
     const wallElapsedMs = startUtc && endUtc ? Math.max(0, Date.parse(endUtc) - Date.parse(startUtc)) : null;
 
     const degradedPeriods: DegradedPeriod[] = [];
@@ -706,7 +808,7 @@ export function readMorningVerdict(
         timezone: 'UTC',
         plannedMaxMs: PLANNED_MAX_MS,
         activeTimeMeasured: false,
-        unattendedIntervalMeasured: false,
+        unattendedIntervalMeasured: finish?.unattended != null,
       },
       counts: { accepted, rejected, blocked, verifiedFindings, historicalAttempts },
       terminalStatus: deriveTerminalStatus(String(m.state), verdict),
@@ -721,6 +823,10 @@ export function readMorningVerdict(
         instructions: recoveryNote,
       },
       timeline,
+      timelineOmitted,
+      eventKindCounts,
+      discovery: { adjudicated, outcomes, legacyRejected },
+      finish,
       ...(diagnostic ? { providerDiagnostic: diagnostic } : {}),
     };
     return snapshot;
@@ -809,6 +915,25 @@ export function renderMorningVerdict(
   const repoLabel = redactReportText(options?.repository ?? 'not-recorded-in-ledger', 160);
   const topAction = humanReviewQueue[0]?.nextAction ?? recovery.instructions;
   const durationLabel = formatDuration(timing.wallElapsedMs);
+  const { discovery, finish } = snapshot;
+  const o = discovery.outcomes;
+  const discoveryLine = `Discovery adjudications: ${discovery.adjudicated}. Confirmed defects: ${o.confirmed}. ` +
+    `Suspected (unstable across runs): ${o.suspected}. Rejected hypotheses (approved invariant held): ${o['hypothesis-rejected']}. ` +
+    `Ambiguous (no authoritative oracle): ${o.ambiguity}. Infrastructure failures (prove nothing): ${o.infrastructure}. ` +
+    `Duplicates: ${o.duplicate}.` +
+    (discovery.legacyRejected ? ` Rejected before outcomes were recorded (hypothesis or infrastructure, not separable): ${discovery.legacyRejected}.` : '');
+  const unattended = finish?.unattended ?? null;
+  const unattendedLine = unattended
+    ? `Unattended interval (longest continuous, measured from heartbeats and useful activity): ${formatDuration(unattended.longestContinuousMs)}` +
+      `${unattended.startUtc ? ` from ${unattended.startUtc} to ${unattended.endUtc}` : ''}, ${unattended.usefulActivityCount} useful activities. ` +
+      (unattended.qualifiesSixHours
+        ? `Qualifies for the six-hour unattended requirement${unattended.reachesSevenHourTarget ? ' and reaches the seven-hour target' : ''}.`
+        : `Does not qualify as an overnight run (${unattended.disqualificationReason ?? 'not qualified'}).`)
+    : 'Unattended interval: not measured (no finalization record).';
+  const finishLine = finish
+    ? `Mission finished ${finish.terminalState} at event ${finish.event}; finalize reason ${finish.finalizeReason ?? 'none'}, ` +
+      `early-finish reason ${finish.deferReason ?? 'none'}.`
+    : 'Mission has not recorded a finalization event.';
   const safeArtifactLinks = (options?.artifactLinks ?? [])
     .map(link => ({ label: redactReportText(link.label, 128), href: safeHref(link.href) }))
     .filter((link): link is { label: string; href: string } => link.href !== null);
@@ -816,9 +941,12 @@ export function renderMorningVerdict(
   const facts: string[] = [
     `Mission ${snapshot.missionId}. Terminal status: ${snapshot.terminalStatus.toUpperCase()}. Ledger state ${snapshot.ledgerState}, event ${snapshot.eventCutoff}.`,
     `Repository: ${repoLabel}. Baseline SHA: ${snapshot.baselineSha}.`,
-    `Counts (distinct latest candidate verdicts): accepted=${counts.accepted}, rejected=${counts.rejected}, blocked=${counts.blocked}. Verified findings: ${counts.verifiedFindings}. Historical attempts (separate): ${counts.historicalAttempts}.`,
+    `Repair candidates (latest verdict): accepted=${counts.accepted}, rejected=${counts.rejected}, blocked=${counts.blocked}. Verified repairs: ${counts.verifiedFindings}. Historical attempts (separate): ${counts.historicalAttempts}.`,
+    discoveryLine,
     'Accepted for human review does not mean merged. Auto-merge is prohibited.',
-    `Timing (UTC): start=${timing.startUtc ?? 'unknown'}, end=${timing.endUtc ?? 'unknown'}, wall elapsed=${durationLabel} (active and unattended intervals not separately measured; planned max 7h).`,
+    `Timing (UTC): start=${timing.startUtc ?? 'unknown'}, end=${timing.endUtc ?? 'unknown'}, wall elapsed=${durationLabel} (active time not separately measured; planned max 7h).`,
+    unattendedLine,
+    finishLine,
     verdict ? `Latest verdict: ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : 'Verdict pending.',
     ...(candidate?.sealed && candidate.generator === 'tirion' ? ['Tirion generated the candidate and the broker sealed it locally.'] : []),
     baseline ? `Baseline Docker: ${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped. Proof ${baseline.evidenceSha256}.` :
@@ -839,6 +967,13 @@ export function renderMorningVerdict(
   ];
 
   const timelineLines = snapshot.timeline.map(event => `${event.timeUtc} · #${event.seq} · ${event.kind}`);
+  if (snapshot.timelineOmitted) {
+    timelineLines.splice(TIMELINE_HEAD, 0, `… ${snapshot.timelineOmitted} key events omitted here; the ledger holds them all …`);
+  }
+  const heartbeats = snapshot.eventKindCounts.find(entry => entry.kind === 'mission.heartbeat')?.count ?? 0;
+  const timelineNote = `Heartbeats are counted, not listed (${heartbeats}). Event counts by kind: ` +
+    snapshot.eventKindCounts.slice(0, 12).map(entry => `${entry.kind}=${entry.count}`).join(', ') +
+    (snapshot.eventKindCounts.length > 12 ? `, and ${snapshot.eventKindCounts.length - 12} more kinds` : '') + '.';
   const caseMarkdown = caseFiles.map(cf => {
     const lines = [
       `### ${escapeHtml(cf.title)} [${cf.category.toUpperCase()} · ${cf.verdict.toUpperCase()}]`,
@@ -890,6 +1025,8 @@ export function renderMorningVerdict(
     '',
     '## Ledger events (UTC)',
     '',
+    escapeHtml(timelineNote),
+    '',
     ...timelineLines.map(line => `- ${escapeHtml(line)}`),
     '',
   ].join('\n');
@@ -903,7 +1040,8 @@ export function renderMorningVerdict(
     `- Accepted candidates for human review: ${counts.accepted} (never auto-merged)`,
     `- Rejected candidates: ${counts.rejected}`,
     `- Blocked candidates: ${counts.blocked}`,
-    `- Verified findings: ${counts.verifiedFindings}`,
+    `- Verified repairs: ${counts.verifiedFindings}`,
+    `- Confirmed defects: ${discovery.outcomes.confirmed}; rejected hypotheses: ${discovery.outcomes['hypothesis-rejected']}; infrastructure failures: ${discovery.outcomes.infrastructure}`,
     `- Provider attempts counted: ${inference.counted} (${inference.unknownReserved} unknown reserved)`,
     '- Actual incremental cash cost: unknown (default ceiling INR 0)',
     `- Wall elapsed (UTC ledger span): ${durationLabel}`,
@@ -1021,10 +1159,14 @@ textarea{width:100%;min-height:11rem;background:#0B1220;color:var(--text);border
   </p>
   <p style="margin:.2rem 0;font-size:.92rem">Repository: <code>${escapeHtml(repoLabel)}</code> · Baseline: <code>${escapeHtml(snapshot.baselineSha)}</code></p>
   <div class="kpis">
-    <div class="kpi"><div class="label">Accepted (draft)</div><div class="val badge-accepted">${counts.accepted}</div></div>
+    <div class="kpi"><div class="label">Confirmed defects</div><div class="val">${o.confirmed}</div></div>
+    <div class="kpi"><div class="label">Rejected hypotheses</div><div class="val">${o['hypothesis-rejected']}</div></div>
+    <div class="kpi"><div class="label">Infra failures</div><div class="val badge-unknown">${o.infrastructure}</div></div>
+    <div class="kpi"><div class="label">Unattended</div><div class="val">${escapeHtml(unattended ? formatDuration(unattended.longestContinuousMs) : 'unmeasured')}</div></div>
+    <div class="kpi"><div class="label">Repairs accepted (draft)</div><div class="val badge-accepted">${counts.accepted}</div></div>
     <div class="kpi"><div class="label">Rejected</div><div class="val badge-rejected">${counts.rejected}</div></div>
     <div class="kpi"><div class="label">Blocked</div><div class="val badge-blocked">${counts.blocked}</div></div>
-    <div class="kpi"><div class="label">Verified findings</div><div class="val">${counts.verifiedFindings}</div></div>
+    <div class="kpi"><div class="label">Verified repairs</div><div class="val">${counts.verifiedFindings}</div></div>
     <div class="kpi"><div class="label">Historical attempts</div><div class="val badge-unknown">${counts.historicalAttempts}</div></div>
     <div class="kpi"><div class="label">Wall elapsed</div><div class="val">${escapeHtml(durationLabel)}</div></div>
     <div class="kpi"><div class="label">Cash cost (INR)</div><div class="val badge-unknown">unknown</div></div>
@@ -1054,7 +1196,8 @@ textarea{width:100%;min-height:11rem;background:#0B1220;color:var(--text);border
   <h2>Overnight timeline (UTC)</h2>
   <p class="muted" style="margin-top:0;font-size:.88rem">Ordered recorded ledger events only; no continuous activity is inferred between events. Start: <code>${escapeHtml(timing.startUtc ?? 'unknown')}</code> · End: <code>${escapeHtml(timing.endUtc ?? 'unknown')}</code></p>
   <details open>
-    <summary>Ledger events (${timelineLines.length})</summary>
+    <summary>Key ledger events (${snapshot.timeline.length} shown of ${snapshot.timeline.length + snapshot.timelineOmitted})</summary>
+    <p class="muted">${escapeHtml(timelineNote)}</p>
     <ol class="timeline">${timelineLines.map(line => `<li><code>${escapeHtml(line)}</code></li>`).join('')}</ol>
   </details>
 </section>

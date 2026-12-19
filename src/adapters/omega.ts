@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
 import type { MissionConfig } from '../contracts/mission.js';
-import type { LedgerStore, Mission, MissionPins, MissionState, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
+import {
+  eventsOfKinds, type LedgerStore, type Mission, type MissionPins, type MissionState, type OperationIntent, type OperationIntentDescriptor,
+} from '../ledger/store.js';
 import { baselinePins, isBaselineSha } from '../contracts/baseline-pins.js';
 import { runAuthorizedBlackBoxExperiment, type BlackBoxDockerExec } from '../local/production-m3-runner.js';
-import { adjudicateHypothesis, correlateAndDeduplicate } from '../m3/adjudication.js';
+import {
+  adjudicateHypothesis, correlateAndDeduplicate, countDiscoveryOutcomes, discoveryOutcome, DISCOVERY_OUTCOMES,
+  type DiscoveryOutcome,
+} from '../m3/adjudication.js';
 import { runSimulatedBlackBoxExperiment, type SimulatedFault } from '../m3/black-box-runner.js';
 import type { ExperimentResult, Finding, Hypothesis, Invariant } from '../m3/contracts.js';
 import { loadMemoryForBaseline, type MemorySnapshot } from '../m4/memory.js';
@@ -367,22 +372,14 @@ export interface ScheduledMissionResult {
   readonly degradedIntervals: readonly DegradedInterval[];
   readonly providerFailureDecisions: readonly ProviderFailureDecision[];
   readonly unattendedInterval: UnattendedIntervalSummary;
+  /** Every adjudication recorded for this mission, across restarts; only `confirmed` is a defect. */
+  readonly discoveryOutcomes: Readonly<Record<DiscoveryOutcome, number>>;
   readonly remainingRequests: number | null;
   readonly providerBudgetOverrun: boolean;
 }
 
 const TERMINAL_STATES = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
 
-function readLedgerEventsBounded(store: LedgerStore, missionId: string) {
-  const events = [];
-  for (let cursor = 0, pageCount = 0; pageCount < 50; pageCount++) {
-    const page = store.listEvents(missionId, cursor, 100);
-    events.push(...page);
-    if (page.length < 100) return events;
-    cursor = page[page.length - 1].seq;
-  }
-  throw new Error('Mission event history exceeded coordinator bound.');
-}
 
 const USEFUL_ACTIVITY_EVENT_KINDS = new Set([
   'mission.task-completed',
@@ -397,11 +394,13 @@ function collectIntervalRecords(store: LedgerStore, missionId: string): {
   heartbeats: HeartbeatRecord[];
   interventions: InterventionRecord[];
   activity: UsefulActivityRecord[];
+  outcomes: DiscoveryOutcome[];
 } {
   const heartbeats: HeartbeatRecord[] = [];
   const interventions: InterventionRecord[] = [];
   const activity: UsefulActivityRecord[] = [];
-  for (const event of readLedgerEventsBounded(store, missionId)) {
+  const outcomes: DiscoveryOutcome[] = [];
+  for (const event of eventsOfKinds(store, missionId, ['mission.heartbeat', 'mission.intervention', ...USEFUL_ACTIVITY_EVENT_KINDS])) {
     if (!event.payload) continue;
     let parsed: Record<string, unknown>;
     try {
@@ -421,7 +420,13 @@ function collectIntervalRecords(store: LedgerStore, missionId: string): {
         typeof parsed.utcMs === 'number' && Number.isFinite(parsed.utcMs) &&
         typeof parsed.reason === 'string') {
       interventions.push({ utcMs: parsed.utcMs, reason: parsed.reason });
-    } else if (USEFUL_ACTIVITY_EVENT_KINDS.has(event.kind) && parsed.isManualRestartDrill !== true) {
+    }
+    if (event.kind === 'mission.discovery-adjudicated' && parsed.isManualRestartDrill !== true &&
+        DISCOVERY_OUTCOMES.some(outcome => outcome === parsed.outcome)) {
+      outcomes.push(parsed.outcome as DiscoveryOutcome);
+    }
+    if (event.kind === 'mission.heartbeat' || event.kind === 'mission.intervention') continue;
+    if (USEFUL_ACTIVITY_EVENT_KINDS.has(event.kind) && parsed.isManualRestartDrill !== true) {
       const utcMs = typeof parsed.utcMs === 'number' && Number.isFinite(parsed.utcMs)
         ? parsed.utcMs
         : Date.parse(event.timestampUtc);
@@ -437,7 +442,7 @@ function collectIntervalRecords(store: LedgerStore, missionId: string): {
       }
     }
   }
-  return { heartbeats, interventions, activity };
+  return { heartbeats, interventions, activity, outcomes };
 }
 
 function targetStateForTask(kind: SchedulableTask['kind'], degraded: boolean): MissionState {
@@ -584,7 +589,7 @@ export async function runScheduledMissionWorkflow(
                 ? requestedState
                 : (canTransitionMissionState(current.state, 'PARTIAL') ? 'PARTIAL' : current.state);
               emitHeartbeat(terminalState);
-              const { heartbeats, interventions, activity } = collectIntervalRecords(store, id);
+              const { heartbeats, interventions, activity, outcomes } = collectIntervalRecords(store, id);
               const unattendedInterval = summarizeUnattendedInterval(
                 heartbeats,
                 interventions,
@@ -609,6 +614,7 @@ export async function runScheduledMissionWorkflow(
                 degradedIntervals: scheduler.degradedIntervals,
                 providerFailureDecisions: Object.freeze(providerFailureDecisions),
                 unattendedInterval,
+                discoveryOutcomes: countDiscoveryOutcomes(outcomes),
                 remainingRequests: scheduler.remainingRequests,
                 providerBudgetOverrun: scheduler.providerBudgetOverrun,
               });
@@ -619,7 +625,8 @@ export async function runScheduledMissionWorkflow(
                 origin,
                 completedCount: finalized.completedOperationIds.length,
                 uncertainCount: finalized.uncertainOperationIds.length,
-                findingsCount: findings.length,
+                adjudicationCount: outcomes.length,
+                discoveryOutcomes: finalized.discoveryOutcomes,
                 unattendedInterval,
                 providerBudgetOverrun: finalized.providerBudgetOverrun,
                 remainingRequests: finalized.remainingRequests,
@@ -731,6 +738,7 @@ export async function runScheduledMissionWorkflow(
                   taskId: task.id,
                   findingId: finding.id,
                   classification: finding.classification,
+                  outcome: discoveryOutcome(finding),
                   utcMs: nowMs(),
                   origin: run1.origin,
                   ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}),

@@ -232,6 +232,32 @@ export function adjudicateHypothesis(input: AdjudicationInput): Finding {
 
 /** Deduplicate verified/suspected findings by normalized hypothesis + failure signature.
  * Preserves all contributing hypothesis IDs and marks duplicates without discarding evidence. */
+/** What one adjudication means for the report. Only `confirmed` is a defect; a rejected hypothesis
+ * means the approved invariant held, and infrastructure failures prove nothing either way. */
+export const DISCOVERY_OUTCOMES = [
+  'confirmed', 'suspected', 'hypothesis-rejected', 'ambiguity', 'infrastructure', 'duplicate',
+] as const;
+export type DiscoveryOutcome = typeof DISCOVERY_OUTCOMES[number];
+
+export function discoveryOutcome(finding: Pick<Finding, 'classification' | 'observed'>): DiscoveryOutcome {
+  switch (finding.classification) {
+    case 'verified': return 'confirmed';
+    case 'suspected': return 'suspected';
+    case 'duplicate': return 'duplicate';
+    case 'ambiguity': return 'ambiguity';
+    default:
+      if (finding.observed === 'target-sha-mismatch' || finding.observed.startsWith('run-status=')) return 'infrastructure';
+      if (finding.observed.startsWith('oracle-status=')) return 'ambiguity';
+      return 'hypothesis-rejected';
+  }
+}
+
+export function countDiscoveryOutcomes(outcomes: readonly DiscoveryOutcome[]): Readonly<Record<DiscoveryOutcome, number>> {
+  const counts = Object.fromEntries(DISCOVERY_OUTCOMES.map(outcome => [outcome, 0])) as Record<DiscoveryOutcome, number>;
+  for (const outcome of outcomes) counts[outcome]++;
+  return Object.freeze(counts);
+}
+
 export function correlateAndDeduplicate(
   entries: readonly { readonly hypothesis: Hypothesis; readonly finding: Finding }[],
 ): readonly Finding[] {

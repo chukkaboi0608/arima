@@ -1,4 +1,4 @@
-import { intentDescriptorSha256, type LedgerStore } from '../ledger/store.js';
+import { eventsOfKinds, intentDescriptorSha256, type LedgerStore } from '../ledger/store.js';
 import { count, digest, exact, hex, identifier, invalid, isOrigin, matches, type Finding, type Origin } from './contracts.js';
 import type { GateCheck } from './judge.js';
 
@@ -60,18 +60,12 @@ export async function draftNumber(store: LedgerStore, missionId: string, nextSeq
     const unresolved = store.listUnresolved(missionId, '', 100).find(op => op.id === id);
     if (unresolved) store.recordResult(missionId, nextSeq(), id, String(number));
     else {
-      // Scan bounded mission history; completed operation must keep the same PR identity.
-      let cursor = 0;
+      // The completed operation must keep the same PR identity.
       let seen = false;
-      for (let page = 0; page < 10 && !seen; page++) {
-        const events = store.listEvents(missionId, cursor);
-        for (const event of events) {
-          cursor = event.seq;
-          if (event.kind !== 'operation-result' || !event.payload) continue;
-          const result = JSON.parse(event.payload) as { id: string; remoteId: string };
-          if (result.id === id) { if (result.remoteId !== String(number)) invalid(); seen = true; break; }
-        }
-        if (events.length < 100) break;
+      for (const event of eventsOfKinds(store, missionId, ['operation-result'])) {
+        if (!event.payload) continue;
+        const result = JSON.parse(event.payload) as { id: string; remoteId: string };
+        if (result.id === id) { if (result.remoteId !== String(number)) invalid(); seen = true; break; }
       }
       if (!seen) invalid();
     }

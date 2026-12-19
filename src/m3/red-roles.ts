@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ProviderAttemptBudgetExceeded } from '../adapters/inference.js';
 import type { ScheduledMissionTask, ScheduledTaskOutcome } from '../adapters/omega.js';
 import type { MissionConfig } from '../contracts/mission.js';
-import type { LedgerStore, MissionPins } from '../ledger/store.js';
+import { eventsOfKinds, type LedgerStore, type MissionPins } from '../ledger/store.js';
 import { M2RoleAuthUnavailable, type RedRoleInput, type RedRoleReply } from '../local/production-m2-models.js';
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { m2StageJournal, type RunStage } from '../m2/stage-journal.js';
@@ -130,17 +130,12 @@ function append(store: LedgerStore, missionId: string, kind: string, payload: un
 /** Rebuild accepted submissions from the ledger so a restart never re-asks a Red role. */
 export function hydrateRedSubmissions(store: LedgerStore, missionId: string, submissions: IndependentSubmissionStore): Hypothesis[] {
   const hypotheses: Hypothesis[] = [];
-  for (let cursor = 0, pages = 0; pages < 50; pages++) {
-    const page = store.listEvents(missionId, cursor, 100);
-    for (const event of page) {
-      if (event.kind !== RED_SUBMISSION_EVENT || !event.payload) continue;
-      const { accepted } = JSON.parse(event.payload) as { accepted: unknown[] };
-      for (const raw of accepted) hypotheses.push(submissions.submit(validateHypothesis(raw)).hypothesis);
-    }
-    if (page.length < 100) return hypotheses;
-    cursor = page[page.length - 1].seq;
+  for (const event of eventsOfKinds(store, missionId, [RED_SUBMISSION_EVENT])) {
+    if (!event.payload) continue;
+    const { accepted } = JSON.parse(event.payload) as { accepted: unknown[] };
+    for (const raw of accepted) hypotheses.push(submissions.submit(validateHypothesis(raw)).hypothesis);
   }
-  throw new Error('Mission event history exceeded Red hydration bound.');
+  return hypotheses;
 }
 
 export interface RedModels {
