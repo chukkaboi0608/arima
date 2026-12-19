@@ -176,23 +176,39 @@ export function hydrateRedSubmissions(store: LedgerStore, missionId: string, sub
  * revalidated and its signature recomputed; a mismatch means the ledger is not trustworthy and fails closed. */
 export function hydrateRedCorroborations(store: LedgerStore, missionId: string, coverage: ExplorationCoverage): number {
   let count = 0;
-  for (const event of eventsOfKinds(store, missionId, [RED_CORROBORATION_EVENT])) {
-    if (!event.payload) throw new Error('Invalid persisted Red corroboration.');
+  const seen = new Set<string>();
+  const add = (role: unknown, signature: unknown, storedHypothesis: unknown) => {
     try {
-      const payload = record(JSON.parse(event.payload));
-      const role = payload.role;
-      const signature = payload.signature;
-      const hypothesis = validateHypothesis(payload.hypothesis);
+      const hypothesis = validateHypothesis(storedHypothesis);
       if ((role !== 'white-red' && role !== 'black-red') || typeof signature !== 'string' ||
           !/^[0-9a-f]{64}$/iu.test(signature) || hypothesis.role !== role ||
           experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate) !== signature) {
         throw new Error('Invalid persisted Red corroboration.');
       }
-      coverage.noteCorroboration(signature, role);
-      count++;
-    } catch {
-      throw new Error('Invalid persisted Red corroboration.');
-    }
+      const key = `${String(role)}:${signature}`;
+      if (!seen.has(key)) { seen.add(key); coverage.noteCorroboration(signature, role); count++; }
+    } catch { throw new Error('Invalid persisted Red corroboration.'); }
+  };
+  for (const event of eventsOfKinds(store, missionId, [RED_CORROBORATION_EVENT])) {
+    if (!event.payload) throw new Error('Invalid persisted Red corroboration.');
+    try {
+      const payload = record(JSON.parse(event.payload));
+      add(payload.role, payload.signature, payload.hypothesis);
+    } catch { throw new Error('Invalid persisted Red corroboration.'); }
+  }
+  for (const event of eventsOfKinds(store, missionId, [RED_SUBMISSION_EVENT])) {
+    if (!event.payload) continue;
+    try {
+      const payload = record(JSON.parse(event.payload));
+      if (!Object.hasOwn(payload, 'corroborations')) continue;
+      if (!Array.isArray(payload.corroborations) || payload.corroborated !== payload.corroborations.length) {
+        throw new Error('Invalid persisted Red corroboration.');
+      }
+      for (const item of payload.corroborations) {
+        const corroboration = record(item);
+        add(payload.role, corroboration.signature, corroboration.hypothesis);
+      }
+    } catch { throw new Error('Invalid persisted Red corroboration.'); }
   }
   return count;
 }
@@ -322,11 +338,9 @@ export function redRoleTask(role: RedRole, options: Readonly<{
       }
       append(store, pins.id, RED_SUBMISSION_EVENT, { role, round, sessionId: reply.session, receiptSha256: reply.evidenceSha256,
         accepted: result.accepted, rejected: result.rejected, rejectedReasons: result.rejectedReasons,
-        corroborated: result.corroborations.length, origin, utcMs: Date.now() });
-      for (const item of result.corroborations) {
-        append(store, pins.id, RED_CORROBORATION_EVENT, { role, round, sessionId: reply.session, hypothesisId: item.hypothesisId,
-          signature: item.signature, hypothesis: item.hypothesis, corroborates: item.corroborates, origin });
-      }
+        corroborated: result.corroborations.length,
+        corroborations: result.corroborations.map(item => ({ hypothesisId: item.hypothesisId, signature: item.signature,
+          hypothesis: item.hypothesis, corroborates: item.corroborates })), origin, utcMs: Date.now() });
       return { status: 'completed',
         followUp: result.accepted.map((h, i) => discoveryTask(h, invariants, `${role} hypothesis`, result.novelty[i])) };
     } };

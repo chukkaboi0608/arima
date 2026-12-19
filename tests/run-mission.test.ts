@@ -373,7 +373,10 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   // Two accepted structures; duplicates are Black Red round 2 (two) and White Red round 2 (one).
   assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 30);
   assert.deepEqual(submitted.map(x => x.corroborated), [0, 1, 0, 0]);
-  const corroborations = all.filter(e => e.kind === 'm3.corroboration').map(e => JSON.parse(e.payload!));
+  // Corroborations are persisted atomically inside their submission event (no separate event to lose in a crash).
+  assert.equal(all.filter(e => e.kind === 'm3.corroboration').length, 0);
+  const corroborations = submitted.flatMap(x => (x.corroborations as { corroborates: { source: string; hypothesisId: string }; hypothesis: { role: string } }[])
+    .map(c => ({ ...c, role: x.role, round: x.round })));
   assert.deepEqual(corroborations.map(c => [c.role, c.round, c.corroborates.source]), [['white-red', 1, 'black-red']]);
   assert.ok(submitted[0].accepted.some((h: { id: string }) => h.id === corroborations[0].corroborates.hypothesisId));
   assert.equal(corroborations[0].hypothesis.role, 'white-red');
