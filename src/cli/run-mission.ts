@@ -4,6 +4,10 @@ import { dirname } from 'node:path';
 import { buildBaselineImage, type BaselineImage } from '../adapters/baseline-image.js';
 import { discoveryImageDecision, imageContentIdentity } from '../adapters/discovery-image-identity.js';
 import { openMissionTaskJournal } from '../adapters/omega-durable.js';
+import { runBlackBoxInDocker } from '../local/production-m3-runner.js';
+import { runSimulatedBlackBoxExperiment } from '../m3/black-box-runner.js';
+import { explorationSource, type ExplorationSource, type RunPair } from '../m3/exploration-tasks.js';
+import { INSTANCE_PROPERTY_IDS } from '../m3/property-generator.js';
 import { baselineLifetimeOperation, type BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
 import { cleanupBaselineOwnership, validateBaselineOwnershipDescriptor } from '../adapters/baseline-ownership.js';
 import {
@@ -36,7 +40,7 @@ import { writeMorningVerdictBundle } from './report.js';
 
 const requiredFlags = ['--config', '--approval', '--ledger', '--mission-id', '--baseline-workspace', '--report-dir'] as const;
 const m2Flags = ['--role-root', '--omega', '--tirion', '--model-auth-root', '--scratch'] as const;
-const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds'] as const;
+const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed'] as const;
 const allFlags: readonly string[] = [...requiredFlags, ...m2Flags, ...optionalFlags];
 const TERMINAL: ReadonlySet<MissionState> = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
 const READINESS_KEYS = ['scoutMcpVerified', 'providerAvailable', 'roleIsolationVerified', 'judgeGateVerified',
@@ -97,6 +101,7 @@ function parseArgs(args: readonly string[]) {
     if (!allFlags.includes(flag) || values.has(flag) ||
         !(flag === '--mission-id' ? matches(value, identifier)
           : flag === '--red-rounds' ? /^[1-9]\d?$/u.test(value) && Number(value) <= MAX_RED_ROUNDS
+            : flag === '--explore-seed' ? /^(0|[1-9]\d{0,9})$/u.test(value) && Number(value) <= 0xffffffff
             : absoluteLocalPath(value))) invalidArgs();
     values.set(flag, value);
   }
@@ -107,6 +112,9 @@ function parseArgs(args: readonly string[]) {
   if (values.has('--red-rounds') && m2Count === 0) invalidArgs();
   return values;
 }
+
+/** Consecutive non-novel generation attempts after which a property is treated as saturated (observed, not proven). */
+export const EXPLORATION_SATURATION_ATTEMPTS = 2000;
 
 export interface RunMissionResult {
   readonly missionId: string;
@@ -120,10 +128,6 @@ export interface RunMissionResult {
   readonly report: Readonly<{ outDir: string; eventCutoff: number; hashes: Record<string, string> }>;
 }
 
-/** Operator production entry point: baseline (or same-mission PREFLIGHT recovery), then the
- * integrated Omega scheduled mission workflow with discovery and the M2 repair/Judge path,
- * then Morning Verdict finalization. Restarting with the same arguments continues the same
- * mission from its ledger; completed operations are never replayed. */
 /** Run every cleanup step even when an earlier one fails, then rethrow the first failure. */
 export function closeAll(steps: readonly (() => void)[]): void {
   let failure: { error: unknown } | undefined;
@@ -133,6 +137,10 @@ export function closeAll(steps: readonly (() => void)[]): void {
   if (failure) throw failure.error;
 }
 
+/** Operator production entry point: baseline (or same-mission PREFLIGHT recovery), then the
+ * integrated Omega scheduled mission workflow with discovery and the M2 repair/Judge path,
+ * then Morning Verdict finalization. Restarting with the same arguments continues the same
+ * mission from its ledger; completed operations are never replayed. */
 export async function runMissionCli(args: readonly string[], signal?: AbortSignal): Promise<RunMissionResult> {
   const values = parseArgs(args);
   const get = (flag: string) => values.get(flag)!;
@@ -240,7 +248,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const redEnabled = values.has('--role-root');
     const requested = Number(values.get('--red-rounds') ?? '1');
     const budget = planMissionBudget(requested, config.requestLimit, redEnabled);
-    if (origin === 'live' && (redEnabled || tasks.length)) {
+    const exploreSeed = values.has('--explore-seed') ? Number(values.get('--explore-seed')) : null;
+    if (origin === 'live' && (redEnabled || tasks.length || exploreSeed !== null)) {
       const before = store.listUnresolved(missionId, '', 100);
       if (before.length) throw new Error('Mission has unresolved operations before discovery image staging.');
       image = await buildBaselineImage(workspace, signal, journal, pinnedSha);
@@ -318,8 +327,32 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         plannedDurationMs: Date.parse(config.deadlineUtc) - Date.now(), finalizationReserveMs: FINALIZATION_RESERVE_MS,
         unapprovedFallbackEnabled: false };
     }
+    // Deterministic exploration (opt-in): lazily planned, ledger-durable property instances on the mission's pinned image.
+    // Until the operator approves the catalogue every adjudication is an ambiguity: measurement, never a finding.
+    let exploration: ExplorationSource | undefined;
+    if (exploreSeed !== null) {
+      const discoveryImage = image;
+      if (origin === 'live' && !discoveryImage) throw new Error('Live exploration requires the mission discovery image.');
+      const runPair: RunPair = async (instance, seeds, runSignal) => {
+        const run = (seed: number, runIndex: 0 | 1) => origin === 'live'
+          ? runBlackBoxInDocker({ imageId: discoveryImage!.imageId, targetSha: pinnedSha, spec: instance.spec, seed,
+            ...(runSignal ? { signal: runSignal } : {}) })
+          : Promise.resolve(runSimulatedBlackBoxExperiment(instance.spec, { targetSha: pinnedSha, seed, runIndex }));
+        return [await run(seeds[0], 0), await run(seeds[1], 1)] as const;
+      };
+      const planner = { propertyIds: INSTANCE_PROPERTY_IDS, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
+      exploration = explorationSource({ store, missionId, baselineSha: pinnedSha, origin, planner, runPair, approval: null,
+        oracles: invariants, evidenceMode: origin === 'live' ? 'production' : 'fixture' });
+      const m = store.getMission(missionId)!;
+      store.appendEvent(missionId, m.seq, 'mission.exploration-configured', JSON.stringify({ seed: exploreSeed,
+        saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: INSTANCE_PROPERTY_IDS,
+        plannerDigest: exploration.summary().plannerDigest, recovered: exploration.summary().recovered,
+        approval: 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
+    }
+    const source = exploration;
     const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
       origin, tasks, taskJournal, signal: signal ?? new AbortController().signal,
+      ...(source ? { exploration: { refill: (limit: number) => source.refill(limit) } } : {}),
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),

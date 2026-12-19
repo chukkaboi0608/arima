@@ -443,3 +443,41 @@ test('closeAll runs every cleanup step and rethrows the first failure', () => {
   assert.deepEqual(ran, ['journal', 'store', 'lease']);
   closeAll([]);
 });
+
+test('opt-in deterministic exploration runs through the production scheduler to saturation, durably and without replay', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-explore');
+  g.__arimaRunMissionBaseline = async () => { await baseline(f.ledger, f.pins); return { missionId: f.pins.id, state: 'BASELINED' }; };
+  let m2Calls = 0;
+  g.__arimaRunMissionM2 = async () => { m2Calls++; return verdict('blocked', true, 'synthetic-config-not-dispatched'); };
+  await assert.rejects(runMissionCli([...f.args, '--explore-seed', '-1']), Error);
+  await assert.rejects(runMissionCli([...f.args, '--explore-seed', '4294967296']), Error);
+  const started = Date.now();
+  const result = await runMissionCli([...f.args, '--explore-seed', '3']);
+  const elapsedMs = Date.now() - started;
+  assert.equal(result.state, 'COMPLETED');
+  const all = events(f.ledger, f.pins.id);
+  const configured = all.filter(e => e.kind === 'mission.exploration-configured').map(e => JSON.parse(e.payload!));
+  assert.equal(configured.length, 1);
+  assert.equal(configured[0].seed, 3);
+  assert.equal(configured[0].approval, 'none');
+  const planned = all.filter(e => e.kind === 'm3.exploration-planned').map(e => JSON.parse(e.payload!))
+    .filter((r: { kind: string }) => r.kind === 'planned');
+  const adjudicated = all.filter(e => e.kind === 'm3.property-adjudicated').map(e => JSON.parse(e.payload!));
+  // Every executable property saturates; the whole observed inventory is planned, executed and adjudicated exactly once.
+  assert.equal(new Set(all.filter(e => e.kind === 'm3.exploration-planned').map(e => JSON.parse(e.payload!))
+    .filter((r: { kind: string }) => r.kind === 'exhausted').map((r: { propertyId: string }) => r.propertyId)).size, 8);
+  assert.ok(planned.length > 100);
+  assert.equal(adjudicated.length, planned.length);
+  assert.equal(new Set(adjudicated.map((a: { semanticKey: string }) => a.semanticKey)).size, planned.length);
+  // Unapproved catalogue: measurement only, never a finding or a repair trigger.
+  assert.ok(adjudicated.every((a: { classification: string }) => a.classification === 'ambiguity'));
+  assert.equal(result.scheduled!.adjudications, 0); // exploration contributes no discovery finding
+  assert.equal(m2Calls, 1); // the funded repair stage still runs once, as in every mission, and is blocked here
+  t.diagnostic(`simulated exploration: ${planned.length} behaviours adjudicated in ${elapsedMs} ms`);
+  // A terminal mission never re-plans or re-executes.
+  const again = await runMissionCli([...f.args, '--explore-seed', '3']);
+  assert.equal(again.phase, 'already-terminal');
+  assert.equal(events(f.ledger, f.pins.id).filter(e => e.kind === 'm3.property-adjudicated').length, adjudicated.length);
+});
