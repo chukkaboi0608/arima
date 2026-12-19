@@ -2,7 +2,7 @@
  * Recovery decision table:
  * - Completed Omega step: skip when ARIMA completed; otherwise settle from its journaled result.
  * - Started step: restart deterministic-local work; fail closed for external effects.
- * - Failed step: restart deterministic-local work; fail closed for external effects.
+ * - Failed step: terminal for its epoch; deterministic-local work retries in a new attempt epoch (`<operationId>~<attempt>`); external effects fail closed.
  * - No Omega records: run unless ARIMA already completed, preserving legacy ledger-first work.
  * - Other journal/ledger disagreement: uncertain.
  *
@@ -28,6 +28,7 @@ export type TaskRecoveryDecision =
   | { readonly action: 'skip-completed' }
   | { readonly action: 'settle-from-journal'; readonly result: JsonValue }
   | { readonly action: 'restart-deterministic' }
+  | { readonly action: 'retry-new-attempt' }
   | { readonly action: 'uncertain'; readonly reason: 'indeterminate-external-effect' | 'omega-arima-disagreement' | 'failed-external-step' };
 
 function validateIdentity(missionId: string, operationId: string): void {
@@ -54,13 +55,19 @@ export async function runTaskStep(input: {
   | { readonly status: 'failed'; readonly reason: string }
 > {
   validateIdentity(input.missionId, input.operationId);
-  const receipt = await runOmegaDurableTaskEpoch({
-    taskId: input.missionId,
-    epochId: input.operationId,
-    journal: input.journal,
-    steps: [{ stepId: TASK_STEP_ID, stepKind: 'activity', handler: async () => ({ result: await input.handler() }) }],
-    ...(input.takeOver ? { takeOverStepIds: [TASK_STEP_ID] } : {}),
-  });
+  let receipt;
+  try {
+    receipt = await runOmegaDurableTaskEpoch({
+      taskId: input.missionId,
+      epochId: input.operationId,
+      journal: input.journal,
+      steps: [{ stepId: TASK_STEP_ID, stepKind: 'activity', handler: async () => ({ result: await input.handler() }) }],
+      ...(input.takeOver ? { takeOverStepIds: [TASK_STEP_ID] } : {}),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'unknown';
+    return { status: 'failed', reason: `omega-journal: ${message}`.slice(0, 200) };
+  }
   const step = receipt.steps.find((item) => item.stepId === TASK_STEP_ID);
   if (step?.status === 'succeeded') {
     return { status: 'succeeded', result: step.result ?? null, replayed: step.replayed === true };
@@ -107,7 +114,7 @@ export async function decideTaskRecovery(input: {
   if (recovery.counts.failed > 0) {
     if (input.arimaCompleted) return { action: 'uncertain', reason: 'omega-arima-disagreement' };
     return input.effect === 'deterministic-local'
-      ? { action: 'restart-deterministic' }
+      ? { action: 'retry-new-attempt' }
       : { action: 'uncertain', reason: 'failed-external-step' };
   }
   if (recovery.counts.totalRecords === 0) {

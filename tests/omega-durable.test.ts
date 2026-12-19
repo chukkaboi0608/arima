@@ -108,3 +108,22 @@ test('identity and journal path are validated', async t => {
     await assert.rejects(runTaskStep({ journal, ...identity, operationId: '', takeOver: false, handler: async () => result }), /Invalid durable task identity/);
   });
 });
+
+test('a failed step is terminal for its epoch; deterministic work retries in a new attempt epoch', async t => {
+  const state = setup(t);
+  await withJournal(state.journal, async (journal) => {
+    let calls = 0;
+    const failing = async (): Promise<typeof result> => { calls++; throw new Error('transient'); };
+    assert.equal((await runTaskStep({ journal, ...identity, takeOver: false, handler: failing })).status, 'failed');
+    assert.deepEqual(await decideTaskRecovery({ journal, ...identity, arimaCompleted: false, effect: 'deterministic-local' }),
+      { action: 'retry-new-attempt' });
+    assert.deepEqual(await decideTaskRecovery({ journal, ...identity, arimaCompleted: false, effect: 'external' }),
+      { action: 'uncertain', reason: 'failed-external-step' });
+    const again = await runTaskStep({ journal, ...identity, takeOver: true, handler: async () => { calls++; return result; } });
+    assert.equal(again.status, 'failed');
+    assert.match(again.status === 'failed' ? again.reason : '', /^omega-journal: /);
+    assert.equal(calls, 1);
+    assert.deepEqual(await runTaskStep({ journal, missionId: 'mission-1', operationId: 'op-1~2', takeOver: false, handler: async () => result }),
+      { status: 'succeeded', result, replayed: false });
+  });
+});
