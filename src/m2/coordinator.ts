@@ -12,6 +12,7 @@ import { fdPath, withDirectory } from '../local/files.js';
 import { M2RoleAuthUnavailable, productionM2Models, type M2ModelInstallation } from '../local/production-m2-models.js';
 import { runM2Model, type ModelReply } from './model-budget.js';
 import { m2StageJournal, type M2Role } from './stage-journal.js';
+import { M1_WORKER_STATES } from '../m4/scheduler.js';
 import { draftNumber, exactGate, type DraftRequest, type GitHubBroker, type SonarBroker } from './remote.js';
 
 export interface RunInput {
@@ -91,7 +92,7 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
   if (!mission || mission.configSha256 !== pins.configSha256 || mission.deadlineUtc !== pins.deadlineUtc ||
       mission.baselineSha !== pins.baselineSha || mission.baselineSha !== config.baselineSha || config.deadlineUtc !== pins.deadlineUtc ||
       !isOrigin(ports.origin) || config.publish !== false || (simulated && (ports.origin !== 'simulated' || config.dataClassification !== 'synthetic')) ||
-      (simulated ? mission.state !== 'CREATED' : mission.state !== 'BASELINED')) invalid();
+      (simulated ? mission.state !== 'CREATED' : !M1_WORKER_STATES.has(mission.state))) invalid();
   const events = history(store, pins.id);
   const sequence = () => store.getMission(pins.id)!.seq;
   const save = (kind: string, evidence: unknown) => store.appendEvent(pins.id, sequence(), `m2.${kind}`, JSON.stringify(evidence), mission!);

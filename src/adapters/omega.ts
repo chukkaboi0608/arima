@@ -21,6 +21,7 @@ import {
 import { hydrateSchedulerFromLedger } from '../m4/production-gate.js';
 import {
   canTransitionMissionState,
+  M1_WORKER_STATES,
   classifyProviderFailure,
   MAX_TRANSIENT_RETRIES,
   type DegradedInterval,
@@ -240,7 +241,7 @@ export function assertM1WorkerMission(store: LedgerStore, pins: MissionPins): vo
   if (!mission || mission.configSha256 !== pins.configSha256 || mission.baselineSha !== pins.baselineSha ||
       mission.deadlineUtc !== pins.deadlineUtc) throw new Error('Mission pins do not match the ledger.');
   if (!(Date.parse(pins.deadlineUtc) > Date.now())) throw new Error('Mission deadline has expired.');
-  if (mission.state !== 'BASELINED' || !mission.checkpoint || store.listUnresolved(pins.id, '', 1).length) {
+  if (!M1_WORKER_STATES.has(mission.state) || !mission.checkpoint || store.listUnresolved(pins.id, '', 1).length) {
     throw new Error('A completed production baseline is required for M1 worker dispatch.');
   }
   restore(mission.checkpoint, pins, 2, true, true);

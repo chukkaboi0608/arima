@@ -87,6 +87,13 @@ const ALLOWED_TRANSITIONS: Readonly<Record<MissionState, readonly MissionState[]
   STOPPED: [],
 };
 
+/** Active states that only follow a durable production baseline (docs/04). Worker and
+ * repair/Judge dispatch is permitted only here; CREATED, PREFLIGHT, REPORTING, STOPPING
+ * and terminal states are refused. Callers still require the baseline proof checkpoint. */
+export const M1_WORKER_STATES: ReadonlySet<MissionState> = new Set<MissionState>([
+  'BASELINED', 'DISCOVERING', 'ADJUDICATING', 'REPAIRING', 'CHALLENGING', 'GATING', 'DEGRADED',
+]);
+
 export function canTransitionMissionState(from: MissionState, to: MissionState): boolean {
   return ALLOWED_TRANSITIONS[from].includes(to);
 }

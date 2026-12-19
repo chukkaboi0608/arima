@@ -1,0 +1,263 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { assertM1WorkerMission, hashBaselineEvidence } from '../src/adapters/omega.js';
+import { baselinePins, scannerBaselineSha } from '../src/contracts/baseline-pins.js';
+import { effectiveMissionIdentity } from '../src/contracts/mission-identity.js';
+import type { MissionConfig } from '../src/contracts/mission.js';
+import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
+import { verdict } from '../src/m2/judge.js';
+import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
+import { runMissionBaseline } from '../src/mission-baseline.js';
+
+// Production baseline (Docker) and M2 (Tirion) are replaced at module resolution only;
+// the real CLI parsing, preflight, worker gate, scheduler, ledger, adjudication and report run.
+type Globals = typeof globalThis & {
+  __arimaRunMissionBaseline?: (...args: unknown[]) => Promise<unknown>;
+  __arimaRunMissionM2?: (...args: unknown[]) => Promise<unknown>;
+};
+const g = globalThis as Globals;
+
+async function loadCli() {
+  const cli = new URL('../src/cli/run-mission.js?run-mission-test', import.meta.url).href;
+  const stub = (body: string) => ({ url: `data:text/javascript,${encodeURIComponent(body)}`, shortCircuit: true });
+  const hook = registerHooks({ resolve(specifier, context, nextResolve) {
+    if (context.parentURL === cli) {
+      if (specifier === '../local/git-baseline.js') return stub('export const verifyPinnedCommit = () => {};');
+      // Deterministic free-disk reading (fixtures live on a small tmpfs); every other fs export is real.
+      if (specifier === 'node:fs') {
+        return stub("export * from 'node:fs'; export const statfsSync = () => ({ bavail: 64n * 1024n ** 3n, bsize: 1n });");
+      }
+      if (specifier === '../local/production-baseline.js') {
+        return stub('export const runProductionBaseline = (...a) => globalThis.__arimaRunMissionBaseline(...a);');
+      }
+      if (specifier === '../local/production-m2.js') {
+        return stub('export const runProductionM2 = (...a) => globalThis.__arimaRunMissionM2(...a);');
+      }
+    }
+    return nextResolve(specifier, context);
+  } });
+  const loaded = await import(cli) as typeof import('../src/cli/run-mission.js');
+  return { ...loaded, close: () => hook.deregister() };
+}
+
+const baselineSha = scannerBaselineSha;
+const deadlineUtc = new Date(Date.now() + 6.5 * 3_600_000).toISOString().replace(/\.\d{3}Z$/u, '.000Z');
+const oracle: Invariant = { id: 'inv-start-dest', statement: 'start from idle must enter active', component: 'transitions.core',
+  sourceType: 'contract', sourceRef: 'README.md#states', applicableSha: baselineSha, status: 'approved',
+  rationale: 'Authoritative contract for transition destination.' };
+const hypothesis: Hypothesis = { id: 'hyp-start-dest', role: 'black-red', sessionId: 'operator-guided-1',
+  component: 'transitions.core', expected: 'state becomes active', oracleInvariantId: oracle.id,
+  experimentSpec: { schemaVersion: 1, states: ['idle', 'active'], initialState: 'idle',
+    transitions: [{ trigger: 'start', source: 'idle', dest: 'active' }], queued: false, modelIds: ['m1'],
+    operations: [{ op: 'trigger', model: 'm1', trigger: 'start' }] },
+  failurePredicate: { opIndex: 0, field: 'state', expectedValue: 'active' }, estimatedEffort: 1, novelty: 2,
+  rationale: 'Verify deterministic transition reaches expected destination state.' };
+
+function fixture(t: import('node:test').TestContext, missionId: string) {
+  const root = mkdtempSync('/tmp/arima-run-mission-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dirs = Object.fromEntries(['target', 'operator', 'workspace', 'report', 'state', 'roles', 'scratch', 'black-red']
+    .map(name => { const path = join(root, name); mkdirSync(path, { mode: 0o700 }); return [name, path]; }));
+  const config: MissionConfig = { schemaVersion: 1, repository: baselinePins[baselineSha].repository, baselineSha,
+    targetRoot: dirs.target, publicContractPaths: ['README.md'], allowedPaths: ['transitions/core.py'], testProfile: 'pytest',
+    deadlineUtc, requestLimit: 10, concurrency: 1, paidInr: 0, publish: false, sonarRegion: 'US',
+    sonarProjectKey: baselinePins[baselineSha].sonar.project, sonarOrganization: baselinePins[baselineSha].sonar.organization,
+    dataClassification: 'synthetic' };
+  const configPath = join(dirs.operator, 'mission.json'), approvalPath = join(dirs.operator, 'approval.json');
+  const raw = JSON.stringify(config);
+  const configSha256 = createHash('sha256').update(raw).digest('hex');
+  writeFileSync(configPath, raw, { mode: 0o600 });
+  writeFileSync(approvalPath, JSON.stringify({ schemaVersion: 1, configSha256, baselineSha, authorized: true }), { mode: 0o600 });
+  const ledger = join(dirs.state, 'mission.sqlite');
+  const pins: MissionPins = { id: missionId, configSha256: effectiveMissionIdentity(configSha256, config).configSha256,
+    baselineSha, deadlineUtc };
+  const hypotheses = join(dirs.operator, 'hypotheses.json');
+  writeFileSync(hypotheses, JSON.stringify({ schemaVersion: 1, invariants: [oracle], hypotheses: [hypothesis] }), { mode: 0o600 });
+  const args = ['--config', configPath, '--approval', approvalPath, '--ledger', ledger, '--mission-id', missionId,
+    '--baseline-workspace', dirs.workspace, '--report-dir', dirs.report];
+  const guidedArgs = [...args, '--hypotheses', hypotheses, '--black-red-root', dirs['black-red']];
+  return { root, dirs, ledger, pins, args, guidedArgs, hypotheses, configPath, approvalPath };
+}
+
+/** Same production proof shape the broker produces, recorded through the real Omega baseline workflow. */
+async function baseline(ledger: string, pins: MissionPins) {
+  const store = new LedgerStore(ledger);
+  try {
+    if (!store.getMission(pins.id)) store.createMission(pins);
+    const proof = { baselineSha, brokerSucceeded: true, exitCode: 0, testsPassed: 3, testsFailed: 0, timedOut: false, oom: false,
+      stdoutTruncated: false, stderrTruncated: false, provenance: { imageId: `sha256:${'a'.repeat(64)}`,
+        baseImageId: `sha256:${'b'.repeat(64)}`, sourceTreeDigest: baselinePins[baselineSha].tree,
+        sourceArchiveSha256: 'c'.repeat(64), wheelManifestDigest: 'd'.repeat(64), wheelArchiveSha256: 'e'.repeat(64),
+        containerId: 'f'.repeat(64), testsSkipped: 1 } };
+    await runMissionBaseline(store, pins, { requireProductionProof: true, preflight: () => pins,
+      baseline: async () => ({ ...proof, evidenceSha256: hashBaselineEvidence(pins, proof) }) });
+  } finally { store.close(); }
+}
+
+function events(ledger: string, id: string) {
+  const store = new LedgerStore(ledger);
+  try {
+    const all = [];
+    for (let page = store.listEvents(id, 0, 100); page.length; page = store.listEvents(id, page.at(-1)!.seq, 100)) all.push(...page);
+    return all;
+  } finally { store.close(); }
+}
+
+test('run-mission rejects missing, partial, duplicate, relative and mismatched arguments before any effect', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-args');
+  let calls = 0;
+  g.__arimaRunMissionBaseline = async () => { calls++; return {}; };
+  g.__arimaRunMissionM2 = async () => { calls++; return {}; };
+  for (const args of [
+    [],
+    f.args.slice(0, -2),
+    [...f.args, '--role-root', f.dirs.roles],
+    [...f.args, '--hypotheses', f.hypotheses],
+    [...f.args, '--config', f.configPath],
+    f.args.map(value => value === f.ledger ? 'relative/ledger.sqlite' : value),
+    f.args.map(value => value === 'run-mission-args' ? '../escape' : value),
+    [...f.args, '--unknown', '/tmp/x'],
+  ]) await assert.rejects(runMissionCli(args), /Invalid run-mission arguments/);
+  await assert.rejects(runMissionCli(f.args.map(value => value === f.dirs.report ? join(f.dirs.target, 'r') : value)),
+    /overlap protected mission paths/);
+  assert.equal(calls, 0);
+  assert.equal(existsSync(f.ledger), false);
+});
+
+test('fresh mission: baseline, guided discovery, repair/Judge dispatch in REPAIRING, report, then no replay', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-fresh');
+  const baselineCalls: unknown[][] = [];
+  const m2States: string[] = [];
+  g.__arimaRunMissionBaseline = async (...a) => {
+    baselineCalls.push(a);
+    await baseline(f.ledger, f.pins);
+    return { missionId: f.pins.id, state: 'BASELINED' };
+  };
+  g.__arimaRunMissionM2 = async (configPath, approvalPath, scout) => {
+    assert.equal(configPath, f.configPath);
+    assert.equal(approvalPath, f.approvalPath);
+    assert.equal(scout, undefined); // synthetic: no role installation supplied
+    const store = new LedgerStore(f.ledger);
+    try {
+      m2States.push(store.getMission(f.pins.id)!.state);
+      assertM1WorkerMission(store, f.pins); // the real repair/Judge gate in the scheduled state
+    } finally { store.close(); }
+    return verdict('blocked', true, 'synthetic-config-not-dispatched');
+  };
+  const first = await runMissionCli(f.guidedArgs);
+  assert.equal(baselineCalls.length, 1);
+  assert.equal(baselineCalls[0][8], false); // fresh, not a PREFLIGHT resume
+  assert.deepEqual(m2States, ['REPAIRING']);
+  assert.equal(first.phase, 'scheduled');
+  assert.equal(first.origin, 'simulated');
+  assert.equal(first.state, 'COMPLETED');
+  assert.deepEqual(first.repairVerdict, verdict('blocked', true, 'synthetic-config-not-dispatched'));
+  assert.deepEqual([...first.scheduled!.completedOperationIds].sort(),
+    ['discovery-hyp-start-dest', 'm2-repair-run-mission-fresh']);
+  assert.equal(first.scheduled!.findings, 1);
+  const kinds = events(f.ledger, f.pins.id).map(e => e.kind);
+  const guided = kinds.indexOf('mission.guided-investigation');
+  const adjudicated = kinds.indexOf('mission.discovery-adjudicated');
+  const completed = events(f.ledger, f.pins.id).filter(e => e.kind === 'mission.task-completed')
+    .map(e => JSON.parse(e.payload!).operationId);
+  assert.ok(guided > 0 && adjudicated > guided);
+  assert.deepEqual(completed, ['discovery-hyp-start-dest', 'm2-repair-run-mission-fresh']); // discovery precedes repair
+  assert.equal(kinds.at(-1), 'mission.finalized');
+  const summary = readFileSync(join(f.dirs.report, 'mission-summary.json'), 'utf8');
+  assert.equal(first.report.hashes['mission-summary.json'], createHash('sha256').update(summary).digest('hex'));
+
+  // Restart with identical arguments: terminal mission is only re-rendered, nothing is dispatched again.
+  const seq = events(f.ledger, f.pins.id).length;
+  const second = await runMissionCli(f.guidedArgs);
+  assert.equal(second.phase, 'already-terminal');
+  assert.equal(baselineCalls.length, 1);
+  assert.equal(m2States.length, 1);
+  assert.equal(events(f.ledger, f.pins.id).length, seq);
+  assert.deepEqual(second.report.hashes, first.report.hashes);
+});
+
+test('restart after a crash skips completed discovery and resumes PREFLIGHT on the same mission', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-resume');
+  const store = new LedgerStore(f.ledger);
+  store.createMission(f.pins);
+  const m = store.getMission(f.pins.id)!;
+  store.appendEvent(f.pins.id, m.seq, 'test.preflight', null, { state: 'PREFLIGHT', checkpoint: null });
+  store.close();
+  const resumeFlags: unknown[] = [];
+  g.__arimaRunMissionBaseline = async (...a) => {
+    resumeFlags.push(a[8]);
+    const s = new LedgerStore(f.ledger);
+    try { // same-mission continuation: the broker reaches BASELINED, then a prior run completed discovery
+      const cur = s.getMission(f.pins.id)!;
+      s.appendEvent(f.pins.id, cur.seq, 'test.created', null, { state: 'CREATED', checkpoint: null });
+    } finally { s.close(); }
+    await baseline(f.ledger, f.pins);
+    const s2 = new LedgerStore(f.ledger);
+    try {
+      const cur = s2.getMission(f.pins.id)!;
+      s2.appendEvent(f.pins.id, cur.seq, 'mission.task-completed', JSON.stringify({ operationId: 'discovery-hyp-start-dest' }),
+        { state: cur.state, checkpoint: cur.checkpoint });
+    } finally { s2.close(); }
+    return { missionId: f.pins.id, state: 'BASELINED' };
+  };
+  let m2Calls = 0;
+  g.__arimaRunMissionM2 = async () => { m2Calls++; return verdict('blocked', true, 'synthetic-config-not-dispatched'); };
+  const result = await runMissionCli(f.guidedArgs);
+  assert.deepEqual(resumeFlags, [true]);
+  assert.deepEqual(result.scheduled!.skippedCompletedTaskIds, ['discovery-hyp-start-dest']);
+  assert.equal(events(f.ledger, f.pins.id).filter(e => e.kind === 'mission.discovery-adjudicated').length, 0);
+  assert.equal(m2Calls, 1);
+  assert.equal(result.state, 'COMPLETED');
+});
+
+test('safe stop before dispatch finalizes STOPPED without repair; readiness blockers fail closed', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  let m2Calls = 0;
+  g.__arimaRunMissionM2 = async () => { m2Calls++; return verdict('blocked', true, 'x'); };
+
+  const stopped = fixture(t, 'run-mission-stop');
+  await baseline(stopped.ledger, stopped.pins);
+  g.__arimaRunMissionBaseline = async () => assert.fail('baseline must not rerun');
+  const controller = new AbortController();
+  controller.abort();
+  const result = await runMissionCli(stopped.guidedArgs, controller.signal);
+  assert.equal(result.state, 'STOPPED');
+  assert.equal(result.scheduled!.finalizeReason, 'human-stop');
+  assert.equal(m2Calls, 0);
+
+  const blocked = fixture(t, 'run-mission-readiness');
+  await baseline(blocked.ledger, blocked.pins);
+  const readiness = join(blocked.dirs.operator, 'readiness.json');
+  writeFileSync(readiness, JSON.stringify({ scoutMcpVerified: true, providerAvailable: false, roleIsolationVerified: true,
+    judgeGateVerified: true, restartDrillPassedSeparately: true, morningVerdictVerified: true }), { mode: 0o600 });
+  const gated = await runMissionCli([...blocked.args, '--readiness', readiness]);
+  assert.equal(gated.state, 'FAILED');
+  assert.ok(gated.scheduled!.readinessBlockers.includes('provider-unavailable'));
+  assert.equal(m2Calls, 0);
+});
+
+test('guided hypotheses must declare operator provenance and baseline-pinned invariants', async t => {
+  const { parseGuidedInvestigation, close } = await loadCli();
+  t.after(close);
+  const sha = 'a'.repeat(64);
+  assert.equal(parseGuidedInvestigation({ schemaVersion: 1, invariants: [oracle], hypotheses: [hypothesis] }, sha, baselineSha)
+    .hypotheses.length, 1);
+  assert.throws(() => parseGuidedInvestigation({ schemaVersion: 1, invariants: [oracle],
+    hypotheses: [{ ...hypothesis, sessionId: 'br-sess-001' }] }, sha, baselineSha), /provenance/);
+  assert.throws(() => parseGuidedInvestigation({ schemaVersion: 1, invariants: [{ ...oracle, applicableSha: 'b'.repeat(40) }],
+    hypotheses: [hypothesis] }, sha, baselineSha), /pinned/);
+  assert.throws(() => parseGuidedInvestigation({ schemaVersion: 1, invariants: [], hypotheses: [hypothesis, hypothesis] },
+    sha, baselineSha), /provenance/);
+  assert.throws(() => parseGuidedInvestigation({ schemaVersion: 1, invariants: [], hypotheses: [], extra: 1 }, sha, baselineSha));
+});

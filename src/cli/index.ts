@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
-  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS] [--provider-diagnostic ABS]');
+  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima run-mission --config ABS --approval ABS --ledger ABS --mission-id ID --baseline-workspace ABS --report-dir ABS [--role-root ABS --omega ABS --tirion ABS --model-auth-root ABS --scratch ABS] [--hypotheses ABS --black-red-root ABS] [--readiness ABS]\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS] [--provider-diagnostic ABS]');
 } else if (args.length === 1 && args[0] === '--version') {
   try {
     const manifest = new URL('../../../package.json', import.meta.url);
@@ -49,6 +49,24 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
   } catch {
     console.error('Production M1 execution failed.');
     process.exitCode = 1;
+  }
+} else if (args[0] === 'run-mission') {
+  // Safe stop: the first SIGINT/SIGTERM requests a human stop; the scheduler finalizes as STOPPED.
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const { runMissionCli } = await import('./run-mission.js');
+    const result = await runMissionCli(args.slice(1), controller.signal);
+    console.log(JSON.stringify(result));
+    process.exitCode = result.phase === 'scheduled' && result.state === 'COMPLETED' ? 0 : 1;
+  } catch {
+    console.error('Production mission execution failed.');
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
   }
 } else if (args[0] === 'report') {
   try {

@@ -1,0 +1,266 @@
+import { createHash } from 'node:crypto';
+import { closeSync, fstatSync, openSync, readFileSync, statfsSync, statSync, constants } from 'node:fs';
+import { dirname } from 'node:path';
+import { buildBaselineImage, type BaselineImage } from '../adapters/baseline-image.js';
+import { baselineLifetimeOperation, type BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
+import { cleanupBaselineOwnership, validateBaselineOwnershipDescriptor } from '../adapters/baseline-ownership.js';
+import {
+  runScheduledMissionWorkflow,
+  type BaselineJournal,
+  type ScheduledMissionResult,
+  type ScheduledMissionTask,
+} from '../adapters/omega.js';
+import { isBaselineSha } from '../contracts/baseline-pins.js';
+import { effectiveMissionIdentity } from '../contracts/mission-identity.js';
+import { preflightWithPins } from '../contracts/mission.js';
+import { acquireBaselineBrokerLease, LedgerStore, type MissionPins, type MissionState } from '../ledger/store.js';
+import { absoluteLocalPath } from '../local/files.js';
+import { verifyPinnedCommit } from '../local/git-baseline.js';
+import { runProductionBaseline } from '../local/production-baseline.js';
+import { runProductionM2, type M2ScoutInstallation } from '../local/production-m2.js';
+import { identifier, matches } from '../m2/contracts.js';
+import type { Verdict } from '../m2/judge.js';
+import { validateHypothesis, validateInvariant, type Hypothesis, type Invariant } from '../m3/contracts.js';
+import type { OvernightReadinessInput } from '../m4/overnight-readiness.js';
+import { FINALIZATION_RESERVE_MS, M1_WORKER_STATES } from '../m4/scheduler.js';
+import { writeMorningVerdictBundle } from './report.js';
+
+const requiredFlags = ['--config', '--approval', '--ledger', '--mission-id', '--baseline-workspace', '--report-dir'] as const;
+const m2Flags = ['--role-root', '--omega', '--tirion', '--model-auth-root', '--scratch'] as const;
+const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness'] as const;
+const allFlags: readonly string[] = [...requiredFlags, ...m2Flags, ...optionalFlags];
+const TERMINAL: ReadonlySet<MissionState> = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
+const READINESS_KEYS = ['scoutMcpVerified', 'providerAvailable', 'roleIsolationVerified', 'judgeGateVerified',
+  'restartDrillPassedSeparately', 'morningVerdictVerified'] as const;
+const MAX_INPUT_BYTES = 256 * 1024;
+const within = (path: string, root: string) => path === root || path.startsWith(`${root}/`);
+const overlaps = (a: string, b: string) => within(a, b) || within(b, a);
+
+function invalidArgs(): never {
+  throw new Error('Invalid run-mission arguments.');
+}
+
+/** Read a small operator-owned regular file without following links. */
+function readPrivateJson(path: string): { value: unknown; sha256: string } {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0 || stat.size > MAX_INPUT_BYTES) {
+      throw new Error('Operator input must be a private regular file.');
+    }
+    const raw = readFileSync(fd);
+    return { value: JSON.parse(raw.toString('utf8')), sha256: createHash('sha256').update(raw).digest('hex') };
+  } finally { closeSync(fd); }
+}
+
+export interface GuidedInvestigation {
+  readonly sha256: string;
+  readonly invariants: readonly Invariant[];
+  readonly hypotheses: readonly Hypothesis[];
+}
+
+/** Optional operator-guided investigation input. Entries are validated with the
+ * existing M3 schemas; session IDs must declare operator provenance so guided
+ * hypotheses are never attributed to an autonomous Red role. */
+export function parseGuidedInvestigation(value: unknown, sha256: string, baselineSha: string): GuidedInvestigation {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid hypotheses file.');
+  const { schemaVersion, invariants, hypotheses, ...rest } = value as Record<string, unknown>;
+  if (schemaVersion !== 1 || Object.keys(rest).length || !Array.isArray(invariants) || !Array.isArray(hypotheses) ||
+      invariants.length > 64 || hypotheses.length === 0 || hypotheses.length > 64) {
+    throw new Error('Invalid hypotheses file.');
+  }
+  const parsedInvariants = invariants.map(validateInvariant);
+  const parsedHypotheses = hypotheses.map(validateHypothesis);
+  const ids = new Set<string>();
+  for (const h of parsedHypotheses) {
+    if (!h.sessionId.startsWith('operator-') || ids.has(h.id)) throw new Error('Invalid guided hypothesis provenance.');
+    ids.add(h.id);
+  }
+  if (parsedInvariants.some(i => i.applicableSha !== baselineSha)) throw new Error('Guided invariant is not pinned to the baseline.');
+  return Object.freeze({ sha256, invariants: Object.freeze(parsedInvariants), hypotheses: Object.freeze(parsedHypotheses) });
+}
+
+function parseArgs(args: readonly string[]) {
+  if (args.length % 2 !== 0) invalidArgs();
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 2) {
+    const [flag, value] = [args[i], args[i + 1]];
+    if (!allFlags.includes(flag) || values.has(flag) ||
+        !(flag === '--mission-id' ? matches(value, identifier) : absoluteLocalPath(value))) invalidArgs();
+    values.set(flag, value);
+  }
+  if (requiredFlags.some(flag => !values.has(flag))) invalidArgs();
+  const m2Count = m2Flags.filter(flag => values.has(flag)).length;
+  if (m2Count !== 0 && m2Count !== m2Flags.length) invalidArgs();
+  if (values.has('--hypotheses') !== values.has('--black-red-root')) invalidArgs();
+  return values;
+}
+
+export interface RunMissionResult {
+  readonly missionId: string;
+  readonly origin: 'live' | 'simulated';
+  readonly phase: 'baseline-unresolved' | 'scheduled' | 'already-terminal';
+  readonly state: MissionState;
+  readonly scheduled: Omit<ScheduledMissionResult, 'readiness' | 'findings' | 'degradedIntervals' | 'providerFailureDecisions'> & {
+    readonly findings: number; readonly readinessBlockers: readonly string[];
+  } | null;
+  readonly repairVerdict: Verdict | null;
+  readonly report: Readonly<{ outDir: string; eventCutoff: number; hashes: Record<string, string> }>;
+}
+
+/** Operator production entry point: baseline (or same-mission PREFLIGHT recovery), then the
+ * integrated Omega scheduled mission workflow with discovery and the M2 repair/Judge path,
+ * then Morning Verdict finalization. Restarting with the same arguments continues the same
+ * mission from its ledger; completed operations are never replayed. */
+export async function runMissionCli(args: readonly string[], signal?: AbortSignal): Promise<RunMissionResult> {
+  const values = parseArgs(args);
+  const get = (flag: string) => values.get(flag)!;
+  const configPath = get('--config'), approvalPath = get('--approval'), ledgerPath = get('--ledger');
+  const missionId = get('--mission-id'), workspace = get('--baseline-workspace'), reportDir = get('--report-dir');
+  const { config, configSha256, checkout } = preflightWithPins(configPath, approvalPath, Date.now());
+  verifyPinnedCommit(config.targetRoot, checkout, config.baselineSha);
+  const identity = effectiveMissionIdentity(configSha256, config);
+  const origin = config.dataClassification === 'synthetic' ? 'simulated' as const : 'live' as const;
+  const pins: MissionPins = { id: missionId, configSha256: identity.configSha256, baselineSha: config.baselineSha,
+    deadlineUtc: config.deadlineUtc };
+  const scratch = values.get('--scratch'), blackRedRoot = values.get('--black-red-root');
+  const protectedPaths = [config.targetRoot, ledgerPath, configPath, approvalPath, workspace, reportDir,
+    ...m2Flags.flatMap(flag => values.has(flag) ? [get(flag)] : [])];
+  if ([ledgerPath, reportDir, workspace, ...(scratch ? [scratch] : [])].some(path => overlaps(path, config.targetRoot)) ||
+      overlaps(reportDir, workspace) || (scratch && overlaps(scratch, reportDir)) ||
+      (blackRedRoot && protectedPaths.some(path => overlaps(blackRedRoot, path)))) {
+    throw new Error('run-mission paths overlap protected mission paths.');
+  }
+  if (origin === 'live' && !values.has('--role-root')) throw new Error('Live run-mission requires the M2 role installation.');
+  const guided = values.has('--hypotheses')
+    ? (() => { const { value, sha256 } = readPrivateJson(get('--hypotheses'));
+      return parseGuidedInvestigation(value, sha256, config.baselineSha); })()
+    : undefined;
+  const readinessFlags = values.has('--readiness') ? readPrivateJson(get('--readiness')).value : undefined;
+  if (readinessFlags !== undefined) {
+    const r = readinessFlags as Record<string, unknown>;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).length !== READINESS_KEYS.length ||
+        READINESS_KEYS.some(key => typeof r[key] !== 'boolean')) throw new Error('Invalid readiness file.');
+  }
+  const report = () => writeMorningVerdictBundle(ledgerPath, missionId, reportDir,
+    { repository: config.repository, reportMode: origin === 'live' ? 'live' : 'fixture' });
+
+  // Phase 1: durable baseline, or same-mission reconciliation and continuation from PREFLIGHT.
+  const peek = () => {
+    let store: LedgerStore | undefined;
+    try { store = new LedgerStore(ledgerPath); return store.getMission(missionId); }
+    finally { store?.close(); }
+  };
+  let mission = peek();
+  if (mission && TERMINAL.has(mission.state)) {
+    return { missionId, origin, phase: 'already-terminal', state: mission.state, scheduled: null, repairVerdict: null, report: report() };
+  }
+  if (!mission || mission.state === 'CREATED' || mission.state === 'PREFLIGHT') {
+    const baseline = await runProductionBaseline(workspace, configPath, approvalPath, ledgerPath, missionId, signal,
+      undefined, 'effective-inference-v1', mission?.state === 'PREFLIGHT');
+    if (baseline.state !== 'BASELINED') {
+      return { missionId, origin, phase: 'baseline-unresolved', state: baseline.state, scheduled: null, repairVerdict: null, report: report() };
+    }
+    mission = peek();
+  }
+  if (!mission || !M1_WORKER_STATES.has(mission.state)) throw new Error('Mission is not in a schedulable post-baseline state.');
+
+  // Phase 2: integrated Omega scheduled mission workflow.
+  let release: (() => void) | undefined = acquireBaselineBrokerLease(ledgerPath);
+  const store = new LedgerStore(ledgerPath);
+  let image: BaselineImage | undefined;
+  let repairVerdict: Verdict | null = null;
+  try {
+    await reconcileOwnedImageLifetimes(store, missionId, signal);
+    const journal: BaselineJournalBinding = Object.freeze({ missionId, journal: Object.freeze<BaselineJournal>({
+      recordIntent(operation, descriptor) { store.recordIntent(missionId, store.getMission(missionId)!.seq, operation, descriptor); },
+      recordResult(id, reference) { store.recordResult(missionId, store.getMission(missionId)!.seq, id, reference); },
+    }) });
+    const releaseImage = async () => { const owned = image; image = undefined; await owned?.cleanup(); };
+    const tasks: ScheduledMissionTask[] = [];
+    if (guided) {
+      const m = store.getMission(missionId)!;
+      store.appendEvent(missionId, m.seq, 'mission.guided-investigation', JSON.stringify({ source: 'operator-file',
+        sha256: guided.sha256, hypotheses: guided.hypotheses.length, invariants: guided.invariants.length, origin }),
+      { state: m.state, checkpoint: m.checkpoint });
+      if (origin === 'live') {
+        if (!isBaselineSha(config.baselineSha)) throw new Error('Mission baseline is not a pinned baseline.');
+        image = await buildBaselineImage(workspace, signal, journal, config.baselineSha);
+      }
+      for (const hypothesis of guided.hypotheses) {
+        tasks.push({ id: `discovery-${hypothesis.id}`, operationId: `discovery-${hypothesis.id}`, kind: 'discovery',
+          role: hypothesis.role, requiresAi: false, estimatedDurationMs: 120_000, novel: true,
+          // Discovery always outranks repair (score >= 8 vs 1): repair needs the image released first.
+          priority: { impact: 2, evidenceConfidence: 2, novelty: hypothesis.novelty, riskRelevance: 2,
+            estimatedEffort: hypothesis.estimatedEffort, repeatPenalty: 0, rationale: 'operator-guided hypothesis' },
+          blackBox: { hypothesis, oracle: guided.invariants.find(i => i.id === hypothesis.oracleInvariantId) } });
+      }
+    }
+    const scout: M2ScoutInstallation | undefined = values.has('--role-root') ? {
+      ledgerPath, missionId,
+      tirion: { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion'), modelAuthRoot: get('--model-auth-root') },
+      local: { workspace, scratch: get('--scratch') },
+    } : undefined;
+    tasks.push({ id: 'm2-repair', operationId: `m2-repair-${missionId}`, kind: 'repair', role: 'blue', requiresAi: origin === 'live',
+      estimatedDurationMs: 15 * 60_000, novel: false, estimatedRequests: 1,
+      priority: { impact: 1, evidenceConfidence: 1, novelty: 0, riskRelevance: 1, estimatedEffort: 3, repeatPenalty: 0,
+        rationale: 'M2 Scout, Blue, challenge and Judge on the approved scope' },
+      execute: async ({ signal: taskSignal }) => {
+        // The repair gate refuses unresolved owned operations, so the discovery image is released first.
+        await releaseImage();
+        release?.(); release = undefined; // M2 acquires the per-ledger broker lease itself.
+        try { repairVerdict = await runProductionM2(configPath, approvalPath, scout, taskSignal); }
+        catch (error) { return { status: 'uncertain', reason: error instanceof Error ? error.message.slice(0, 200) : 'm2-error' }; }
+        finally { release = acquireBaselineBrokerLease(ledgerPath); }
+        return { status: 'completed' };
+      } });
+
+    const ledgerBytes = () => ['', '-wal', '-shm'].reduce((sum, suffix) => {
+      try { return sum + statSync(ledgerPath + suffix).size; } catch { return sum; }
+    }, 0);
+    const freeDisk = () => { const s = statfsSync(dirname(ledgerPath)); return Number(s.bavail) * Number(s.bsize); };
+    let readiness: OvernightReadinessInput | undefined;
+    if (readinessFlags !== undefined) {
+      const r = readinessFlags as Record<(typeof READINESS_KEYS)[number], boolean>;
+      readiness = { ...r, baselineVerified: true, unresolvedOperations: store.listUnresolved(missionId, '', 100).length,
+        providerBudgetOverrun: false, paidInr: config.paidInr, freeDiskBytes: freeDisk(), missionStorageBytes: ledgerBytes(),
+        plannedDurationMs: Date.parse(config.deadlineUtc) - Date.now(), finalizationReserveMs: FINALIZATION_RESERVE_MS,
+        unapprovedFallbackEnabled: false };
+    }
+    const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
+      origin, tasks, signal: signal ?? new AbortController().signal,
+      resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
+        freeDiskBytes: freeDisk() }),
+      ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
+      ...(guided ? { memory: { schemaVersion: 1, invariants: guided.invariants, knownFindingFingerprints: [], rejectedPaths: [] } } : {}),
+      ...(blackRedRoot && image ? { blackRedIsolation: { blackRedRoot, protectedPaths, imageId: image.imageId } } : {}),
+    });
+    await releaseImage();
+    const { readiness: readinessReport, findings, degradedIntervals: _d, providerFailureDecisions: _p, ...summary } = scheduled;
+    void readinessReport;
+    return { missionId, origin, phase: 'scheduled', state: scheduled.terminalState,
+      scheduled: { ...summary, findings: findings.length, readinessBlockers: scheduled.readiness?.blockers ?? [] },
+      repairVerdict, report: report() };
+  } finally {
+    try { await image?.cleanup(); } finally {
+      store.close();
+      release?.();
+    }
+  }
+}
+
+/** A restarted mission may hold the owned discovery image or installer from a killed run.
+ * Remove exactly those owned lifetimes (never other operations) before scheduling. */
+async function reconcileOwnedImageLifetimes(store: LedgerStore, missionId: string, signal?: AbortSignal) {
+  for (const operation of store.listUnresolved(missionId, '', 100)) {
+    if (operation.kind !== 'baseline.image' && operation.kind !== 'baseline.installer') continue;
+    signal?.throwIfAborted();
+    const descriptor = validateBaselineOwnershipDescriptor(store.getIntentDescriptor(missionId, operation.id));
+    const expected = baselineLifetimeOperation(descriptor);
+    if (expected.id !== operation.id || expected.kind !== operation.kind) throw new Error('Inconsistent owned image lifetime.');
+    const result = await cleanupBaselineOwnership(descriptor, { oneShotRecovery: true });
+    const reference = result.status === 'removed' ? result.id
+      : result.status === 'absent' && descriptor.kind === 'image' ? `arima-baseline:${descriptor.owner}` : undefined;
+    if (reference) store.recordResult(missionId, store.getMission(missionId)!.seq, operation.id, reference);
+  }
+}

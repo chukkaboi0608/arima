@@ -10,7 +10,7 @@ import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const [mode, config, approval, evidence, workerMission] = process.argv.slice(2);
-assert(['interrupt', 'recover', 'worker'].includes(mode));
+assert(['interrupt', 'recover', 'resume', 'worker'].includes(mode));
 assert([config, approval, evidence].every(isAbsolute));
 const workspace = process.cwd();
 const modulePath = relative => pathToFileURL(join(workspace, relative)).href;
@@ -19,10 +19,11 @@ const { LedgerStore } = await import(modulePath('dist/src/ledger/store.js'));
 const ledger = join(evidence, 'restart.sqlite');
 const interruptionFile = join(evidence, 'interruption.json');
 const recoveryFile = join(evidence, 'recovery.json');
+const resumeFile = join(evidence, 'resume.json');
 const childEnv = { PATH: '/usr/bin:/bin', HOME: '/nonexistent', LC_ALL: 'C' };
 const write = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-const run = (missionId, signal) => runProductionBaseline(workspace, config, approval, ledger, missionId,
-  signal, undefined, 'effective-inference-v1');
+const run = (missionId, signal, resumeFromPreflight = false) => runProductionBaseline(workspace, config, approval, ledger,
+  missionId, signal, undefined, 'effective-inference-v1', resumeFromPreflight);
 
 function inspect(kind, ref) {
   const result = spawnSync('/usr/bin/docker', ['--host=unix:///var/run/docker.sock', 'inspect',
@@ -69,6 +70,18 @@ function state(missionId) {
   } finally { db.close(); store.close(); }
 }
 
+function ledgerSnapshot(missionId) {
+  const db = new DatabaseSync(ledger, { readOnly: true });
+  try {
+    const mission = db.prepare('SELECT state, seq FROM missions WHERE id=?').get(missionId);
+    const operations = db.prepare('SELECT id, kind, requestSha256, intentSeq, resultSeq, remoteId FROM operations WHERE missionId=? ORDER BY intentSeq')
+      .all(missionId).map(row => ({ ...row }));
+    const inferenceAttempts = db.prepare('SELECT id, status, reservedRequests FROM inference_attempts WHERE missionId=? ORDER BY id')
+      .all(missionId).map(row => ({ ...row }));
+    return { state: mission.state, seq: mission.seq, operations, inferenceAttempts };
+  } finally { db.close(); }
+}
+
 if (mode === 'worker') {
   assert(workerMission);
   const controller = new AbortController();
@@ -101,6 +114,34 @@ if (mode === 'worker') {
       await finished;
     }
   }
+} else if (mode === 'resume') {
+  // Same mission and ledger: continue the reconciled PREFLIGHT checkpoint to BASELINED, then
+  // prove a further restart dispatches nothing.
+  const { missionId } = JSON.parse(readFileSync(interruptionFile, 'utf8'));
+  assert(existsSync(recoveryFile));
+  const before = ledgerSnapshot(missionId);
+  assert.equal(before.state, 'PREFLIGHT');
+  assert(before.operations.every(op => op.resultSeq !== null));
+  const resumed = await run(missionId, undefined, true);
+  assert.equal(resumed.state, 'BASELINED');
+  const after = ledgerSnapshot(missionId);
+  assert.equal(after.state, 'BASELINED');
+  for (const op of before.operations) assert.deepEqual(after.operations.find(o => o.id === op.id), op);
+  assert(after.operations.every(op => op.resultSeq !== null));
+  assert.equal(new Set(after.operations.map(op => op.id)).size, after.operations.length);
+  assert.deepEqual(after.inferenceAttempts, before.inferenceAttempts);
+  await assert.rejects(run(missionId, undefined, true), /fresh mission/u);
+  assert.deepEqual(ledgerSnapshot(missionId), after);
+  for (const op of after.operations) {
+    if (op.kind === 'baseline.pytest') assert.equal(inspect('container', op.remoteId), undefined);
+    if (op.kind === 'baseline.image') assert.equal(inspect('image', op.remoteId), undefined);
+  }
+  const result = { missionId, before: { seq: before.seq, operations: before.operations.length },
+    after: { seq: after.seq, operations: after.operations.length, state: after.state },
+    testsPassed: resumed.proof.testsPassed, testsFailed: resumed.proof.testsFailed, testsSkipped: resumed.testsSkipped,
+    evidenceSha256: resumed.proof.evidenceSha256, inferenceAttempts: after.inferenceAttempts.length };
+  if (!existsSync(resumeFile)) write(resumeFile, result);
+  console.log(JSON.stringify(result));
 } else {
   const interruption = JSON.parse(readFileSync(interruptionFile, 'utf8'));
   const { missionId, observed } = interruption;

@@ -108,3 +108,13 @@ test('preflight rejects the wrong HEAD after valid authorization', { skip: proce
   assert.equal(result.stdout, '');
   assert.equal(result.stderr.trim(), 'Mission preflight failed.');
 });
+
+test('run-mission is listed in usage and fails closed on invalid arguments without dispatch', () => {
+  assert.match(runCli(['--help']).stdout, /arima run-mission --config ABS --approval ABS --ledger ABS --mission-id ID/);
+  for (const args of [['run-mission'], ['run-mission', '--config', 'relative.json'], ['run-mission', '--role-root', '/tmp/x']]) {
+    const result = runCli(args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^Production mission execution failed\.\n/);
+  }
+});

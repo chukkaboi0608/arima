@@ -3,6 +3,7 @@ import type { MissionConfig } from '../contracts/mission.js';
 import type { InferenceUsage, LedgerStore, MissionPins } from '../ledger/store.js';
 import { digest, invalid } from './contracts.js';
 import { m2ModelLimits } from './model-budget.js';
+import { M1_WORKER_STATES } from '../m4/scheduler.js';
 
 export type M2Role = 'investigation' | 'blue' | 'challenge';
 export interface ProviderAttemptEvidence {
@@ -29,7 +30,7 @@ export function m2StageJournal(store: LedgerStore, pins: MissionPins, config: Mi
     const guard = () => {
       signal.throwIfAborted();
       const m = store.getMission(pins.id);
-      if (!m || m.state !== 'BASELINED' || m.configSha256 !== pins.configSha256 || m.baselineSha !== pins.baselineSha ||
+      if (!m || !M1_WORKER_STATES.has(m.state) || m.configSha256 !== pins.configSha256 || m.baselineSha !== pins.baselineSha ||
           m.deadlineUtc !== pins.deadlineUtc || Date.now() >= Date.parse(pins.deadlineUtc)) invalid();
       return m;
     };
