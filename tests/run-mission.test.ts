@@ -8,8 +8,9 @@ import { assertM1WorkerMission, hashBaselineEvidence } from '../src/adapters/ome
 import { baselinePins, scannerBaselineSha } from '../src/contracts/baseline-pins.js';
 import { effectiveMissionIdentity } from '../src/contracts/mission-identity.js';
 import type { MissionConfig } from '../src/contracts/mission.js';
-import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
+import { acquireBaselineBrokerLease, LedgerStore, type MissionPins } from '../src/ledger/store.js';
 import { runReportCli } from '../src/cli/report.js';
+import { closeAll } from '../src/cli/run-mission.js';
 import { verdict } from '../src/m2/judge.js';
 import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
@@ -386,4 +387,56 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   assert.equal(captures, 1);
   const store = new LedgerStore(f.ledger);
   try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 4); } finally { store.close(); }
+});
+
+test('a journal-enabled mission whose Omega journal is missing or unopenable fails closed and releases the ledger and lease', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  for (const damage of ['missing', 'unopenable'] as const) {
+    const f = fixture(t, `run-mission-journal-${damage}`);
+    const store = new LedgerStore(f.ledger);
+    store.createMission(f.pins);
+    const m = store.getMission(f.pins.id)!;
+    store.appendEvent(f.pins.id, m.seq, 'test.preflight', null, { state: 'PREFLIGHT', checkpoint: null });
+    store.close();
+    g.__arimaRunMissionBaseline = async () => {
+      const c = new LedgerStore(f.ledger);
+      try { // same-mission continuation, as in the restart test above
+        const cur = c.getMission(f.pins.id)!;
+        c.appendEvent(f.pins.id, cur.seq, 'test.created', null, { state: 'CREATED', checkpoint: null });
+      } finally { c.close(); }
+      await baseline(f.ledger, f.pins);
+      const s = new LedgerStore(f.ledger);
+      try { // an earlier run journaled a step, so this mission is journal-enabled
+        const cur = s.getMission(f.pins.id)!;
+        s.appendEvent(f.pins.id, cur.seq, 'mission.task-attempt', JSON.stringify({ taskId: 't', operationId: 't', attempt: 1,
+          epochId: 't~1', origin: 'simulated' }), { state: cur.state, checkpoint: cur.checkpoint });
+      } finally { s.close(); }
+      return { missionId: f.pins.id, state: 'BASELINED' };
+    };
+    let m2Calls = 0;
+    g.__arimaRunMissionM2 = async () => { m2Calls++; return verdict('blocked', true, 'synthetic-config-not-dispatched'); };
+    const journalFile = f.ledger.replace(/\.sqlite$/u, '') + '.omega-journal.sqlite';
+    // A directory at the journal path exists but cannot be opened as a journal.
+    if (damage === 'unopenable') mkdirSync(journalFile);
+    await assert.rejects(runMissionCli(f.guidedArgs),
+      damage === 'missing' ? /Omega task journal is missing for a journal-enabled mission/u : /unable to open database file/u);
+    if (damage === 'missing') assert.equal(existsSync(journalFile), false); // never silently recreated empty
+    assert.equal(m2Calls, 0);
+    const after = events(f.ledger, f.pins.id);
+    assert.equal(after.some(e => e.kind === 'mission.task-recovery' || e.kind === 'mission.discovery-adjudicated'), false);
+    const release = acquireBaselineBrokerLease(f.ledger); // the lease was released
+    release();
+  }
+});
+
+test('closeAll runs every cleanup step and rethrows the first failure', () => {
+  const ran: string[] = [];
+  assert.throws(() => closeAll([
+    () => { ran.push('journal'); throw new Error('journal close failed'); },
+    () => { ran.push('store'); throw new Error('store close failed'); },
+    () => { ran.push('lease'); },
+  ]), /journal close failed/u);
+  assert.deepEqual(ran, ['journal', 'store', 'lease']);
+  closeAll([]);
 });

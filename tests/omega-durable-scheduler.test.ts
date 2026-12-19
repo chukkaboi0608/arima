@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { runScheduledMissionWorkflow } from '../src/adapters/omega.js';
+import type { MissionConfig } from '../src/contracts/mission.js';
+import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
+import { DEFAULT_RESOURCE_LIMITS } from '../src/m4/scheduler.js';
 import { BLACK_BOX_OP, createMission, effects, EXTERNAL_OP, ledgerEvents, runMission, type KillPoint } from './omega-durable-scheduler-fixture.js';
 
 function scenario(t: { after: (fn: () => void) => void }): string {
@@ -111,4 +115,23 @@ test('a second restart replays nothing', async t => {
   const before = ledgerEvents(dir);
   await assert.rejects(runMission(dir, 'none', true));
   assert.deepEqual(ledgerEvents(dir), before);
+});
+
+test('a malformed attempt record or a journal-enabled mission without its journal fails closed', async t => {
+  const dir = scenario(t);
+  crash(dir, 'before-step:black', false);
+  const { config, pins } = JSON.parse(readFileSync(join(dir, 'mission.json'), 'utf8')) as { config: MissionConfig; pins: MissionPins };
+  const store = new LedgerStore(join(dir, 'mission.sqlite'));
+  try {
+    const resources = () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024,
+      freeDiskBytes: DEFAULT_RESOURCE_LIMITS.minFreeDiskBytes + 1024 });
+    await assert.rejects(runScheduledMissionWorkflow(store, pins, config, { origin: 'simulated', tasks: [], resources }),
+      /Mission requires its Omega task journal/u);
+    const m = store.getMission(pins.id)!;
+    store.appendEvent(pins.id, m.seq, 'mission.task-attempt', JSON.stringify({ taskId: BLACK_BOX_OP, operationId: BLACK_BOX_OP,
+      attempt: 5, epochId: `${BLACK_BOX_OP}~5`, origin: 'simulated' }), { state: m.state, checkpoint: m.checkpoint });
+  } finally { store.close(); }
+  const before = ledgerEvents(dir).length;
+  await assert.rejects(runMission(dir, 'none', false), /Invalid persisted task attempt/u);
+  assert.equal(ledgerEvents(dir).length, before);
 });

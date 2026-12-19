@@ -586,16 +586,23 @@ export async function runScheduledMissionWorkflow(
             const taskById = new Map<string, ScheduledMissionTask>();
             const transientAttempts = new Map<string, number>();
             const attempts = new Map<string, number>();
+            // Attempt records are the ledger's half of Omega recovery: a damaged one fails closed, never silently resets an epoch.
             for (const event of eventsOfKinds(store, id, ['mission.task-attempt'])) {
+              let row: Record<string, unknown> | null = null;
               try {
                 const payload: unknown = JSON.parse(event.payload ?? 'null');
-                if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue;
-                const row = payload as Record<string, unknown>;
-                if (typeof row.operationId === 'string' && Number.isSafeInteger(row.attempt) && (row.attempt as number) > 0) {
-                  attempts.set(row.operationId, Math.max(attempts.get(row.operationId) ?? 0, row.attempt as number));
-                }
-              } catch { /* Ignore malformed historical events. */ }
+                if (payload && typeof payload === 'object' && !Array.isArray(payload)) row = payload as Record<string, unknown>;
+              } catch { row = null; }
+              const operationId = row?.operationId;
+              const attempt = row?.attempt;
+              if (!row || typeof operationId !== 'string' || operationId.length === 0 || typeof attempt !== 'number' ||
+                  !Number.isSafeInteger(attempt) || attempt !== (attempts.get(operationId) ?? 0) + 1 ||
+                  row.epochId !== `${operationId}~${attempt}`) {
+                throw new Error('Invalid persisted task attempt.');
+              }
+              attempts.set(operationId, attempt);
             }
+            if (attempts.size > 0 && !options.taskJournal) throw new Error('Mission requires its Omega task journal.');
             const skippedCompletedTaskIds: string[] = [];
             const memorySkippedTaskIds: string[] = [];
             const findingsEntries: { hypothesis: Hypothesis; finding: Finding }[] = [];

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, fstatSync, openSync, readFileSync, statfsSync, statSync, constants } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, openSync, readFileSync, statfsSync, statSync, constants } from 'node:fs';
 import { dirname } from 'node:path';
 import { buildBaselineImage, type BaselineImage } from '../adapters/baseline-image.js';
 import { discoveryImageDecision, imageContentIdentity } from '../adapters/discovery-image-identity.js';
@@ -124,6 +124,15 @@ export interface RunMissionResult {
  * integrated Omega scheduled mission workflow with discovery and the M2 repair/Judge path,
  * then Morning Verdict finalization. Restarting with the same arguments continues the same
  * mission from its ledger; completed operations are never replayed. */
+/** Run every cleanup step even when an earlier one fails, then rethrow the first failure. */
+export function closeAll(steps: readonly (() => void)[]): void {
+  let failure: { error: unknown } | undefined;
+  for (const step of steps) {
+    try { step(); } catch (error) { failure ??= { error }; }
+  }
+  if (failure) throw failure.error;
+}
+
 export async function runMissionCli(args: readonly string[], signal?: AbortSignal): Promise<RunMissionResult> {
   const values = parseArgs(args);
   const get = (flag: string) => values.get(flag)!;
@@ -184,13 +193,16 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
   // Phase 2: integrated Omega scheduled mission workflow.
   let release: (() => void) | undefined = acquireBaselineBrokerLease(ledgerPath);
   const store = new LedgerStore(ledgerPath);
-  let taskJournal: Awaited<ReturnType<typeof openMissionTaskJournal>>;
+  let taskJournal: Awaited<ReturnType<typeof openMissionTaskJournal>> | undefined;
   try {
+    // A mission that has journaled steps must find its journal: recreating it empty would erase Omega's half of recovery.
+    // Only a legacy mission, with no recorded attempt, starts a new journal.
+    const journalEnabled = eventsOfKinds(store, missionId, ['mission.task-attempt']).next().done !== true;
+    if (journalEnabled && !existsSync(journalPath)) throw new Error('Omega task journal is missing for a journal-enabled mission.');
     taskJournal = await openMissionTaskJournal(journalPath);
     chmodSync(journalPath, 0o600);
   } catch (error) {
-    store.close();
-    release?.();
+    closeAll([() => taskJournal?.close(), () => store.close(), () => release?.()]);
     throw error;
   }
   let image: BaselineImage | undefined;
@@ -323,8 +335,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       repairVerdict, report: report() };
   } finally {
     try { await image?.cleanup(); } finally {
-      try { taskJournal.close(); } finally { store.close(); }
-      release?.();
+      closeAll([() => taskJournal?.close(), () => store.close(), () => release?.()]);
     }
   }
 }
