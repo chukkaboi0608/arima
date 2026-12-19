@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { manifest } from '../src/m2/candidate.js';
+import { buildCandidate, manifest } from '../src/m2/candidate.js';
 import { sealM2Candidate } from '../src/local/m2-seal.js';
 import { checkStaticS8520 } from '../src/local/m2-static-s8520.js';
 
@@ -23,7 +23,7 @@ test('the static check recognizes the pinned rule shape and refuses unrelated so
   assert.equal(check(edited + '\n# NOSONAR\n'), 'infra-error');
 });
 
-test('the local seal makes a Git candidate with the exact fixture parent and protected file', { skip: process.platform !== 'linux' }, t => {
+test('candidate capture and sealing preserve protected tracked filenames with spaces', { skip: process.platform !== 'linux' }, async t => {
   const root = mkdtempSync('/tmp/arima-seal-fixture-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (cwd: string, args: string[]) => execFileSync('/usr/bin/git', args, {
@@ -31,19 +31,31 @@ test('the local seal makes a Git candidate with the exact fixture parent and pro
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   git(root, ['init', '--quiet', '--template=', '--object-format=sha1']);
-  writeFileSync(join(root, 'protected.txt'), 'protected\n');
-  writeFileSync(join(root, 'source.py'), 'LABEL = 1\n');
-  git(root, ['add', 'protected.txt', 'source.py']);
+  const protectedPath = 'protected notebook.ipynb';
+  const sourcePath = 'transitions/core.py';
+  mkdirSync(join(root, 'transitions'));
+  writeFileSync(join(root, protectedPath), 'protected\n');
+  writeFileSync(join(root, sourcePath), 'LABEL = 1\n');
+  git(root, ['add', '--', protectedPath, sourcePath]);
   git(root, ['-c', 'user.name=ARIMA fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture']);
   const parent = git(root, ['rev-parse', 'HEAD']).trim();
   const files = (value: number) => [
-    ['protected.txt', 'protected\n'], ['source.py', `LABEL = ${value}\n`],
+    [protectedPath, 'protected\n'], [sourcePath, `LABEL = ${value}\n`],
   ].map(([path, text]) => ({ path, mode: 0o644 as const, size: Buffer.byteLength(text), readBytes: () => Buffer.from(text) }));
   const baseline = { treeDigest: git(root, ['rev-parse', 'HEAD^{tree}']).trim(), files: files(1) };
-  const candidate = { treeDigest: manifest(files(2)), files: files(2) };
+  const candidate = await buildCandidate(root, baseline, [sourcePath], [], async (worktree, originals) => {
+    assert.deepEqual(originals.map(file => file.path), [sourcePath]);
+    writeFileSync(join(worktree, sourcePath), 'LABEL = 2\n');
+  });
+  assert.equal(candidate.integrity, true);
+  assert.equal(candidate.scope, true);
+  assert.equal(candidate.tree, manifest(files(2)));
+  await assert.rejects(buildCandidate(root, baseline, [sourcePath], [], async worktree => {
+    writeFileSync(join(worktree, 'new notebook.ipynb'), 'unauthorized');
+  }), /Invalid candidate tree/);
   const sealed = sealM2Candidate(root, parent, baseline, Buffer.from(git(root, ['cat-file', 'commit', parent])),
-    candidate, new AbortController().signal);
+    { files: candidate.files, treeDigest: candidate.tree }, new AbortController().signal);
   assert.equal(git(sealed.directory, ['rev-parse', 'candidate^']).trim(), parent);
-  assert.equal(git(sealed.directory, ['diff', '--name-only', parent, sealed.headSha]).trim(), 'source.py');
+  assert.equal(git(sealed.directory, ['diff', '--name-only', parent, sealed.headSha]).trim(), sourcePath);
   assert.equal(git(root, ['rev-parse', 'HEAD']).trim(), parent);
 });

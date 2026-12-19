@@ -9,6 +9,10 @@ type File = CapturedSnapshotFile;
 const identity = (file: File) => [file.path, file.mode, file.size, hash(file.readBytes())] as const;
 export const manifest = (files: readonly File[]) => digest(files.map(identity));
 
+// Frozen Git snapshots can contain spaces in protected tracked names.
+// Keep the stricter path contract for findings, edit grants and new entries.
+const safeSnapshotPath = (path: string) => typeof path === 'string' && safePath(path.replaceAll(' ', '_'));
+
 function frozenFile(path: string, mode: File['mode'], bytes: Buffer): File {
   return Object.freeze({ path, mode, size: bytes.length, readBytes: () => Buffer.from(bytes) });
 }
@@ -19,7 +23,7 @@ export function freezeFiles(files: readonly File[]): readonly File[] {
   const names = new Set<string>();
   const frozen = files.map(file => {
     const bytes = file.readBytes();
-    if (!safePath(file.path) || names.has(file.path) || (file.mode !== 0o644 && file.mode !== 0o755) ||
+    if (!safeSnapshotPath(file.path) || names.has(file.path) || (file.mode !== 0o644 && file.mode !== 0o755) ||
         !Buffer.isBuffer(bytes) || bytes.length > 8 * 1024 * 1024 || bytes.length !== file.size ||
         (remaining -= bytes.length) < 0) invalid();
     names.add(file.path);
@@ -39,8 +43,13 @@ export function editableSource(path: string, approved: readonly string[], contra
 class CandidateIntegrityError extends Error {}
 export const integrityFailure = (error: unknown) => error instanceof CandidateIntegrityError;
 
-function capture(root: string): readonly File[] {
+function capture(root: string, tracked: readonly File[]): readonly File[] {
   const files: File[] = [];
+  const trackedPaths = new Set<string>();
+  for (const file of tracked) {
+    if (!file.path.includes(' ')) continue;
+    for (let path = file.path; path.includes(' '); path = dirname(path)) trackedPaths.add(path);
+  }
   let budget = maxBytes, nodes = 4096;
   const reject = () => { throw new CandidateIntegrityError('Invalid candidate tree.'); };
   function visit(fd: number, prefix: string, depth: number) {
@@ -51,7 +60,7 @@ function capture(root: string): readonly File[] {
       for (let entry = listing.readSync(); entry; entry = listing.readSync()) {
         ++entries;
         const path = prefix + entry.name;
-        if (--nodes < 0 || !safePath(path)) reject();
+        if (--nodes < 0 || (!safePath(path) && !trackedPaths.has(path))) reject();
         const pathname = `${fdPath(fd)}/${entry.name}`;
         const listed = lstatSync(pathname, { bigint: true });
         if (!(listed.isFile() || listed.isDirectory())) reject();
@@ -103,7 +112,7 @@ export async function buildCandidate(scratch: string, baseline: CapturedSnapshot
     const named = lstatSync(root);
     if (!named.isDirectory() || named.ino !== rootStat.ino || named.dev !== rootStat.dev ||
         (named.mode & 0o7777) !== 0o700) throw new CandidateIntegrityError('Candidate worktree replaced.');
-    const files = capture(root);
+    const files = capture(root, before);
     const protectedBefore = before.filter(file => !editableSource(file.path, approved, contractPaths));
     const protectedAfter = files.filter(file => !editableSource(file.path, approved, contractPaths));
     const protectedDigest = manifest(protectedBefore);
