@@ -5,6 +5,7 @@ import { absoluteLocalPath } from '../local/files.js';
 const baseFlags = ['--config', '--approval'] as const;
 const scoutFlags = ['--ledger', '--role-root', '--omega', '--tirion', '--mission-id'] as const;
 const modelAuthFlag = '--model-auth-root';
+const localFlags = ['--baseline-workspace', '--scratch'] as const;
 
 /** No fixture or role may be selected through argv. Fixture injection is only
  * for in-process tests. The full flag set selects the operator's M1 installation. */
@@ -17,10 +18,10 @@ export async function runM2Cli(args: string[], fixture?: Readonly<{ ledger: stri
     return runM2(fixture.ledger, fixture.plan, fixture.ports);
   }
   const fullFlags = [...baseFlags, ...scoutFlags];
-  const flags: readonly string[] = args.length === baseFlags.length * 2 ? baseFlags :
-    args.length === (fullFlags.length + 1) * 2 ? [...fullFlags, modelAuthFlag] : fullFlags;
+  const modelFlags = [...fullFlags, modelAuthFlag];
+  const flagSets: readonly (readonly string[])[] = [baseFlags, fullFlags, modelFlags, [...modelFlags, ...localFlags]];
   const reject = (): never => { throw new Error('Invalid run-m2 arguments.'); };
-  if (args.length !== flags.length * 2) reject();
+  const flags = flagSets.find(set => args.length === set.length * 2) ?? reject();
   const values = new Map<string, string>();
   for (let i = 0; i < args.length; i += 2) {
     const [flag, value] = [args[i], args[i + 1]];
@@ -32,6 +33,7 @@ export async function runM2Cli(args: string[], fixture?: Readonly<{ ledger: stri
   const scout = flags.length === baseFlags.length ? undefined : {
     ledgerPath: get('--ledger'), missionId: get('--mission-id'),
     tirion: { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion'), modelAuthRoot: values.get(modelAuthFlag) },
+    ...(values.has('--baseline-workspace') ? { local: { workspace: get('--baseline-workspace'), scratch: get('--scratch') } } : {}),
   };
   const { runProductionM2 } = await import('../local/production-m2.js');
   return runProductionM2(get('--config'), get('--approval'), scout);

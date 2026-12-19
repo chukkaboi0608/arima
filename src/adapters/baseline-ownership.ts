@@ -1,4 +1,4 @@
-import { isBaselineTree } from '../contracts/baseline-pins.js';
+import { isStagedSourceTree } from '../contracts/baseline-pins.js';
 import {
   execBaselineDocker, type BaselineDockerCommand, type BaselineDockerExecOptions,
   type BaselineDockerExecResult,
@@ -85,7 +85,7 @@ export function validateBaselineOwnershipDescriptor(value: unknown): BaselineOwn
   if (keys.length !== required.length || !required.every(key => Object.hasOwn(fields, key)) ||
       (fields.kind !== 'installer' && fields.kind !== 'pytest' && fields.kind !== 'image') ||
       !matches(fields.owner, ownerPattern) || !matches(fields.baseImageId, imageIdPattern) ||
-      !isBaselineTree(fields.sourceTreeDigest) || !matches(fields.sourceArchiveSha256, digestPattern) ||
+      !isStagedSourceTree(fields.sourceTreeDigest) || !matches(fields.sourceArchiveSha256, digestPattern) ||
       !matches(fields.wheelManifestDigest, digestPattern) || !matches(fields.wheelArchiveSha256, digestPattern) ||
       (fields.kind === 'pytest' && (!matches(fields.imageId, imageIdPattern) || fields.imageId === fields.baseImageId))) {
     reject('invalid descriptor');

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
-import { runBaselinePytest } from '../src/adapters/baseline-pytest-run.js';
+import { runBaselinePytest, runCandidatePytest } from '../src/adapters/baseline-pytest-run.js';
 import { runProductionBaseline } from '../src/local/production-baseline.js';
 import { APPROVED_BASELINE_TREE } from '../src/local/snapshot-baseline.js';
 
@@ -20,12 +20,14 @@ const stageLabels = {
   'arima.baseline.wheel-archive': 'f'.repeat(64),
 };
 
-function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCode?: number; onRemove?: () => void } = {}) {
+function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCode?: number; onRemove?: () => void;
+  candidateFailure?: boolean } = {}) {
   const calls: string[][] = [];
   const signals: NodeJS.Signals[] = [];
   let attached!: () => void;
   const attaching = new Promise<void>(resolve => { attached = resolve; });
   let container: { Id: string; Name: string; State: Record<string, unknown>; [key: string]: unknown } | undefined;
+  const labels = options.candidateFailure ? { ...stageLabels, 'arima.baseline.source-tree': `m2:${'a'.repeat(64)}` } : stageLabels;
   const spawn = (_file: string, [, command, ...args]: readonly string[]) => {
     calls.push([command, ...args]);
     const child = Object.assign(new ChildProcess(), {
@@ -43,7 +45,7 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
     if (command === 'inspect') {
       const ref = args.at(-1);
       if (args[0] === '--type=image') {
-        stdout = JSON.stringify({ Id: imageId, Config: { Labels: stageLabels } });
+        stdout = JSON.stringify({ Id: imageId, Config: { Labels: labels } });
       } else if (container && (ref === container.Id || container.Name === `/${ref}`)) {
         stdout = JSON.stringify(container);
       } else {
@@ -57,7 +59,7 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
       const cmd = ['-I', '-B', '-S', '-'];
       container = {
         Id: containerId, Name: `/${name}`, Image: imageId, Path: entry, Args: cmd, Mounts: [],
-        Config: { Labels: { ...stageLabels, 'arima.baseline.pytest-owner': owner }, User: '65534:65534',
+        Config: { Labels: { ...labels, 'arima.baseline.pytest-owner': owner }, User: '65534:65534',
           WorkingDir: '/work', OpenStdin: true, Tty: false, Entrypoint: [entry], Cmd: cmd },
         State: { Status: 'created', Running: false, Paused: false, Restarting: false, Dead: false,
           ExitCode: 0, OOMKilled: false, Error: '' },
@@ -75,10 +77,12 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
         child.stdin.once('finish', attached);
         return child;
       }
-      stdout = evidence;
+      stdout = options.candidateFailure
+        ? 'ARIMA_BASELINE_PYTEST_V1 {"passed":1,"failed":1,"errors":0,"skipped":0,"exit":1}\n' : evidence;
       exitCode = options.startExitCode;
       assert.ok(container);
       container.State.Status = 'exited';
+      if (options.candidateFailure) container.State.ExitCode = exitCode;
     } else if (command === 'rm') {
       assert.deepEqual(args, ['--force', containerId]);
       exitCode = options.rmExitCode ?? 0;
@@ -99,6 +103,18 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   return { calls, signals, attaching };
 }
+
+test('M2 captures a real pytest assertion failure shape as failure evidence and cleans its owned container', async t => {
+  const docker = fakeDocker(t, { startExitCode: 1, candidateFailure: true });
+  const events: string[] = [];
+  const result = await runCandidatePytest(imageId, { ...stageLabels, 'arima.baseline.source-tree': `m2:${'a'.repeat(64)}` },
+    new AbortController().signal, { missionId: 'm2-fixture', journal: {
+      recordIntent: () => { events.push('intent'); }, recordResult: () => { events.push('result'); },
+    } });
+  assert.deepEqual(result, { passed: 1, failed: 1, errors: 0, skipped: 0, containerId, imageId });
+  assert.deepEqual(events, ['intent', 'result']);
+  assertCleanup(docker.calls);
+});
 
 function assertCleanup(calls: string[][], removed = true) {
   const nameArg = calls[1].find(arg => arg.startsWith('--name='));

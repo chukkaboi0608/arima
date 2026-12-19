@@ -13,7 +13,7 @@ import { runM2Model, type ModelReply } from './model-budget.js';
 import { m2StageJournal, type M2Role } from './stage-journal.js';
 import { draftNumber, exactGate, type DraftRequest, type GitHubBroker, type SonarBroker } from './remote.js';
 
-interface RunInput {
+export interface RunInput {
   readonly kind: RunKind;
   readonly revision: string;
   readonly snapshot: CapturedSnapshot;
@@ -56,9 +56,10 @@ export interface M2Plan {
   readonly oracleId: string;
   readonly ruleTest: string;
   readonly regressionTest: string;
+  readonly requiredRule?: string;
   /** Trusted digest of unchanged gate, rule profile and comparable scanner settings. */
-  readonly policy: string;
-  readonly freshAfter: number;
+  readonly policy?: string;
+  readonly freshAfter?: number;
 }
 
 function history(store: LedgerStore, missionId: string) {
@@ -95,13 +96,15 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
   const save = (kind: string, evidence: unknown) => store.appendEvent(pins.id, sequence(), `m2.${kind}`, JSON.stringify(evidence), mission!);
   const saved = (kind: string) => events.find(event => event.kind === `m2.${kind}`)?.payload;
   const finish = (result: Verdict) => { save('verdict', result); return result; };
-  if (!ports.github || !ports.sonar || ports.github.origin !== ports.origin || ports.sonar.origin !== ports.origin) {
-    return finish(verdict('blocked', simulated, 'remote-brokers-unavailable'));
+  if ((ports.github && ports.github.origin !== ports.origin) || (ports.sonar && ports.sonar.origin !== ports.origin)) {
+    return finish(verdict('blocked', simulated, 'remote-broker-provenance'));
   }
-  if (!matches(oracleId, identifier) || !matches(policy, hex) || !matches(input.base, identifier) ||
+  if (!matches(oracleId, identifier) || !matches(input.base, identifier) ||
       typeof ruleTest !== 'string' || !ruleTest.length || Buffer.byteLength(ruleTest) > 16 * 1024 ||
       typeof regressionTest !== 'string' || !regressionTest.length || Buffer.byteLength(regressionTest) > 16 * 1024 ||
-      !Number.isSafeInteger(freshAfter) || freshAfter <= 0 || freshAfter > Date.now()) invalid();
+      (policy !== undefined && !matches(policy, hex)) ||
+      (freshAfter !== undefined && (!Number.isSafeInteger(freshAfter) || freshAfter <= 0 || freshAfter > Date.now())) ||
+      (ports.github && ports.sonar && (policy === undefined || freshAfter === undefined))) invalid();
   const deadline = Math.min(Date.parse(pins.deadlineUtc) - Date.now(), 180_000);
   if (!(deadline > 0)) return finish(verdict('blocked', simulated, 'mission-deadline'));
   const timeout = AbortSignal.timeout(deadline);
@@ -110,7 +113,7 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
   const ruleHash = hash(ruleTest), regressionHash = hash(regressionTest);
   const planHash = digest([pins.configSha256, pins.baselineSha, config.repository, config.sonarProjectKey, config.allowedPaths,
     config.publicContractPaths, input.base, baseline.treeDigest, manifest(baseline.files), oracleId, ruleHash, regressionHash,
-    policy, freshAfter, ports.origin]);
+    policy, freshAfter, ports.origin, ...(input.requiredRule === undefined ? [] : [input.requiredRule])]);
   const priorPlan = saved('plan');
   if (priorPlan && JSON.parse(priorPlan) !== planHash) invalid();
   if (!priorPlan) {
@@ -130,7 +133,8 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
     signal.throwIfAborted();
     if (discovery.provenance.origin !== ports.origin) return finish(verdict('blocked', true, 'discovery-provenance'));
     if (!priorScout) save('scout', discovery);
-    const finding = discovery.findings.find(f => config.allowedPaths.includes(f.path));
+    const finding = discovery.findings.find(f => config.allowedPaths.includes(f.path) &&
+      (input.requiredRule === undefined || f.rule === input.requiredRule));
     if (!finding) return finish(verdict('blocked', simulated, 'no-in-scope-issue'));
     const cached = saved('local');
     let local: LocalChecks;
@@ -145,6 +149,9 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
     headSha = local.headSha;
     const localVerdict = judge(local);
     if (localVerdict.reason !== 'exact-gate-unavailable') return finish(localVerdict);
+    if (!ports.github || !ports.sonar || policy === undefined || freshAfter === undefined) {
+      return finish(verdict('blocked', simulated, 'remote-brokers-unavailable', headSha));
+    }
     const marker = digest(['m2-draft-v1', pins.id, finding.id, headSha]);
     const request: DraftRequest = Object.freeze({ repository: config.repository, base: input.base, branch: `arima/m2-${marker}`,
       baselineSha: pins.baselineSha, headSha, marker, label: 'UNVERIFIED' });

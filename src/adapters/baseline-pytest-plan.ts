@@ -152,13 +152,22 @@ export interface BaselinePytestEvidence {
 
 /** Accept only a successful run from the trusted broker with complete, bounded capture. */
 export function validateBaselinePytestEvidence(evidence: BaselinePytestEvidence): boolean {
-  if (evidence?.exitCode !== 0 || evidence.timedOut !== false || evidence.aborted !== false || evidence.oom !== false ||
-      evidence.stdout?.truncated !== false || evidence.stderr?.truncated !== false) return false;
+  return evidence?.exitCode === 0 && readPytestCounts(evidence) !== undefined;
+}
+
+/** Exit 1 is evidence only when the trusted pytest wrapper observed test
+ * failures, with a matching Docker terminal state and complete output. */
+export function readPytestCounts(evidence: BaselinePytestEvidence) {
+  if ((evidence?.exitCode !== 0 && evidence?.exitCode !== 1) || evidence.timedOut !== false || evidence.aborted !== false ||
+      evidence.oom !== false || evidence.stdout?.truncated !== false || evidence.stderr?.truncated !== false) return;
   const { stdout: { text }, stderr } = evidence;
   if (typeof text !== 'string' || typeof stderr.text !== 'string' ||
-      Buffer.byteLength(text) > logLimit || Buffer.byteLength(stderr.text) > logLimit) return false;
+      Buffer.byteLength(text) > logLimit || Buffer.byteLength(stderr.text) > logLimit) return;
   const start = text.indexOf(prefix);
-  if (start === -1 || (start > 0 && text[start - 1] !== '\n') || start !== text.lastIndexOf(prefix)) return false;
+  if (start === -1 || (start > 0 && text[start - 1] !== '\n') || start !== text.lastIndexOf(prefix)) return;
   const result = marker.exec(text.slice(start));
-  return result !== null && result[1] !== '0' && result[2] === '0' && result[3] === '0' && result[5] === '0';
+  if (!result || Number(result[5]) !== evidence.exitCode || result[3] !== '0' ||
+      (evidence.exitCode === 0 ? result[1] === '0' || result[2] !== '0' : result[2] === '0')) return;
+  const [, passed, failed, errors, skipped] = result;
+  return { passed: Number(passed), failed: Number(failed), errors: Number(errors), skipped: Number(skipped) };
 }

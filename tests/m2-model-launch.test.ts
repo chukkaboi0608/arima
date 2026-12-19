@@ -28,7 +28,8 @@ const ok = child.status === 0;
 process.stdout.write(JSON.stringify({status:ok ? 'succeeded' : 'failed',
   subagentSession:{id:'subagent_session_12345678-1234-1234-1234-123456789abc'},
   result:{status:ok ? 'succeeded' : 'failed', exitCode:child.status, cancelled:false,timedOut:false,
-    stdoutTruncated:false,stderrTruncated:false,stdout:child.stdout,stderr:child.stderr}}));
+    stdout:child.stdout,stderr:child.stderr,
+    evidence:{stdoutBytes:Buffer.byteLength(child.stdout),stderrBytes:Buffer.byteLength(child.stderr)}}}));
 `;
 
 const tirionChild = String.raw`
@@ -113,7 +114,8 @@ if (resume) {
   });
   else assert.deepEqual(Object.keys(data).sort(), ['artifactIds','baselineSha','finding','oracleId']);
 }
-process.stdout.write(JSON.stringify({session_id:session,schema_version:1,provider_profile:'google',base_model:'gemini-3.5-flash-lite',
+process.stdout.write(JSON.stringify({session_id:session,schema_version:1,provider:'google',
+  configured_model:'gemini-3.5-flash-lite',effective_model:fs.existsSync(join(home,'model-route-canary'))?'unapproved':'gemini-3.5-flash-lite',
   exit_code:0,exit_classification:'success',outcome:{status:'completed'},sandbox_degraded:false,approval_bypass:false,
   final_text:resume ? JSON.stringify(payload) : 'analysis',permissions:{mode:'fail-on-ask',denied:0,auto_approved:0},
   tools:{calls:0,successes:0,errors:0,denials:0},
@@ -128,7 +130,8 @@ function fixture(t: TestContext) {
   mkdirSync(roleRoot, { mode: 0o700 });
   const omega = join(root, 'fake-omega.cjs'), tirion = join(root, 'fake-tirion.cjs');
   for (const [file, code] of [[omega, omegaChild], [tirion, tirionChild]]) {
-    writeFileSync(file, `#!${process.execPath}\n${code}`, { mode: 0o700 });
+    const shebang = file === omega ? '/usr/bin/env nonexistent-node' : process.execPath;
+    writeFileSync(file, `#!${shebang}\n${code}`, { mode: 0o700 });
   }
   // A required Sonar registration canary in the parent home must not be loaded.
   mkdirSync(join(roleRoot, 'config'), { mode: 0o700 });
@@ -207,6 +210,9 @@ test('the conditioned M2 launcher checks native auth and blocks an effective MCP
   await assert.rejects(models.investigate(investigation, async () => assert.fail('dispatched with MCP'), signal),
     { reason: 'model-auth-provisioning-unverified' });
   rmSync(join(modelAuthRoot, 'mcp-canary'));
+  writeFileSync(join(modelAuthRoot, 'model-route-canary'), '');
+  await assert.rejects(models.investigate(investigation, (_stage, dispatch) => dispatch(), signal), /Invalid M2 evidence/);
+  rmSync(join(modelAuthRoot, 'model-route-canary'));
   assert.equal((await models.investigate(investigation, (_stage, dispatch) => dispatch(), signal)).findingId, input.finding.id);
 });
 

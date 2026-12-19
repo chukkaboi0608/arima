@@ -29,3 +29,9 @@ export function isBaselineSha(value: unknown): value is BaselineSha {
 export function isBaselineTree(value: unknown): boolean {
   return Object.values(baselinePins).some(pin => pin.tree === value);
 }
+
+/** Docker ownership metadata also covers private M2 candidate manifests.
+ * Mission proof validation still requires the exact pinned baseline tree. */
+export function isStagedSourceTree(value: unknown): boolean {
+  return isBaselineTree(value) || (typeof value === 'string' && /^m2:[a-f0-9]{64}(?![\s\S])/.test(value));
+}

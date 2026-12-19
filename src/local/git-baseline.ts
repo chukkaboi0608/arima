@@ -77,13 +77,19 @@ function head(git: number): string | undefined {
 
 /** Check HEAD and the pinned commit object, not the index, worktree, tree contents, or tests. */
 export function verifyPinnedCommit(root: string, identity: CheckoutIdentity, sha: string): void {
+  readPinnedCommit(root, identity, sha);
+}
+
+/** Return the independently verified commit payload for an offline Git object store. */
+export function readPinnedCommit(root: string, identity: CheckoutIdentity, sha: string): Buffer {
   if (!SHA.test(sha)) reject();
-  withCheckout(root, identity, target => {
+  return withCheckout(root, identity, target => {
     const git = openBelow(target, '.git', constants.O_DIRECTORY);
     try {
       if (head(git) !== sha) reject();
-      verifyObject(git, sha);
+      const payload = verifyObject(git, sha);
       if (head(git) !== sha || readlinkSync(fdPath(git)) !== `${root}/.git`) reject();
+      return payload;
     } finally { closeSync(git); }
   });
 }
@@ -139,11 +145,11 @@ function withGitScratch<T>(use: (fd: number, cwd: string, check: () => void) => 
 
 // Use a private Git dir with only descriptor links to bounded object files. Git never
 // discovers the checkout or sees its config, alternates, replacements, hooks or remotes.
-function verifyObject(git: number, sha: string): void {
-  withGitScratch((scratch, cwd, check) => readObject(git, sha, scratch, cwd, check));
+function verifyObject(git: number, sha: string): Buffer {
+  return withGitScratch((scratch, cwd, check) => readObject(git, sha, scratch, cwd, check));
 }
 
-function readObject(git: number, sha: string, scratch: number, cwd: string, check: () => void): void {
+function readObject(git: number, sha: string, scratch: number, cwd: string, check: () => void): Buffer {
   const dir = fdPath(scratch);
   const fds: number[] = [];
   let remaining = 256 * MiB;
@@ -204,6 +210,7 @@ function readObject(git: number, sha: string, scratch: number, cwd: string, chec
     const oid = run(['hash-object', '-t', 'commit', '--stdin'], payload);
     if (!oid.equals(Buffer.from(`${sha}\n`)) || !isBaselineSha(sha) ||
         createHash('sha256').update(payload).digest('hex') !== baselinePins[sha].commitPayloadSha256) reject();
+    return payload;
   } finally {
     for (const fd of fds) closeSync(fd);
   }

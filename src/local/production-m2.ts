@@ -10,15 +10,18 @@ import { verdict, type Verdict } from '../m2/judge.js';
 import { publicSonarRevisionReader, scoutIssuesFromReceipt } from '../m2/sonar-scout.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 import { M2RoleAuthUnavailable, requireM2ModelAuth, type M2ModelInstallation } from './production-m2-models.js';
+import { prepareLocalM2 } from './production-m2-local.js';
+import { staticRulePath } from './m2-static-s8520.js';
 import { withProductionTirion } from './production-tirion.js';
 
 export interface M2ScoutInstallation {
   readonly ledgerPath: string;
   readonly missionId: string;
   readonly tirion: M2ModelInstallation;
+  readonly local?: Readonly<{ workspace: string; scratch: string }>;
 }
 
-/** Trusted local brokers only; the CLI does not construct these yet. */
+/** Trusted local brokers. Remote effects require separately approved ports. */
 export interface M2ProductionContinuation {
   readonly plan: Omit<M2Plan, 'config' | 'pins'>;
   readonly ports: Pick<M2Ports, 'run' | 'seal' | 'github' | 'sonar'>;
@@ -27,6 +30,7 @@ export interface M2ProductionContinuation {
 type RevisionReader = ReturnType<typeof publicSonarRevisionReader>;
 type ScoutAdmission = Readonly<{
   schemaVersion: 1; missionId: string; configSha256: string; baselineSha: string;
+  componentPath?: string;
   before: Awaited<ReturnType<RevisionReader['snapshot']>>;
   after: Awaited<ReturnType<RevisionReader['snapshot']>>;
   mcp: { tool: string; receiptSha256: string; runId: string; sessionId: string };
@@ -50,12 +54,21 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
   }
 
   const { ledgerPath, missionId, tirion } = scout;
+  const local = scout.local;
   if (within(ledgerPath, config.targetRoot) || within(tirion.roleRoot, config.targetRoot) ||
       within(config.targetRoot, tirion.roleRoot) || within(ledgerPath, tirion.roleRoot) ||
       within(tirion.omega, config.targetRoot) || within(tirion.tirion, config.targetRoot)) {
     throw new Error('Scout installation overlaps protected mission paths.');
   }
+  if (local && [config.targetRoot, ledgerPath, configPath, approvalPath, tirion.roleRoot, tirion.omega, tirion.tirion,
+    ...(tirion.modelAuthRoot ? [tirion.modelAuthRoot] : [])].some(path => within(local.scratch, path) || within(path, local.scratch))) {
+    throw new Error('M2 local scratch overlaps protected mission paths.');
+  }
   const { baselineSha, deadlineUtc, sonarProjectKey: projectKey } = config;
+  const componentPath = local ? staticRulePath : undefined;
+  if (componentPath !== undefined && (config.allowedPaths.length !== 1 || config.allowedPaths[0] !== componentPath)) {
+    return verdict('blocked', false, 'static-rule-scope-not-approved');
+  }
   const pins = { id: missionId, configSha256: identity.configSha256, baselineSha, deadlineUtc };
   const release = acquireBaselineBrokerLease(ledgerPath);
   return withBaselineCleanup(async () => {
@@ -76,18 +89,24 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         }
         try {
           requireM2ModelAuth(tirion, identity.inference.providerProfile, [config.targetRoot, ledgerPath,
-            configPath, approvalPath, ...(continuation ? [continuation.plan.scratch] : [])]);
+            configPath, approvalPath, ...(continuation ? [continuation.plan.scratch] : []),
+            ...(local ? [local.workspace, local.scratch] : [])]);
         } catch (error) {
           if (error instanceof M2RoleAuthUnavailable) return verdict('blocked', false, error.reason);
           throw error;
         }
-        if (!continuation) return verdict('blocked', false, 'downstream-production-unavailable');
+        let next = continuation;
+        if (!next && local) {
+          try { next = prepareLocalM2({ ...local, config, checkout, store, missionId }); }
+          catch { return verdict('blocked', false, 'local-verification-setup-invalid'); }
+        }
+        if (!next) return verdict('blocked', false, 'downstream-production-unavailable');
         const { after, mcp, task, findings } = evidence;
         const scoutWire = JSON.stringify({ schemaVersion: 1, origin: 'live', project: projectKey, revision: after.revision,
           tool: mcp.tool, analysisId: after.analysisId, taskId: task.taskId, receiptSha256: mcp.receiptSha256,
           issues: findings.map(({ id: _id, ...issue }) => issue) });
-        return coordinateM2UnderLease(store, { ...continuation.plan, config, pins }, {
-          ...continuation.ports, origin: 'live', tirion, scout: async () => scoutWire,
+        return coordinateM2UnderLease(store, { ...next.plan, config, pins }, {
+          ...next.ports, origin: 'live', tirion, scout: async () => scoutWire,
         }, signal);
       }
       // An admitted receipt is immutable. Do not respend the Scout inference
@@ -95,7 +114,8 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
       for (let cursor = 0, pageCount = 0; ; pageCount++) {
         if (pageCount === 10) throw new Error('M2 Scout history limit reached.');
         const page = store.listEvents(missionId, cursor);
-        const admitted = page.find(event => event.kind === 'm2.scout-admitted');
+        const admitted = page.find(event => event.kind === 'm2.scout-admitted' && event.payload &&
+          JSON.parse(event.payload).componentPath === componentPath);
         if (admitted) {
           const { evidenceSha256, verdict: _previous, ...evidence } = JSON.parse(admitted.payload!) as ScoutAdmission & {
             evidenceSha256: string; verdict: Verdict;
@@ -112,7 +132,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         if (page.length < 100) break;
         cursor = page[page.length - 1].seq;
       }
-      const authorized = { operation, mode: 'ask', projectKey, deadlineUtc } as const;
+      const authorized = { operation, mode: 'ask', projectKey, deadlineUtc, componentPath } as const;
       const reader = publicSonarRevisionReader(projectKey, deadlineUtc, send);
       type Snapshot = Awaited<ReturnType<typeof reader.snapshot>>;
       const window: { before?: Snapshot; after?: Snapshot } = {};
@@ -127,7 +147,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
           save('scout-before', before); // Durable before supervised dispatch.
           reason = 'scout-mcp-unavailable';
           return runProductionSonar(store, configPath, approvalPath, { role: 'sonar', operation, mode: 'ask',
-            missionId, attemptId: 'm2-scout-v1', schemaPath }, async invocation => {
+            missionId, attemptId: componentPath === undefined ? 'm2-scout-v1' : 'm2-file-scout-v1', schemaPath, componentPath }, async invocation => {
             const capture = await launch(invocation);
             if (invocation.stage === 'investigation') {
               // Bracket the tool-bearing turn, not the optional tool-free schema resume.
@@ -151,12 +171,12 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         reason = 'scout-task-read-invalid';
         const task = await reader.task(after.analysisId, signal);
         reason = 'scout-issue-content-invalid';
-        const issues = scoutIssuesFromReceipt(receipt, projectKey);
+        const issues = scoutIssuesFromReceipt(receipt, projectKey, componentPath);
         reason = 'scout-mission-changed';
         signal?.throwIfAborted();
         assertM1WorkerMission(store, pins);
         evidence = { schemaVersion: 1, missionId, configSha256: pins.configSha256,
-          baselineSha, before, after, mcp, task, ...issues };
+          baselineSha, ...(componentPath === undefined ? {} : { componentPath }), before, after, mcp, task, ...issues };
         reason = 'scout-evidence-not-persisted';
         save('scout-admitted', { ...evidence, evidenceSha256: digest(evidence),
           verdict: verdict('blocked', false, 'downstream-production-unavailable') });

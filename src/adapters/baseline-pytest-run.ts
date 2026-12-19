@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
-import { isBaselineTree } from '../contracts/baseline-pins.js';
+import { isBaselineTree, isStagedSourceTree } from '../contracts/baseline-pins.js';
 import { execBaselineDocker, type BaselineDockerExecResult } from './baseline-docker-exec.js';
 import { baselineLifetime, type BaselineJournalBinding } from './baseline-lifetime.js';
-import { buildBaselinePytestPlan, validateBaselinePytestEvidence } from './baseline-pytest-plan.js';
+import { buildBaselinePytestPlan, readPytestCounts } from './baseline-pytest-plan.js';
 
 const idPattern = /^[a-f0-9]{64}(?![\s\S])/;
 const provenance = ['base-image', 'source-tree', 'source-archive', 'wheel-manifest', 'wheel-archive'] as const;
@@ -46,7 +46,17 @@ export function validateBaselinePytestTimeoutCap(timeoutCapMs?: number): void {
 }
 
 /** Trusted broker only: use the derived ID and provenance from the approved stage, never worker input. */
-export async function runBaselinePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal?: AbortSignal,
+export function runBaselinePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal?: AbortSignal,
+  pytestTimeoutCapMs?: number, binding?: BaselineJournalBinding) {
+  return runStagedPytest(imageId, stageLabels, false, signal, pytestTimeoutCapMs, binding);
+}
+
+export function runCandidatePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal: AbortSignal,
+  binding: BaselineJournalBinding) {
+  return runStagedPytest(imageId, stageLabels, true, signal, undefined, binding);
+}
+
+async function runStagedPytest(imageId: string, stageLabels: BaselinePytestStageLabels, candidate: boolean, signal?: AbortSignal,
   pytestTimeoutCapMs?: number, binding?: BaselineJournalBinding) {
   validateBaselinePytestTimeoutCap(pytestTimeoutCapMs);
   signal?.throwIfAborted();
@@ -55,7 +65,8 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
   const labels = provenance.map(key => {
     const label = `arima.baseline.${key}` as const;
     const value = stageLabels[label];
-    const valid = key === 'source-tree' ? isBaselineTree(value) : key === 'base-image'
+    const valid = key === 'source-tree' ? (candidate ? !isBaselineTree(value) && isStagedSourceTree(value) : isBaselineTree(value))
+      : key === 'base-image'
       ? typeof value === 'string' && value.startsWith('sha256:') && fullId(value.slice(7))
       : fullId(value);
     if (!Object.hasOwn(stageLabels, label) || !valid) {
@@ -87,11 +98,11 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
     }
     return value.Id;
   }
-  function state(value: Record<string, unknown>, status: 'created' | 'exited') {
+  function state(value: Record<string, unknown>, status: 'created' | 'exited', exitCode = 0) {
     owned(value);
     const s = record(value.State);
     if (s?.Status !== status || s.Running !== false || s.Paused !== false || s.Restarting !== false ||
-        s.Dead !== false || s.ExitCode !== 0 || s.OOMKilled !== false || s.Error !== '') {
+        s.Dead !== false || s.ExitCode !== exitCode || s.OOMKilled !== false || s.Error !== '') {
       throw new Error(`Baseline pytest: expected clean ${status} state.`);
     }
   }
@@ -124,15 +135,16 @@ export async function runBaselinePytest(imageId: string, stageLabels: BaselinePy
     }
     const run = await execBaselineDocker('start', ['-a', '-i', containerId], { timeoutMs: attachTimeoutMs, signal,
       stdin: Buffer.from(plan.stdin), stdoutLimitBytes: plan.logLimit, stderrLimitBytes: plan.logLimit });
-    requireOk(run, 'start');
-    state(await inspect('container', containerId, signal), 'exited');
+    const testFailure = candidate && run.exitCode === 1 && run.exitSignal === null && !run.error && !run.timedOut && !run.aborted;
+    if (!testFailure) requireOk(run, 'start');
+    const exitCode = testFailure ? 1 : 0;
+    state(await inspect('container', containerId, signal), 'exited', exitCode);
     const capture = ({ bytes, truncated }: typeof run.stdout) => ({ text: bytes.toString('utf8'), truncated });
     const stdout = capture(run.stdout);
-    if (!validateBaselinePytestEvidence({ exitCode: 0, oom: false, timedOut: run.timedOut, aborted: run.aborted,
-      stdout, stderr: capture(run.stderr) })) throw new Error('Baseline pytest: invalid test evidence.');
-    const { passed, failed, errors, skipped } = JSON.parse(stdout.text.slice(stdout.text.lastIndexOf('ARIMA_BASELINE_PYTEST_V1 ') + 'ARIMA_BASELINE_PYTEST_V1 '.length)) as
-      Record<'passed' | 'failed' | 'errors' | 'skipped', number>;
-    return { passed, failed, errors, skipped, containerId, imageId };
+    const counts = readPytestCounts({ exitCode, oom: false, timedOut: run.timedOut, aborted: run.aborted,
+      stdout, stderr: capture(run.stderr) });
+    if (!counts) throw new Error('Baseline pytest: invalid test evidence.');
+    return { ...counts, containerId, imageId };
   }, () => lifetime.cleanup(verifiedId), 'Baseline pytest: run and cleanup failed.');
   signal?.throwIfAborted();
   return result;

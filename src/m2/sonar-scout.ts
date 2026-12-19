@@ -100,7 +100,7 @@ export function publicSonarRevisionReader(project: string, deadlineUtc: string, 
   };
 }
 
-export function scoutIssuesFromReceipt(receipt: SonarReceipt, project: string) {
+export function scoutIssuesFromReceipt(receipt: SonarReceipt, project: string, componentPath?: string) {
   const text = validatedSonarSearchText(receipt);
   if (Buffer.byteLength(text, 'utf8') > limit) invalid();
   const payload = readSonarWireObject(text);
@@ -111,6 +111,7 @@ export function scoutIssuesFromReceipt(receipt: SonarReceipt, project: string) {
   const rows = (issues as unknown[]).map(row => {
     const { key, rule, severity, component, line, project: issueProject, branch, pullRequest } = object(row);
     if (issueProject !== project || typeof component !== 'string' || !component.startsWith(prefix) ||
+        (componentPath !== undefined && component !== `${prefix}${componentPath}`) ||
         branch !== undefined || pullRequest !== undefined) invalid();
     return { key, rule, severity, line, path: component.slice(prefix.length) };
   });

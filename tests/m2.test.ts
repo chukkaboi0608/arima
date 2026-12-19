@@ -25,7 +25,7 @@ const observation = { schemaVersion: 1, origin, tool: sonarTools.search_sonar_is
   analysisId: 'simulated-discovery', taskId: 'simulated-discovery-task', receiptSha256: hash('simulated-scout'), issues: [issue, issue] };
 
 function fixture(t: TestContext, options: { lost?: boolean; tamper?: boolean; gate?: string; stale?: boolean;
-  remains?: boolean; regression?: boolean } = {}) {
+  remains?: boolean; regression?: boolean; localOnly?: boolean } = {}) {
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'm2-simulated-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const ledger = join(scratch, 'ledger.sqlite');
@@ -90,8 +90,22 @@ function fixture(t: TestContext, options: { lost?: boolean; tamper?: boolean; ga
         result: query.revision === baselineSha || options.remains ? 'present' : 'absent', artifactId: hash(query.revision) }),
     },
   };
-  return { run: () => runM2Cli([], { ledger, plan, ports }), ledger, pins, plan, config: plan.config, counts: () => [created, authored] };
+  const { github: _github, sonar: _sonar, ...localPorts } = ports;
+  return { run: () => runM2Cli([], { ledger, plan, ports: options.localOnly ? localPorts : ports }),
+    ledger, pins, plan, config: plan.config, counts: () => [created, authored] };
 }
+
+test('a local-only M2 candidate keeps its verified local checks and stays blocked for publication evidence', async t => {
+  const f = fixture(t, { localOnly: true });
+  const expected = { decision: 'blocked', simulated: true, reason: 'remote-brokers-unavailable', headSha };
+  assert.deepEqual(await f.run(), expected);
+  assert.deepEqual(await f.run(), expected);
+  assert.deepEqual(f.counts(), [0, 1]);
+  const store = new LedgerStore(f.ledger);
+  try {
+    assert.equal(store.listEvents(f.pins.id).filter(event => event.kind === 'm2.local').length, 1);
+  } finally { store.close(); }
+});
 
 for (const dataClassification of ['private', 'public'] as const) {
   test(`coordinator routes ${dataClassification} Google to a block without model or candidate effects`,

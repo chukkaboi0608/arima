@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
-  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build');
+  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build');
 } else if (args.length === 1 && args[0] === '--version') {
   try {
     const manifest = new URL('../../../package.json', import.meta.url);
@@ -34,8 +34,9 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
 } else if (args[0] === 'run-m2') {
   try {
     const { runM2Cli } = await import('./run-m2.js');
-    console.log(JSON.stringify(await runM2Cli(args.slice(1))));
-    process.exitCode = 1;
+    const result = await runM2Cli(args.slice(1));
+    console.log(JSON.stringify(result));
+    process.exitCode = result.decision === 'verified' ? 0 : 1;
   } catch {
     console.error('M2 preflight or execution failed.');
     process.exitCode = 1;

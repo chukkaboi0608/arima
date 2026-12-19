@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { baselinePins, upstreamBaselineSha, type BaselineSha } from '../contracts/baseline-pins.js';
 import { captureBaselineWheels } from '../local/baseline-wheels.js';
 import { buildInstallBootstrapArchive, buildSnapshotArchive, buildWheelArchive } from '../local/snapshot-archive.js';
-import { captureApprovedSnapshot } from '../local/snapshot-baseline.js';
+import { captureApprovedSnapshot, type CapturedSnapshot } from '../local/snapshot-baseline.js';
 import {
   execBaselineDocker, type BaselineDockerCommand, type BaselineDockerExecOptions,
   type BaselineDockerExecResult,
@@ -102,13 +102,27 @@ function installerState(container: InspectObject | undefined, containerId: strin
 export async function buildBaselineImage(workspace: string, signal?: AbortSignal,
   binding?: BaselineJournalBinding, sha: BaselineSha = upstreamBaselineSha): Promise<BaselineImage> {
   signal?.throwIfAborted();
-  const wheels = captureBaselineWheels(workspace);
-  const wheelArchive = buildWheelArchive(wheels);
   const source = captureApprovedSnapshot(workspace, sha);
   const sourceArchive = buildSnapshotArchive(source);
   if (sourceArchive.sha256 !== baselinePins[sha].archiveSha256) reject('source archive digest mismatch');
+  return stageTestImage(workspace, source.treeDigest, sourceArchive, signal, binding);
+}
+
+/** Takes a frozen candidate whose manifest was independently checked by the
+ * caller. Candidate data is copied only after the offline installer has stopped. */
+export async function buildCandidateTestImage(workspace: string, source: CapturedSnapshot, signal: AbortSignal,
+  binding: BaselineJournalBinding): Promise<BaselineImage> {
+  signal.throwIfAborted();
+  if (!/^[a-f0-9]{64}(?![\s\S])/.test(source.treeDigest)) reject('candidate manifest digest is invalid');
+  return stageTestImage(workspace, `m2:${source.treeDigest}`, buildSnapshotArchive(source), signal, binding);
+}
+
+async function stageTestImage(workspace: string, sourceTreeDigest: string, sourceArchive: ReturnType<typeof buildSnapshotArchive>,
+  signal?: AbortSignal, binding?: BaselineJournalBinding): Promise<BaselineImage> {
+  const wheels = captureBaselineWheels(workspace);
+  const wheelArchive = buildWheelArchive(wheels);
   const digests = {
-    sourceTreeDigest: source.treeDigest, sourceArchiveSha256: sourceArchive.sha256,
+    sourceTreeDigest, sourceArchiveSha256: sourceArchive.sha256,
     wheelManifestDigest: wheels.manifestDigest, wheelArchiveSha256: wheelArchive.sha256,
   };
   signal?.throwIfAborted();

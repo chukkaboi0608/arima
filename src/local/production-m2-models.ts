@@ -9,7 +9,8 @@ import { checkedChallenge, type ChallengeInput } from '../m2/judge.js';
 import type { M2Role, RunStage, StageReceipt } from '../m2/stage-journal.js';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
 import type { TirionInstallation } from './production-tirion.js';
-import { readTirionCapture, runTirionChild } from './tirion-process.js';
+import { staticRuleContract, staticRulePath } from './m2-static-s8520.js';
+import { completeOmegaStdout, readTirionCapture, runOmegaChild, runTirionChild } from './tirion-process.js';
 
 const sessionId = /^sess_[a-f0-9]{16}(?![\s\S])/u;
 const outerId = /^subagent_session_[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}(?![\s\S])/iu;
@@ -26,13 +27,14 @@ const stdinBroker = `const fs=require('node:fs');const {spawn}=require('node:chi
 
 function capture(raw: string, profile: string, model: string, resumed?: string): StageReceipt {
   const outer = readSonarWireObject(raw), result = obj(outer.result);
+  const stdout = completeOmegaStdout(result);
   if (outer.status !== 'succeeded' || !matches(obj(outer.subagentSession).id, outerId) || result.status !== 'succeeded' ||
       result.exitCode !== 0 || result.cancelled !== false || result.timedOut !== false ||
-      result.stdoutTruncated !== false || result.stderrTruncated !== false || typeof result.stdout !== 'string') invalid();
-  const r = readSonarWireObject(result.stdout), restrictions = obj(r.effective_restrictions);
+      !stdout) invalid();
+  const r = readSonarWireObject(stdout), restrictions = obj(r.effective_restrictions);
   const permissions = obj(r.permissions), tools = obj(r.tools);
   if (!matches(r.session_id, sessionId) || (resumed !== undefined && r.session_id !== resumed) ||
-      r.schema_version !== 1 || r.provider_profile !== profile || r.base_model !== model ||
+      r.schema_version !== 1 || r.provider !== profile || r.configured_model !== model || r.effective_model !== model ||
       r.exit_code !== 0 || r.exit_classification !== 'success' || obj(r.outcome).status !== 'completed' ||
       r.sandbox_degraded !== false || r.approval_bypass !== false || Object.hasOwn(r, 'mcp_degraded') ||
       permissions.mode !== 'fail-on-ask' || permissions.denied !== 0 || permissions.auto_approved !== 0 ||
@@ -224,7 +226,7 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
             '--no-subagents', '--no-memory-auto-save', ...(session ? [] : ['--deny-tool', '*']), ...args,
             '--session-storage-dir', sessions, '--timeout', String(Math.max(1, Math.floor(timeout / 1000) - 2)),
             '--format', 'result-json', '--prompt', '-'];
-          const outer = await runTirionChild(omega, ['subagent', 'run', '--store', join(scope, `${name}.omega`),
+          const outer = await runOmegaChild(omega, ['subagent', 'run', '--store', join(scope, `${name}.omega`),
             '--command', process.execPath, ...argv.map(arg => `--arg=${arg}`),
             ...Object.keys(env).flatMap(key => ['--pass-env', key]), '--task', 'Execute isolated M2 turn.',
             '--cwd', cwd, '--timeout-ms', String(timeout - 25), '--json'],
@@ -244,7 +246,7 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
       const { finding, baselineSha, oracleId, artifactIds } = input;
       const r = await turn('investigation', { finding, baselineSha, oracleId, artifactIds },
         'Assess the static finding and return the bound investigation JSON.', schema({
-        schemaVersion: { type: 'integer', const: 1 }, findingId: string, baselineSha: string, oracleId: string,
+          schemaVersion: { type: 'integer', enum: [1] }, findingId: string, baselineSha: string, oracleId: string,
         hypothesis: { ...string, enum: ['rule-violation-at-location'] }, artifactIds: { type: 'array', items: string },
       }), run, signal);
       return investigation(r.text, { ...input, findingId: input.finding.id });
@@ -252,8 +254,11 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
     async blue(input: Readonly<{ finding: Finding; baselineSha: string; oracleId: string; testHash: string; source: string }>,
       run: RunStage, signal: AbortSignal) {
       const { finding, baselineSha, oracleId, testHash, source } = input;
+      const instruction = finding.rule === 'python:S8520' && finding.path === staticRulePath
+        ? `Return the complete minimally repaired source text for this file only. ${staticRuleContract} Use a generator and add only the import needed.`
+        : 'Return the complete minimally repaired source text for this file only.';
       const r = await turn('blue', { finding, baselineSha, oracleId, testHash, source },
-        'Return the complete minimally repaired source text for this file only.',
+        instruction,
         schema({ path: string, source: string }), run, signal);
       const replace = exact(readSonarWireObject(r.text), 'path', 'source');
       if (replace.path !== input.finding.path || typeof replace.source !== 'string' || !replace.source ||
