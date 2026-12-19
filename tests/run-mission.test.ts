@@ -687,3 +687,19 @@ test('confirmed findings enter behavioural repair after exploration and before M
     assert.equal(stagesWhenM2Started.filter(k => k === 'm3.repair-deferred' || k === 'm3.repair-verdict').length, verified.size);
   }
 });
+
+test('an upstream mission refuses a seeded-benchmark property approval', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  g.__arimaRunMissionM2 = async () => verdict('blocked', true, 'synthetic-config-not-dispatched');
+  const f = fixture(t, 'run-mission-property-approval-benchmark');
+  g.__arimaRunMissionBaseline = async () => { await baseline(f.ledger, f.pins); return { missionId: f.pins.id, state: 'BASELINED' }; };
+  const path = join(f.dirs.operator, 'property-approval.json');
+  writeFileSync(path, JSON.stringify({ schemaVersion: 3, baselineSha, catalogueSha256: catalogueDigest(), approvedBy: 'operator',
+    approvedUtc: '2026-12-19T20:00:00Z', approvedProperties: [{ id: 'P-N1-first-match-wins',
+      definitionSha256: propertyDefinitionDigest(findProperty('P-N1-first-match-wins')!) }],
+    target: { kind: 'seeded-benchmark', benchmarkId: 'sd-001', derivedFromSha: baselineSha, treeSha256: 'd'.repeat(64),
+      seedSha256: 'e'.repeat(64) } }), { mode: 0o600 });
+  await assert.rejects(runMissionCli([...f.args, '--explore-seed', '3', '--property-approval', path]), /does not bind this target/u);
+  assert.equal(events(f.ledger, f.pins.id).some(e => e.kind === 'm3.exploration-planned' || e.kind === 'mission.property-approval'), false);
+});

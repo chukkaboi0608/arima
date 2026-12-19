@@ -22,7 +22,8 @@ const entry = (id: string, digest = propertyDefinitionDigest(findProperty(id)!))
 
 test('approved definitions establish authoritative oracle invariants', () => {
   const sha = 'a'.repeat(64);
-  const oracles = approvedPropertyOracles(approvalFor([entry('P-I1-unconditional-enters-dest'), entry('P-N1-first-match-wins')]), sha);
+  const oracles = approvedPropertyOracles(approvalFor([entry('P-I1-unconditional-enters-dest'), entry('P-N1-first-match-wins')]), sha,
+    { kind: 'upstream' });
   assert.deepEqual(oracles.map(oracle => oracle.id), ['inv-unconditional-trigger-enters-dest', 'inv-first-match-wins']);
   assert.ok(oracles.every(oracle => isAuthoritativeOracle(oracle, PROPERTY_BASELINE_SHA) && oracle.rationale.includes(sha)));
 });
@@ -36,7 +37,10 @@ test('invalid approval bindings fail closed', () => {
     approvalFor([entry('M3-model-isolation-shared-machine')]),
     approvalFor([entry('P-I1-unconditional-enters-dest')], { baselineSha: 'b'.repeat(40) }),
   ];
-  for (const approval of cases) assert.throws(() => approvedPropertyOracles(approval, 'a'.repeat(64)), /Property approval does not bind the current catalogue/u);
+  for (const approval of cases) {
+    assert.throws(() => approvedPropertyOracles(approval, 'a'.repeat(64), { kind: 'upstream' }),
+      /Property approval does not bind the current catalogue/u);
+  }
 });
 
 
@@ -50,7 +54,7 @@ function exploration(fault: 'wrong-destination' | undefined) {
     deadlineUtc: new Date(Date.now() + 6 * 3_600_000).toISOString() });
   store.appendEvent(id, store.getMission(id)!.seq, 'test.baselined', '{}', { state: 'BASELINED', checkpoint: null });
   const approval = approvalFor([entry('P-I1-unconditional-enters-dest')]);
-  const oracles = approvedPropertyOracles(approval, 'c'.repeat(64));
+  const oracles = approvedPropertyOracles(approval, 'c'.repeat(64), { kind: 'upstream' });
   const source = (withApproval = true) => explorationSource({ store, missionId: id, baselineSha: scannerBaselineSha,
     origin: 'simulated', planner: { propertyIds: ['P-I1-unconditional-enters-dest'], seed: 1, exhaustAfter: 200 },
     approval: withApproval ? approval : null, oracles: withApproval ? oracles : [], evidenceMode: 'fixture',
@@ -136,4 +140,31 @@ test('every persisted adjudication of an approved property is re-derived, so a f
       } finally { g.close(); }
     }
   } finally { f.close(); }
+});
+
+test('an approval authorizes exactly one target: upstream and seeded-benchmark approvals are not interchangeable', () => {
+  const seeded = { kind: 'seeded-benchmark', benchmarkId: 'sd-001', derivedFromSha: PROPERTY_BASELINE_SHA,
+    treeSha256: 'd'.repeat(64), seedSha256: 'e'.repeat(64) } as const;
+  const target = { kind: 'seeded-benchmark', benchmarkId: 'sd-001', treeSha256: 'd'.repeat(64), seedSha256: 'e'.repeat(64) } as const;
+  const benchmark = approvalFor([entry('P-N1-first-match-wins')], { schemaVersion: 3, target: seeded });
+  const upstream = approvalFor([entry('P-N1-first-match-wins')]);
+  // Each authorizes only its own target.
+  assert.match(approvedPropertyOracles(benchmark, 'a'.repeat(64), target)[0]!.rationale, /SEEDED BENCHMARK sd-001 tree d{64} only/u);
+  assert.equal(approvedPropertyOracles(upstream, 'a'.repeat(64), { kind: 'upstream' }).length, 1);
+  assert.throws(() => approvedPropertyOracles(benchmark, 'a'.repeat(64), { kind: 'upstream' }), /does not bind this target/u);
+  assert.throws(() => approvedPropertyOracles(upstream, 'a'.repeat(64), target), /does not bind this target/u);
+  for (const other of [{ ...target, treeSha256: 'f'.repeat(64) }, { ...target, seedSha256: 'f'.repeat(64) },
+    { ...target, benchmarkId: 'sd-002' }]) {
+    assert.throws(() => approvedPropertyOracles(benchmark, 'a'.repeat(64), other), /does not bind this target/u);
+  }
+  // Malformed bindings are refused at parse time.
+  for (const overrides of [
+    { schemaVersion: 3, target: { ...seeded, derivedFromSha: 'b'.repeat(40) } },
+    { schemaVersion: 3, target: { ...seeded, kind: 'upstream' } },
+    { schemaVersion: 3, target: { ...seeded, treeSha256: 'not-a-digest' } },
+    { schemaVersion: 3 },
+    { schemaVersion: 2, target: seeded },
+  ]) {
+    assert.throws(() => approvalFor([entry('P-N1-first-match-wins')], overrides), /Invalid property approval/u);
+  }
 });

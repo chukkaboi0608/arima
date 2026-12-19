@@ -264,7 +264,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       const loaded = loadPropertyApproval(approvalPathForProperties, dirname(approvalPath));
       propertyApproval = loaded.approval;
       propertyApprovalFileSha256 = loaded.fileSha256;
-      propertyOracles = approvedPropertyOracles(loaded.approval, loaded.fileSha256);
+      // run-mission only investigates the pinned upstream target: a seeded-benchmark approval is refused here.
+      propertyOracles = approvedPropertyOracles(loaded.approval, loaded.fileSha256, { kind: 'upstream' });
       if (loaded.approval.baselineSha !== pinnedSha) throw new Error('Property approval is not pinned to the mission baseline.');
     }
     const priorPropertyApproval = [...eventsOfKinds(store, missionId, ['mission.property-approval'])];
@@ -395,7 +396,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       if (priorPropertyApproval.length === 0 && propertyApproval !== null) {
         const current = store.getMission(missionId)!;
         store.appendEvent(missionId, current.seq, 'mission.property-approval', JSON.stringify({ fileSha256: propertyApprovalFileSha256,
-          catalogueSha256: catalogueDigest(), approved: [...propertyApproval.approved.entries()], origin }),
+          catalogueSha256: catalogueDigest(), approved: [...propertyApproval.approved.entries()], target: propertyApproval.target,
+          origin }),
         { state: current.state, checkpoint: current.checkpoint });
       }
       const m = store.getMission(missionId)!;

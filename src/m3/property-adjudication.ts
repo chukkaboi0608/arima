@@ -6,16 +6,38 @@ import { exact, matches, sha } from '../m2/contracts.js';
 import { deriveExpectedObservations, findProperty, propertyDefinitionDigest, catalogueDigest } from './property-oracle.js';
 import type { InstanceCheck, PropertyInstance } from './property-generator.js';
 
+/** What an approval authorizes properties FOR. Schema 2 approvals authorize only the pinned upstream target. Schema 3
+ * approvals authorize only one seeded benchmark target: an immutable tree derived from the pinned baseline by a recorded seed. */
+export type ApprovalTarget =
+  | Readonly<{ kind: 'upstream' }>
+  | Readonly<{ kind: 'seeded-benchmark'; benchmarkId: string; treeSha256: string; seedSha256: string }>;
+export function sameApprovalTarget(a: ApprovalTarget, b: ApprovalTarget): boolean {
+  if (a.kind === 'upstream' || b.kind === 'upstream') return a.kind === b.kind;
+  return a.benchmarkId === b.benchmarkId && a.treeSha256 === b.treeSha256 && a.seedSha256 === b.seedSha256;
+}
 export interface PropertyApproval {
   readonly baselineSha: string;
   readonly catalogueSha256: string;
   readonly approved: ReadonlyMap<string, string>;
+  readonly target: ApprovalTarget;
 }
 
 export function parsePropertyApproval(raw: string): PropertyApproval {
   try {
-    const data = exact(JSON.parse(raw) as unknown, 'schemaVersion', 'baselineSha', 'catalogueSha256', 'approvedBy', 'approvedUtc', 'approvedProperties');
-    if (data.schemaVersion !== 2 || data.approvedBy !== 'operator' || !matches(data.baselineSha, sha) ||
+    const parsed = JSON.parse(raw) as unknown;
+    const version = parsed !== null && typeof parsed === 'object' ? (parsed as { schemaVersion?: unknown }).schemaVersion : undefined;
+    const base = ['schemaVersion', 'baselineSha', 'catalogueSha256', 'approvedBy', 'approvedUtc', 'approvedProperties'] as const;
+    const data = version === 3 ? exact(parsed, ...base, 'target') : exact(parsed, ...base);
+    let target: ApprovalTarget = Object.freeze({ kind: 'upstream' });
+    if (version === 3) {
+      const t = exact((data as Record<string, unknown>).target, 'kind', 'benchmarkId', 'derivedFromSha', 'treeSha256', 'seedSha256');
+      if (t.kind !== 'seeded-benchmark' || !matches(t.benchmarkId, /^[a-z0-9][a-z0-9-]{0,31}$/u) || t.derivedFromSha !== data.baselineSha ||
+          typeof t.treeSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(t.treeSha256) ||
+          typeof t.seedSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(t.seedSha256)) throw new Error('invalid');
+      target = Object.freeze({ kind: 'seeded-benchmark', benchmarkId: t.benchmarkId as string, treeSha256: t.treeSha256,
+        seedSha256: t.seedSha256 });
+    } else if (version !== 2) throw new Error('invalid');
+    if (data.approvedBy !== 'operator' || !matches(data.baselineSha, sha) ||
         typeof data.catalogueSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(data.catalogueSha256) ||
         typeof data.approvedUtc !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(data.approvedUtc) ||
         !Array.isArray(data.approvedProperties) || data.approvedProperties.length < 1 || data.approvedProperties.length > 64) {
@@ -28,7 +50,7 @@ export function parsePropertyApproval(raw: string): PropertyApproval {
       if (!matches(entry.id, idPattern) || typeof entry.definitionSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(entry.definitionSha256) || approved.has(entry.id)) throw new Error('invalid');
       approved.set(entry.id, entry.definitionSha256);
     }
-    return Object.freeze({ baselineSha: data.baselineSha, catalogueSha256: data.catalogueSha256, approved });
+    return Object.freeze({ baselineSha: data.baselineSha as string, catalogueSha256: data.catalogueSha256, approved, target });
   } catch {
     throw new Error('Invalid property approval.');
   }

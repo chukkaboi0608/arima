@@ -24,7 +24,7 @@ export const approvalOf = (id: string) => parsePropertyApproval(JSON.stringify({
   catalogueSha256: catalogueDigest(), approvedBy: 'operator', approvedUtc: '2026-12-19T20:00:00Z',
   approvedProperties: [{ id, definitionSha256: propertyDefinitionDigest(findProperty(id)!) }] }));
 const approval = approvalOf(PROPERTY);
-const oracle = approvedPropertyOracles(approval, 'c'.repeat(64))[0]!;
+const oracle = approvedPropertyOracles(approval, 'c'.repeat(64), { kind: 'upstream' })[0]!;
 const file = (path: string, text: string) => ({ path, mode: 0o644 as const, size: Buffer.byteLength(text),
   readBytes: () => Buffer.from(text) });
 const baselineSnapshot: CapturedSnapshot = Object.freeze({ treeDigest: 'b'.repeat(64),
