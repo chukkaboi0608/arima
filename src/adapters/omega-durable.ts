@@ -37,7 +37,7 @@ function validateIdentity(missionId: string, operationId: string): void {
   }
 }
 
-export async function openMissionTaskJournal(path: string): Promise<OmegaDurableTaskJournalStore> {
+export async function openMissionTaskJournal(path: string): Promise<SqliteOmegaDurableTaskJournalStore> {
   if (!path.startsWith('/') || !path.endsWith('.omega-journal.sqlite')) {
     throw new Error('Invalid Omega journal path.');
   }

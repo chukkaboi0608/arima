@@ -17,6 +17,10 @@ export type StageReceipt = Readonly<{ session: string; text: string; evidenceSha
   modelSteps?: number; providerRequests?: readonly ProviderAttemptEvidence[] }>;
 export type RunStage = (stage: 'initial' | 'resume', dispatch: () => Promise<StageReceipt>) => Promise<StageReceipt>;
 
+export function m2TurnAttemptId(missionId: string, role: string, stage: string, round = 1): string {
+  return digest(round === 1 ? ['m2-production-turn-v1', missionId, role, stage] : ['m2-production-turn-v1', missionId, role, stage, round]);
+}
+
 export function hasProviderAttemptOverrun(store: LedgerStore, missionId: string): boolean {
   return store.listInferenceAttempts(missionId)
     .some(attempt => attempt.reportedRequests !== null && attempt.reportedRequests > attempt.reservedRequests);
@@ -38,7 +42,7 @@ export function m2StageJournal(store: LedgerStore, pins: MissionPins, config: Mi
     guard();
     if (hasProviderAttemptOverrun(store, pins.id)) throw new ProviderAttemptBudgetExceeded();
     // Round 1 keeps the original identity, so ledgers written before Red rounds existed still reconcile.
-    const id = digest(round === 1 ? ['m2-production-turn-v1', pins.id, role, stage] : ['m2-production-turn-v1', pins.id, role, stage, round]);
+    const id = m2TurnAttemptId(pins.id, role, stage, round);
     let observed: StageReceipt | undefined;
     const reply = await runBudgetedTirionAttempt(store, pins.id, id, `M2 ${role} ${stage}`, outputTokens, 1,
       inferenceBudgetLimits(config), async () => {

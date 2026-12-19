@@ -5,7 +5,7 @@ import type { MissionConfig } from '../contracts/mission.js';
 import { eventsOfKinds, type LedgerStore, type MissionPins } from '../ledger/store.js';
 import { M2RoleAuthUnavailable, type RedRoleInput, type RedRoleReply } from '../local/production-m2-models.js';
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
-import { m2StageJournal, type RunStage } from '../m2/stage-journal.js';
+import { m2StageJournal, m2TurnAttemptId, type RunStage } from '../m2/stage-journal.js';
 import { IndependentSubmissionStore } from './adjudication.js';
 import { experimentSignature, type CoverageOrigin, ExplorationCoverage, featureCatalogue, MIN_INTERACTION_FEATURES } from './interaction.js';
 import {
@@ -272,6 +272,18 @@ export function redRoleTask(role: RedRole, options: Readonly<{
     estimatedDurationMs: 5 * 60_000, novel: true,
     priority: { impact: 2, evidenceConfidence: 1, novelty: 3, riskRelevance: 2, estimatedEffort: 1,
       repeatPenalty: Math.min(3, round - 1) as 0 | 1 | 2 | 3, rationale: `${role} autonomous hypothesis generation, round ${round}` },
+    reconcileIndeterminate: () => {
+      const events = [...eventsOfKinds(store, pins.id, [RED_SUBMISSION_EVENT, 'm3.red-round-stopped', 'm3.red-blocked'])];
+      if (events.some(event => {
+        const payload = JSON.parse(event.payload ?? 'null') as Record<string, unknown> | null;
+        return payload?.role === role && (payload.round ?? 1) === round;
+      })) return 'completed';
+      const reservationId = m2TurnAttemptId(pins.id, role, 'initial', round);
+      // A reservation is always written before dispatch, so its absence proves no request was sent;
+      // a reservation without a recorded submission is never replayed.
+      if (!store.listInferenceAttempts(pins.id).some(attempt => attempt.id === reservationId)) return 'not-started';
+      return 'uncertain';
+    },
     execute: async ({ signal }): Promise<ScheduledTaskOutcome> => {
       const abort = signal ?? new AbortController().signal;
       const stop = redRoundStop(store, pins.id, role, round);
