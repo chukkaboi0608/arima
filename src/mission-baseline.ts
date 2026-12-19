@@ -20,18 +20,23 @@ type BaselineAdapters =
   (OperatorAdapters<ProductionBaselineProof> & { requireProductionProof: true }) |
   (OperatorAdapters<BaselineProof> & { requireProductionProof?: false });
 
-/** Trusted operator entry point for a fresh M1 run; never called by the PREFLIGHT CLI. */
+/** Trusted operator entry point for an M1 run; never called by the PREFLIGHT CLI.
+ * Defaults to requiring a fresh CREATED mission; explicit resumeFromPreflight permits
+ * continuing an already-reconciled PREFLIGHT checkpoint on the same mission ID and ledger. */
 export async function runMissionBaseline(store: LedgerStore, expected: MissionPins,
-  adapters: BaselineAdapters, signal?: AbortSignal): Promise<void> {
+  adapters: BaselineAdapters, signal?: AbortSignal, resumeFromPreflight = false): Promise<void> {
   signal?.throwIfAborted();
   const { id, configSha256, baselineSha, deadlineUtc } = expected;
   const pins = Object.freeze({ id, configSha256, baselineSha, deadlineUtc });
   // Do not adopt an existing checkpoint that could have come from different steps.
   const mission = store.getMission(id);
-  if (mission?.state !== 'CREATED' || mission.checkpoint !== null) {
+  const canStartFresh = mission?.state === 'CREATED' && mission.checkpoint === null;
+  const canResumePreflight = resumeFromPreflight && mission?.state === 'PREFLIGHT' && mission.checkpoint !== null &&
+    store.listUnresolved(id, '', 1).length === 0;
+  if (!canStartFresh && !canResumePreflight) {
     throw new Error('A fresh mission is required for M1 baseline orchestration.');
   }
-  let preflightChecked = false;
+  let preflightChecked = canResumePreflight;
   const preflight = async () => {
     const checked = await adapters.preflight();
     if (!checked || checked.configSha256 !== configSha256 || checked.baselineSha !== baselineSha ||

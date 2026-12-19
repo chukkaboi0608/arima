@@ -16,6 +16,7 @@ import {
   type OvernightReadinessInput,
   type OvernightReadinessReport,
   type UnattendedIntervalSummary,
+  type UsefulActivityRecord,
 } from '../m4/overnight-readiness.js';
 import { hydrateSchedulerFromLedger } from '../m4/production-gate.js';
 import {
@@ -373,12 +374,23 @@ function readLedgerEventsBounded(store: LedgerStore, missionId: string) {
   throw new Error('Mission event history exceeded coordinator bound.');
 }
 
+const USEFUL_ACTIVITY_EVENT_KINDS = new Set([
+  'mission.task-completed',
+  'mission.discovery-adjudicated',
+  'operation-result',
+  'm2.scout-admitted',
+  'm2.candidate-sealed',
+  'm2.verdict',
+]);
+
 function collectIntervalRecords(store: LedgerStore, missionId: string): {
   heartbeats: HeartbeatRecord[];
   interventions: InterventionRecord[];
+  activity: UsefulActivityRecord[];
 } {
   const heartbeats: HeartbeatRecord[] = [];
   const interventions: InterventionRecord[] = [];
+  const activity: UsefulActivityRecord[] = [];
   for (const event of readLedgerEventsBounded(store, missionId)) {
     if (!event.payload) continue;
     let parsed: Record<string, unknown>;
@@ -399,9 +411,23 @@ function collectIntervalRecords(store: LedgerStore, missionId: string): {
         typeof parsed.utcMs === 'number' && Number.isFinite(parsed.utcMs) &&
         typeof parsed.reason === 'string') {
       interventions.push({ utcMs: parsed.utcMs, reason: parsed.reason });
+    } else if (USEFUL_ACTIVITY_EVENT_KINDS.has(event.kind) && parsed.isManualRestartDrill !== true) {
+      const utcMs = typeof parsed.utcMs === 'number' && Number.isFinite(parsed.utcMs)
+        ? parsed.utcMs
+        : Date.parse(event.timestampUtc);
+      if (Number.isFinite(utcMs)) {
+        const operationId = typeof parsed.operationId === 'string'
+          ? parsed.operationId
+          : (typeof parsed.id === 'string' ? parsed.id : undefined);
+        activity.push({
+          utcMs,
+          kind: event.kind,
+          ...(operationId ? { operationId } : {}),
+        });
+      }
     }
   }
-  return { heartbeats, interventions };
+  return { heartbeats, interventions, activity };
 }
 
 function targetStateForTask(kind: SchedulableTask['kind'], degraded: boolean): MissionState {
@@ -541,8 +567,13 @@ export async function runScheduledMissionWorkflow(
                 ? requestedState
                 : (canTransitionMissionState(current.state, 'PARTIAL') ? 'PARTIAL' : current.state);
               emitHeartbeat(terminalState);
-              const { heartbeats, interventions } = collectIntervalRecords(store, id);
-              const unattendedInterval = summarizeUnattendedInterval(heartbeats, interventions, options.maxGapMs);
+              const { heartbeats, interventions, activity } = collectIntervalRecords(store, id);
+              const unattendedInterval = summarizeUnattendedInterval(
+                heartbeats,
+                interventions,
+                options.maxGapMs,
+                options.isManualRestartDrill === true ? [] : activity,
+              );
               const findings = correlateAndDeduplicate(findingsEntries);
               const finalized: ScheduledMissionResult = Object.freeze({
                 missionId: id,
@@ -672,7 +703,9 @@ export async function runScheduledMissionWorkflow(
                   taskId: task.id,
                   findingId: finding.id,
                   classification: finding.classification,
+                  utcMs: nowMs(),
                   origin: run1.origin,
+                  ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}),
                 });
                 taskOutcome = { status: 'completed' };
               } else if (task.execute) {
@@ -694,7 +727,9 @@ export async function runScheduledMissionWorkflow(
                   operationId: opId,
                   kind: task.kind,
                   mode: decision.mode,
+                  utcMs: nowMs(),
                   origin,
+                  ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}),
                 });
               } else if (taskOutcome.status === 'uncertain') {
                 scheduler.markOperationUncertain(opId);

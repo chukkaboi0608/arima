@@ -103,7 +103,7 @@ async function reconcileBaseline(store: LedgerStore, pins: ProductionPins, missi
  * but cannot be upgraded in place to dispatch a worker. */
 export async function runProductionBaseline(workspace: string, configPath: string, approvalPath: string,
   ledgerPath: string, missionId: string, signal?: AbortSignal, pytestTimeoutCapMs?: number,
-  identity?: 'effective-inference-v1') {
+  identity?: 'effective-inference-v1', resumeFromPreflight = false) {
   if (identity !== undefined && identity !== 'effective-inference-v1') throw new Error('Unsupported mission identity.');
   validateBaselinePytestTimeoutCap(pytestTimeoutCapMs);
   signal?.throwIfAborted();
@@ -116,22 +116,27 @@ export async function runProductionBaseline(workspace: string, configPath: strin
     effectiveMissionIdentity(configSha256, config).configSha256 : configSha256, baselineSha, deadlineUtc });
   const pins = Object.freeze({ id: missionId, ...approved });
   const release = acquireBaselineBrokerLease(ledgerPath);
-  return withBaselineCleanup(() => runLeasedBaseline(workspace, ledgerPath, pins, approved, signal, pytestTimeoutCapMs),
+  return withBaselineCleanup(() => runLeasedBaseline(workspace, ledgerPath, pins, approved, signal, pytestTimeoutCapMs, resumeFromPreflight),
     release, 'Production baseline and broker lease release failed.');
 }
 
 async function runLeasedBaseline(workspace: string, ledgerPath: string, pins: ProductionPins,
-  approved: Readonly<Omit<MissionPins, 'id'>>, signal?: AbortSignal, pytestTimeoutCapMs?: number) {
+  approved: Readonly<Omit<MissionPins, 'id'>>, signal?: AbortSignal, pytestTimeoutCapMs?: number,
+  resumeFromPreflight = false) {
   const { id: missionId, configSha256, baselineSha, deadlineUtc } = pins;
   const store = new LedgerStore(ledgerPath);
   return withBaselineCleanup(async () => {
     const mission = store.getMission(missionId);
+    let resuming = false;
     if (!mission) store.createMission(pins);
     else {
       if (mission.configSha256 !== configSha256 || mission.baselineSha !== baselineSha ||
           mission.deadlineUtc !== deadlineUtc) throw new Error('Mission pins do not match the ledger.');
-      if (mission.state === 'PREFLIGHT') return reconcileBaseline(store, pins, mission, signal);
-      if (mission.state !== 'CREATED' || mission.seq !== 0 || mission.checkpoint !== null) {
+      if (mission.state === 'PREFLIGHT') {
+        const reconciled = await reconcileBaseline(store, pins, mission, signal);
+        if (!resumeFromPreflight || reconciled.outcome !== 'reconciled') return reconciled;
+        resuming = true;
+      } else if (mission.state !== 'CREATED' || mission.seq !== 0 || mission.checkpoint !== null) {
         throw new Error('A fresh mission is required for M1 baseline orchestration.');
       }
     }
@@ -154,7 +159,7 @@ async function runLeasedBaseline(workspace: string, ledgerPath: string, pins: Pr
             throw error;
           }
         },
-      }, signal);
+      }, signal, resuming);
     } catch (error) {
       if (brokerFailure) throw brokerFailure.error;
       throw error;

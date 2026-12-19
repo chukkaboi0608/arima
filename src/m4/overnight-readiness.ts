@@ -4,12 +4,22 @@ export const MIN_QUALIFYING_UNATTENDED_MS = 6 * 3_600_000;
 export const TARGET_UNATTENDED_MS = 7 * 3_600_000;
 
 export interface OvernightReadinessInput {
+  /** Pre-launch infrastructure: exact pinned target SHA + clean Docker baseline pytest run. */
   readonly baselineVerified: boolean;
+  /** Pre-launch infrastructure: required Sonar MCP registration, mutation denial, and live handshake/read capability
+   * (NOT the future overnight mission's own new Scout receipt). */
   readonly scoutMcpVerified: boolean;
+  /** Pre-launch infrastructure: separately authorized minimal live provider-availability probe passed. */
   readonly providerAvailable: boolean;
+  /** Pre-launch infrastructure: S03 role isolation validated (Scout, model role, Black Red). */
   readonly roleIsolationVerified: boolean;
+  /** Pre-launch infrastructure: fail-closed Judge/gate verifier, green submission main, and fresh target base scan
+   * (NOT the future overnight mission's exact candidate PR gate, which is an outcome). */
   readonly judgeGateVerified: boolean;
+  /** Separate H04 deliverable (clean-clone kill/resume drill); warning only, never blocks H03 launch. */
   readonly restartDrillPassedSeparately: boolean;
+  /** Pre-launch infrastructure: deterministic offline report renderer/verifier validated
+   * (NOT the future overnight mission's final generated report bundle). */
   readonly morningVerdictVerified: boolean;
   readonly unresolvedOperations: number;
   readonly providerBudgetOverrun: boolean;
@@ -21,10 +31,44 @@ export interface OvernightReadinessInput {
   readonly unapprovedFallbackEnabled: boolean;
 }
 
+export interface OvernightReadinessPrerequisiteClasses {
+  readonly infrastructurePreLaunch: readonly string[];
+  readonly policyBudgetResources: readonly string[];
+  readonly futureMissionOutcomesNotBlockingLaunch: readonly string[];
+}
+
+export const OVERNIGHT_PREREQUISITE_CLASSES: OvernightReadinessPrerequisiteClasses = Object.freeze({
+  infrastructurePreLaunch: Object.freeze([
+    'baselineVerified',
+    'scoutMcpVerified',
+    'providerAvailable',
+    'roleIsolationVerified',
+    'judgeGateVerified (verifier + submission main + fresh target base scan)',
+    'morningVerdictVerified (offline deterministic renderer/verifier capability)',
+  ]),
+  policyBudgetResources: Object.freeze([
+    'unresolvedOperations === 0',
+    'providerBudgetOverrun === false',
+    'paidInr === 0',
+    'unapprovedFallbackEnabled === false',
+    'freeDiskBytes >= 20 GiB',
+    'missionStorageBytes <= 10 GiB',
+    'plannedDurationMs >= 6h',
+    'finalizationReserveMs >= 15m',
+  ]),
+  futureMissionOutcomesNotBlockingLaunch: Object.freeze([
+    'exact candidate PR Sonar gate for newly generated patches',
+    'final overnight mission Morning Verdict bundle',
+    'continuous >= 6h useful unattended interval (H03)',
+    'separate clean-clone manual restart drill (H04)',
+  ]),
+});
+
 export interface OvernightReadinessReport {
   readonly ready: boolean;
   readonly blockers: readonly string[];
   readonly warnings: readonly string[];
+  readonly prerequisiteClasses: OvernightReadinessPrerequisiteClasses;
 }
 
 /** Deterministic gate checking whether a qualifying 7h unattended mission (H03 / N01) may launch. */
@@ -53,6 +97,7 @@ export function evaluateOvernightReadiness(input: OvernightReadinessInput): Over
     ready: blockers.length === 0,
     blockers: Object.freeze(blockers),
     warnings: Object.freeze(warnings),
+    prerequisiteClasses: OVERNIGHT_PREREQUISITE_CLASSES,
   });
 }
 
@@ -67,10 +112,20 @@ export interface InterventionRecord {
   readonly reason: string;
 }
 
+/** Durable autonomous engineering activity (excludes heartbeats, memory skips, and drills). */
+export interface UsefulActivityRecord {
+  readonly utcMs: number;
+  readonly kind: string;
+  readonly operationId?: string;
+}
+
 export interface UnattendedIntervalSummary {
   readonly longestContinuousMs: number;
   readonly longestStartUtc: string | null;
   readonly longestEndUtc: string | null;
+  readonly usefulActivityCount: number;
+  readonly maxActivityGapMs: number | null;
+  readonly disqualificationReason: 'insufficient-heartbeats' | 'duration-below-6h' | 'no-useful-autonomous-activity' | null;
   readonly qualifiesSixHours: boolean;
   readonly reachesSevenHourTarget: boolean;
   readonly segmentCount: number;
@@ -81,11 +136,14 @@ export interface UnattendedIntervalSummary {
 
 /** Measure the single longest continuous unattended interval per H03 / N01.
  * Human interventions and gaps > maxGapMs break the interval.
- * Separate manual restart drill (H04) heartbeats are excluded and runs are never summed. */
+ * Separate manual restart drill (H04) heartbeats are excluded and runs are never summed.
+ * Qualification strictly requires useful autonomous activity inside the winning segment —
+ * elapsed time and heartbeat generation alone NEVER qualify. */
 export function summarizeUnattendedInterval(
   heartbeats: readonly HeartbeatRecord[],
   interventions: readonly InterventionRecord[],
   maxGapMs = 5 * 60_000,
+  activity: readonly UsefulActivityRecord[] = [],
 ): UnattendedIntervalSummary {
   const excludedDrillHeartbeats = heartbeats.filter(h => h.isManualRestartDrill === true).length;
   const eligible = heartbeats
@@ -97,6 +155,9 @@ export function summarizeUnattendedInterval(
       longestContinuousMs: 0,
       longestStartUtc: null,
       longestEndUtc: null,
+      usefulActivityCount: 0,
+      maxActivityGapMs: null,
+      disqualificationReason: 'insufficient-heartbeats',
       qualifiesSixHours: false,
       reachesSevenHourTarget: false,
       segmentCount: eligible.length,
@@ -144,12 +205,43 @@ export function summarizeUnattendedInterval(
   }
   commitSegment();
 
+  const startMs = bestStart ? (bestStart as HeartbeatRecord).utcMs : null;
+  const endMs = bestEnd ? (bestEnd as HeartbeatRecord).utcMs : null;
+  const segmentActivity = startMs !== null && endMs !== null
+    ? activity
+      .filter(a => Number.isFinite(a.utcMs) && a.utcMs >= startMs && a.utcMs <= endMs)
+      .slice()
+      .sort((a, b) => a.utcMs - b.utcMs)
+    : [];
+  let maxActivityGapMs: number | null = null;
+  if (startMs !== null && endMs !== null) {
+    if (segmentActivity.length === 0) {
+      maxActivityGapMs = bestMs;
+    } else {
+      let maxGap = segmentActivity[0].utcMs - startMs;
+      for (let i = 1; i < segmentActivity.length; i++) {
+        maxGap = Math.max(maxGap, segmentActivity[i].utcMs - segmentActivity[i - 1].utcMs);
+      }
+      maxGap = Math.max(maxGap, endMs - segmentActivity[segmentActivity.length - 1].utcMs);
+      maxActivityGapMs = Math.max(0, maxGap);
+    }
+  }
+
+  const usefulActivityCount = segmentActivity.length;
+  const hasUsefulActivity = usefulActivityCount > 0;
+  const disqualificationReason = bestMs < MIN_QUALIFYING_UNATTENDED_MS
+    ? 'duration-below-6h'
+    : (!hasUsefulActivity ? 'no-useful-autonomous-activity' : null);
+
   return Object.freeze({
     longestContinuousMs: bestMs,
-    longestStartUtc: bestStart ? new Date((bestStart as HeartbeatRecord).utcMs).toISOString() : null,
-    longestEndUtc: bestEnd ? new Date((bestEnd as HeartbeatRecord).utcMs).toISOString() : null,
-    qualifiesSixHours: bestMs >= MIN_QUALIFYING_UNATTENDED_MS,
-    reachesSevenHourTarget: bestMs >= TARGET_UNATTENDED_MS,
+    longestStartUtc: startMs !== null ? new Date(startMs).toISOString() : null,
+    longestEndUtc: endMs !== null ? new Date(endMs).toISOString() : null,
+    usefulActivityCount,
+    maxActivityGapMs,
+    disqualificationReason,
+    qualifiesSixHours: bestMs >= MIN_QUALIFYING_UNATTENDED_MS && hasUsefulActivity,
+    reachesSevenHourTarget: bestMs >= TARGET_UNATTENDED_MS && hasUsefulActivity,
     segmentCount,
     brokenByInterventions,
     excludedDrillHeartbeats,

@@ -432,3 +432,39 @@ test('cancellation blocks new journal intents but permits cleanup of an existing
   assert.equal(store.getIntentDescriptor(pins.id, next.id), undefined);
   assert.equal(store.listEvents(pins.id).at(-1)?.kind, 'operation-result');
 });
+
+test('resumeFromPreflight resumes a reconciled PREFLIGHT checkpoint into BASELINED only when unresolved is empty', async t => {
+  const db = fixture(t);
+  const { store } = db;
+  const proof = syntheticEvidence();
+  const calls: string[] = [];
+  await assert.rejects(runMissionBaseline(store, pins, {
+    preflight: () => { calls.push('preflight'); return syntheticPreflight(); },
+    baseline: async () => { calls.push('baseline-fail'); throw new Error('interrupted'); },
+  }), /Omega mission workflow did not succeed/);
+  assert.equal(store.getMission(pins.id)?.state, 'PREFLIGHT');
+
+  // Default (resumeFromPreflight=false) still refuses non-CREATED missions.
+  await assert.rejects(runMissionBaseline(store, pins, {
+    preflight: () => { calls.push('unexpected-preflight'); return syntheticPreflight(); },
+    baseline: async () => proof,
+  }), /fresh mission/);
+
+  // Explicit resumeFromPreflight=true refuses if unresolved operations remain.
+  const unresolvedOp = operation('unresolved');
+  store.recordIntent(pins.id, store.getMission(pins.id)!.seq, unresolvedOp, descriptor);
+  await assert.rejects(runMissionBaseline(store, pins, {
+    preflight: () => { calls.push('unexpected-preflight'); return syntheticPreflight(); },
+    baseline: async () => proof,
+  }, undefined, true), /fresh mission/);
+  store.recordResult(pins.id, store.getMission(pins.id)!.seq, unresolvedOp.id, reference);
+
+  // Once reconciled (zero unresolved), resumeFromPreflight=true skips preflight and reaches BASELINED.
+  const reopened = db.reopen();
+  await runMissionBaseline(reopened, pins, {
+    preflight: () => { calls.push('unexpected-preflight'); return syntheticPreflight(); },
+    baseline: async () => { calls.push('baseline-ok'); return proof; },
+  }, undefined, true);
+  assert.equal(reopened.getMission(pins.id)?.state, 'BASELINED');
+  assert.deepEqual(calls, ['preflight', 'baseline-fail', 'baseline-ok']);
+});

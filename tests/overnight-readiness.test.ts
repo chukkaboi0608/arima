@@ -81,14 +81,36 @@ test('unattended interval rejects summing disconnected runs and excludes manual 
   assert.equal(split.excludedDrillHeartbeats, 60);
   assert.equal(split.neverSummedDisconnectedRuns, true);
 
-  // Single continuous 6h interval qualifies; 7h meets target
-  const sixHours = summarizeUnattendedInterval(makeHeartbeats(t0, 361, 60_000), []);
+  // Single continuous 6h interval with zero useful activity must NOT qualify (heartbeats alone are insufficient)
+  const sixHoursNoActivity = summarizeUnattendedInterval(makeHeartbeats(t0, 361, 60_000), []);
+  assert.equal(sixHoursNoActivity.longestContinuousMs, MIN_QUALIFYING_UNATTENDED_MS);
+  assert.equal(sixHoursNoActivity.usefulActivityCount, 0);
+  assert.equal(sixHoursNoActivity.qualifiesSixHours, false);
+  assert.equal(sixHoursNoActivity.reachesSevenHourTarget, false);
+  assert.equal(sixHoursNoActivity.disqualificationReason, 'no-useful-autonomous-activity');
+
+  // Single continuous 6h interval WITH useful autonomous activity qualifies; 7h meets target
+  const sixHours = summarizeUnattendedInterval(
+    makeHeartbeats(t0, 361, 60_000),
+    [],
+    5 * 60_000,
+    [{ utcMs: t0 + 30 * 60_000, kind: 'mission.task-completed', operationId: 'op-1' }],
+  );
   assert.equal(sixHours.longestContinuousMs, MIN_QUALIFYING_UNATTENDED_MS);
+  assert.equal(sixHours.usefulActivityCount, 1);
+  assert.equal(sixHours.disqualificationReason, null);
   assert.equal(sixHours.qualifiesSixHours, true);
   assert.equal(sixHours.reachesSevenHourTarget, false);
 
-  const sevenHours = summarizeUnattendedInterval(makeHeartbeats(t0, 421, 60_000), []);
+  const sevenHours = summarizeUnattendedInterval(
+    makeHeartbeats(t0, 421, 60_000),
+    [],
+    5 * 60_000,
+    [{ utcMs: t0 + 30 * 60_000, kind: 'mission.discovery-adjudicated', operationId: 'op-2' }],
+  );
   assert.equal(sevenHours.longestContinuousMs, TARGET_UNATTENDED_MS);
+  assert.equal(sevenHours.usefulActivityCount, 1);
+  assert.equal(sevenHours.disqualificationReason, null);
   assert.equal(sevenHours.qualifiesSixHours, true);
   assert.equal(sevenHours.reachesSevenHourTarget, true);
 });
