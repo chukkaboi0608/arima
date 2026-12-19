@@ -270,7 +270,7 @@ export async function runSupervisedM1Worker<T>(execute: (runId: string) => Promi
       },
     }), { arguments: {}, failOnError: true }),
   ] });
-  const result = await createOmega().runWorkflow(workflow, 'm1-sonar-worker', {
+  const result = await createOmega({ journal: OMEGA_TOOL_JOURNAL }).runWorkflow(workflow, 'm1-sonar-worker', {
     maxSupersteps: 4, nodeCache: false,
     onEvent: async event => {
       if (event.kind !== checkpointEvent) return;
@@ -379,6 +379,12 @@ export interface ScheduledMissionResult {
 }
 
 const TERMINAL_STATES = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
+
+/** Omega's tool journal is off by decision, not by omission (P0-F). ARIMA never resumes an Omega
+ * run: every invocation starts a fresh run, and replay safety comes from the ARIMA ledger, where
+ * an operation intent without a result is never dispatched again and is reconciled instead. A
+ * second durable record of tool outcomes would duplicate that and could disagree with it. */
+const OMEGA_TOOL_JOURNAL = false;
 
 
 const USEFUL_ACTIVITY_EVENT_KINDS = new Set([
@@ -879,7 +885,7 @@ export async function runScheduledMissionWorkflow(
     ],
   });
 
-  const result = await createOmega().runWorkflow(workflow, id, {
+  const result = await createOmega({ journal: OMEGA_TOOL_JOURNAL }).runWorkflow(workflow, id, {
     maxSupersteps: 4,
     nodeCache: false,
     onEvent: async event => {
@@ -993,7 +999,7 @@ export async function runMissionWorkflow(store: LedgerStore, expected: MissionPi
       },
     }), { arguments: {}, failOnError: true })),
   });
-  const app = createOmega();
+  const app = createOmega({ journal: OMEGA_TOOL_JOURNAL });
   const options: NonNullable<Parameters<typeof app.runWorkflow>[2]> = {
     maxSupersteps: 5, nodeCache: false,
     onEvent: async event => {

@@ -15,6 +15,10 @@ import { hydrateSchedulerFromLedger } from '../src/m4/production-gate.js';
 import { DEFAULT_RESOURCE_LIMITS, FINALIZATION_RESERVE_MS, type ResourceSnapshot } from '../src/m4/scheduler.js';
 import { MIN_QUALIFYING_UNATTENDED_MS } from '../src/m4/overnight-readiness.js';
 
+// P0-F: ARIMA turns Omega's tool journal off on purpose; Omega must never warn that it is absent.
+const omegaWarnings: string[] = [];
+process.on('warning', warning => { omegaWarnings.push(String((warning as Error & { code?: string }).code ?? warning.name)); });
+
 const BASELINE_SHA = scannerBaselineSha;
 const OTHER_SHA = 'b'.repeat(40);
 const IMAGE_ID = 'sha256:' + 'c'.repeat(64);
@@ -488,4 +492,9 @@ test('Omega human stop and non-replay across restart preserve exact durable stat
   assert.deepEqual(resumed.skippedCompletedTaskIds, ['t-prior']);
   assert.ok(resumed.completedOperationIds.includes('op-next'));
   assert.equal(resumed.terminalState, 'COMPLETED');
+});
+
+test('P0-F: scheduled workflows run with the Omega tool journal explicitly off and emit no journal warning', async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!omegaWarnings.includes('OMEGA_WORKFLOW_TOOL_JOURNAL_ABSENT'), omegaWarnings.join(','));
 });
