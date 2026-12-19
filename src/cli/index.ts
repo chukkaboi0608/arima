@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
-  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build');
+  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS] [--provider-diagnostic ABS]');
 } else if (args.length === 1 && args[0] === '--version') {
   try {
     const manifest = new URL('../../../package.json', import.meta.url);
@@ -48,6 +48,16 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
     console.log(JSON.stringify(result));
   } catch {
     console.error('Production M1 execution failed.');
+    process.exitCode = 1;
+  }
+} else if (args[0] === 'report') {
+  try {
+    const { runReportCli } = await import('./report.js');
+    const { ok, payload } = runReportCli(args.slice(1));
+    console.log(JSON.stringify(payload));
+    process.exitCode = ok ? 0 : 1;
+  } catch {
+    console.error('Morning Verdict report generation or verification failed.');
     process.exitCode = 1;
   }
 } else {

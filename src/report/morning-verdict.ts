@@ -1,10 +1,14 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
 import { MISSION_STATES } from '../ledger/store.js';
-import { count, digest, hex, identifier, matches, sha } from '../m2/contracts.js';
+import { count, digest, exact, hex, identifier, matches, sha } from '../m2/contracts.js';
 
 const eventName = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/u;
 const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u;
+const PLANNED_MAX_MS = 7 * 3_600_000;
+const MAX_DIAGNOSTIC_BYTES = 16 * 1024;
 const invalid = (): never => { throw new Error('Invalid Morning Verdict evidence.'); };
 
 function object(text: unknown): Record<string, unknown> {
@@ -14,9 +18,336 @@ function object(text: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Capture a read-only, consistent M2 ledger projection for offline reporting. */
-export function readMorningVerdict(ledgerPath: string, missionId: string) {
+/** Escape HTML/attribute metacharacters so untrusted text can never execute as markup. */
+export const escapeHtml = (value: string): string => value
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#39;');
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /Bearer\s+[A-Za-z0-9._~+/-]+=*/giu,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/gu,
+  /\bgithub_pat_[A-Za-z0-9_]{16,}\b/gu,
+  /\b(?:sqp|squ|sqa)_[A-Za-z0-9]{16,}\b/gu,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/gu,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/gu,
+  /\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*["']?[^\s"',;]{6,}["']?/giu,
+];
+
+/** Scrub common credential patterns and bound length for report display. */
+export function redactReportText(value: string, maxBytes = 1024): string {
+  let clean = value;
+  for (const pattern of SECRET_PATTERNS) {
+    clean = clean.replace(pattern, '[REDACTED]');
+  }
+  if (Buffer.byteLength(clean, 'utf8') <= maxBytes) return clean;
+  let out = '';
+  let used = 0;
+  for (const ch of clean) {
+    const bytes = Buffer.byteLength(ch, 'utf8');
+    if (used + bytes > maxBytes - 16) break;
+    out += ch;
+    used += bytes;
+  }
+  return `${out} [truncated]`;
+}
+
+/** Permit only safe https URLs or bounded relative artifact paths. Never allow javascript:/data:/file: links. */
+export function safeHref(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.length || value.length > 512 || /[\u0000-\u001f\u007f\\]/u.test(value)) {
+    return null;
+  }
+  if (/^https:\/\//iu.test(value)) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) return null;
+      return url.toString();
+    } catch {
+      return null;
+    }
+  }
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(value) || value.startsWith('//') || value.startsWith('/')) {
+    return null;
+  }
+  const parts = value.split('/');
+  if (parts.some(p => !p || p === '.' || p === '..' || !/^[A-Za-z0-9._-]+$/u.test(p))) return null;
+  return parts.join('/');
+}
+
+export interface ProviderDiagnosticRecord {
+  readonly schemaVersion: 1;
+  readonly missionId: string;
+  readonly sessionId: string;
+  readonly tirionVersion: string;
+  readonly provider: string;
+  readonly providerStatus: string;
+  readonly providerReason: string;
+  readonly sourceLogSha256: string;
+  readonly providerUsageReported: boolean;
+  readonly reservedRequests: number;
+  readonly verifiedScoutReceipt: boolean;
+  readonly replayed: boolean;
+}
+
+/** Parse and validate an optional redacted provider diagnostic record. */
+export function parseProviderDiagnostic(raw: string, expectedMissionId?: string): ProviderDiagnosticRecord {
+  if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > MAX_DIAGNOSTIC_BYTES) return invalid();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return invalid();
+  }
+  const r = exact(parsed,
+    'schemaVersion', 'missionId', 'sessionId', 'tirionVersion', 'provider',
+    'providerStatus', 'providerReason', 'sourceLogSha256', 'providerUsageReported',
+    'reservedRequests', 'verifiedScoutReceipt', 'replayed',
+  );
+  if (r.schemaVersion !== 1 || !matches(r.missionId, identifier) ||
+      (expectedMissionId !== undefined && r.missionId !== expectedMissionId) ||
+      !matches(r.sessionId, /^sess_[a-f0-9]{16}$/u) ||
+      typeof r.tirionVersion !== 'string' || !/^[0-9A-Za-z.+_-]{1,64}$/u.test(r.tirionVersion) ||
+      !matches(r.provider, /^[a-z][a-z0-9_-]{0,63}$/u) ||
+      !matches(r.providerStatus, /^[A-Z][A-Z0-9_]{0,63}$/u) ||
+      typeof r.providerReason !== 'string' || r.providerReason.length === 0 || r.providerReason.length > 160 ||
+      !matches(r.sourceLogSha256, hex) ||
+      typeof r.providerUsageReported !== 'boolean' ||
+      !count(r.reservedRequests, 1000) ||
+      typeof r.verifiedScoutReceipt !== 'boolean' ||
+      typeof r.replayed !== 'boolean') return invalid();
+  return Object.freeze({
+    schemaVersion: 1,
+    missionId: r.missionId,
+    sessionId: r.sessionId,
+    tirionVersion: r.tirionVersion,
+    provider: r.provider,
+    providerStatus: r.providerStatus,
+    providerReason: redactReportText(r.providerReason, 160),
+    sourceLogSha256: r.sourceLogSha256,
+    providerUsageReported: r.providerUsageReported,
+    reservedRequests: r.reservedRequests,
+    verifiedScoutReceipt: r.verifiedScoutReceipt,
+    replayed: r.replayed,
+  });
+}
+
+export function readProviderDiagnosticFile(path: string, expectedMissionId?: string): ProviderDiagnosticRecord {
+  const buf = readFileSync(path);
+  if (buf.byteLength > MAX_DIAGNOSTIC_BYTES) return invalid();
+  return parseProviderDiagnostic(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf), expectedMissionId);
+}
+
+export type ReportVerdictStatus = 'accepted' | 'rejected' | 'blocked' | 'unknown';
+
+export interface ReportCaseFile {
+  readonly id: string;
+  readonly title: string;
+  readonly category: 'current' | 'historical';
+  readonly verdict: ReportVerdictStatus;
+  readonly reason: string;
+  readonly headSha: string | null;
+  readonly baselineSha: string;
+  readonly seeded: boolean;
+  readonly evidenceChain: readonly { readonly stage: string; readonly status: string; readonly detail: string }[];
+  readonly evidenceIds: readonly string[];
+  readonly pendingDependencies: readonly string[];
+  readonly safeLinks: readonly { readonly label: string; readonly href: string }[];
+  readonly nextAction: string;
+}
+
+export interface HumanReviewItem {
+  readonly rank: number;
+  readonly priority: 1 | 2 | 3;
+  readonly category: 'safety-blocker' | 'verified-draft' | 'blocked-investigation';
+  readonly id: string;
+  readonly title: string;
+  readonly reason: string;
+  readonly evidenceIds: readonly string[];
+  readonly nextAction: string;
+  readonly safeLink: string | null;
+}
+
+export interface DegradedPeriod {
+  readonly seq: number;
+  readonly timeUtc: string;
+  readonly kind: string;
+  readonly reason: string;
+}
+
+export interface MorningVerdictSnapshot {
+  readonly schemaVersion: 1;
+  readonly missionId: string;
+  readonly configSha256: string;
+  readonly deadlineUtc: string;
+  readonly baselineSha: string;
+  readonly ledgerState: string;
+  readonly eventCutoff: number;
+  readonly baseline: {
+    readonly passed: number;
+    readonly failed: number;
+    readonly skipped: number;
+    readonly evidenceSha256: string;
+  } | null;
+  readonly scout: {
+    readonly event: number;
+    readonly evidenceSha256: string;
+  } | null;
+  readonly verdict: {
+    readonly event: number;
+    readonly decision: string;
+    readonly reason: string;
+    readonly headSha: string | null;
+    readonly simulated: boolean;
+  } | null;
+  readonly candidate: {
+    readonly sha: string;
+    readonly sealed: boolean;
+    readonly generator: string;
+  } | null;
+  readonly local: {
+    readonly event: number;
+    readonly integrity: boolean;
+    readonly scope: boolean;
+    readonly candidateRule: readonly string[];
+    readonly candidateRegression: {
+      readonly status: string;
+      readonly tests: number;
+      readonly skips: number;
+      readonly passed: number | null;
+    };
+    readonly challenge: string;
+    readonly challengeReceipt: { readonly event: number; readonly evidenceSha256: string } | null;
+  } | null;
+  readonly operations: {
+    readonly total: number;
+    readonly unresolved: number;
+  };
+  readonly inference: {
+    readonly counted: number;
+    readonly reported: number;
+    readonly unknownReserved: number;
+    readonly actualCashInr: null;
+  };
+  readonly costBreakdown: {
+    readonly countedRequests: number;
+    readonly reportedRequests: number;
+    readonly unknownReservedRequests: number;
+    readonly inputTokens: number | null;
+    readonly cachedInputTokens: number | null;
+    readonly outputTokens: number | null;
+    readonly actualCashInr: null;
+    readonly subscriptionEstimateUsdMicros: null;
+  };
+  readonly timing: {
+    readonly startUtc: string | null;
+    readonly endUtc: string | null;
+    readonly wallElapsedMs: number | null;
+    readonly timezone: 'UTC';
+    readonly plannedMaxMs: number;
+    readonly activeTimeMeasured: false;
+    readonly unattendedIntervalMeasured: false;
+  };
+  readonly counts: {
+    readonly accepted: number;
+    readonly rejected: number;
+    readonly blocked: number;
+    readonly verifiedFindings: number;
+    readonly historicalAttempts: number;
+  };
+  readonly terminalStatus: 'completed' | 'partial' | 'stopped' | 'failed' | 'blocked' | 'unknown';
+  readonly caseFiles: readonly ReportCaseFile[];
+  readonly degradedPeriods: readonly DegradedPeriod[];
+  readonly humanReviewQueue: readonly HumanReviewItem[];
+  readonly scopeAndLimits: {
+    readonly exploredScope: readonly string[];
+    readonly unexploredScope: readonly string[];
+    readonly limitations: readonly string[];
+  };
+  readonly recovery: {
+    readonly lastCheckpointSeq: number;
+    readonly ledgerState: string;
+    readonly unresolvedOperations: number;
+    readonly instructions: string;
+  };
+  readonly timeline: readonly { readonly seq: number; readonly kind: string; readonly timeUtc: string }[];
+  readonly providerDiagnostic?: ProviderDiagnosticRecord;
+}
+
+export interface MorningVerdictArtifacts {
+  readonly json: string;
+  readonly markdown: string;
+  readonly html: string;
+  readonly socialDigest: string;
+}
+
+export interface RenderMorningVerdictOptions {
+  readonly repository?: string;
+  readonly generatedAtUtc?: string;
+  readonly artifactLinks?: readonly { readonly label: string; readonly href: string }[];
+  readonly reportMode?: 'live' | 'fixture';
+}
+
+function deriveTerminalStatus(
+  ledgerState: string,
+  verdict: MorningVerdictSnapshot['verdict'],
+): MorningVerdictSnapshot['terminalStatus'] {
+  if (ledgerState === 'COMPLETED') return 'completed';
+  if (ledgerState === 'STOPPED') return 'stopped';
+  if (ledgerState === 'FAILED') return 'failed';
+  if (ledgerState === 'PARTIAL') return 'partial';
+  if (verdict?.decision === 'blocked') return 'blocked';
+  if (verdict?.decision === 'rejected') return 'partial';
+  if (verdict?.decision === 'verified') return 'completed';
+  return 'unknown';
+}
+
+function mapVerdictStatus(decision: string | undefined): ReportVerdictStatus {
+  if (decision === 'verified') return 'accepted';
+  if (decision === 'rejected') return 'rejected';
+  if (decision === 'blocked') return 'blocked';
+  return 'unknown';
+}
+
+function nextActionForReason(reason: string | undefined, decision: string | undefined, unresolvedOps: number): string {
+  if (unresolvedOps > 0) {
+    return 'Reconcile unresolved owned external operations against the ledger before any retry or new dispatch.';
+  }
+  if (decision === 'verified') {
+    return 'Human review only: inspect exact candidate SHA, diff, regression, and Sonar gate evidence. Do not auto-merge.';
+  }
+  switch (reason) {
+    case 'scout-mcp-unavailable':
+      return 'Hold live retry until external provider availability recovers and operator grants fresh authorization; preserve blocked ledger and reserved attempts.';
+    case 'provider-attempt-budget-exceeded':
+      return 'Reconcile provider overrun and keep mission paused pending explicit operator decision and budget review.';
+    case 'report-exact-gate-evidence-missing':
+    case 'exact-gate-unavailable':
+      return 'Obtain fresh authoritative Sonar analysis and gate evidence for the exact candidate SHA before reconsidering verification.';
+    case 'remote-brokers-unavailable':
+      return 'Keep candidate local and unverified; separate remote authorization is required before any push, draft PR, or scanner gate run.';
+    case 'no-in-scope-issue':
+      return 'Review explored scope and baseline analysis; do not claim the target is bug-free.';
+    case 'protected-manifest':
+    case 'scope':
+      return 'Reject candidate and inspect protected manifest/scope violation before dispatching any new attempt.';
+    default:
+      if (decision === 'rejected') return 'Review failed verification checks in the case file; candidate is rejected and must not be merged.';
+      if (decision === 'blocked') return 'Resolve pending dependencies recorded in the case file before resuming.';
+      return 'Inspect latest durable checkpoint and mission status before taking action.';
+  }
+}
+
+/** Capture a read-only, consistent ledger projection for offline Morning Verdict reporting. */
+export function readMorningVerdict(
+  ledgerPath: string,
+  missionId: string,
+  options?: { readonly providerDiagnostic?: ProviderDiagnosticRecord },
+): MorningVerdictSnapshot {
   if (!matches(missionId, identifier)) return invalid();
+  const diagnostic = options?.providerDiagnostic;
+  if (diagnostic && diagnostic.missionId !== missionId) return invalid();
   const db = new DatabaseSync(ledgerPath, { readOnly: true });
   try {
     db.exec('BEGIN');
@@ -28,27 +359,33 @@ export function readMorningVerdict(ledgerPath: string, missionId: string) {
     if (events.length !== m.seq) return invalid();
     const timeline = events.map((event, index) => {
       if (event.seq !== index + 1 || !matches(event.kind, eventName) || !matches(event.timestampUtc, timestamp)) return invalid();
-      return { seq: event.seq, kind: event.kind, timeUtc: event.timestampUtc };
+      return { seq: Number(event.seq), kind: String(event.kind), timeUtc: String(event.timestampUtc) };
     });
     const proof = (m.checkpoint === null ? null : object(m.checkpoint).baselineProof) as ProductionBaselineProof | null | undefined;
-    let baseline = null;
+    let baseline: MorningVerdictSnapshot['baseline'] = null;
     if (proof) {
       if (proof.baselineSha !== pins.baselineSha || !count(proof.testsPassed) || !count(proof.testsFailed) ||
           !count(proof.provenance?.testsSkipped) || proof.evidenceSha256 !== hashBaselineEvidence(pins, proof)) return invalid();
-      baseline = { passed: proof.testsPassed, failed: proof.testsFailed, skipped: proof.provenance.testsSkipped,
-        evidenceSha256: proof.evidenceSha256 };
+      baseline = {
+        passed: proof.testsPassed,
+        failed: proof.testsFailed,
+        skipped: proof.provenance.testsSkipped,
+        evidenceSha256: proof.evidenceSha256,
+      };
     }
     const latestFirst = events.slice().reverse();
     const admission = latestFirst.find(event => event.kind === 'm2.scout-admitted');
-    let scout = null;
+    let scout: MorningVerdictSnapshot['scout'] = null;
     if (admission) {
       const { evidenceSha256, verdict: _initial, ...body } = object(admission.payload);
       if (body.missionId !== pins.id || body.configSha256 !== pins.configSha256 || body.baselineSha !== pins.baselineSha ||
           !matches(evidenceSha256, hex) || digest(body) !== evidenceSha256) return invalid();
       scout = { event: Number(admission.seq), evidenceSha256 };
     }
-    const latest = latestFirst.find(event => ['m2.verdict', 'm2.scout-continuation', 'm2.scout-blocked'].includes(String(event.kind)));
-    let verdict = null;
+    const verdictEvents = latestFirst.filter(event =>
+      ['m2.verdict', 'm2.scout-continuation', 'm2.scout-blocked'].includes(String(event.kind)));
+    const latest = verdictEvents[0];
+    let verdict: MorningVerdictSnapshot['verdict'] = null;
     if (latest) {
       const raw = object(latest.payload);
       const v = (latest.kind === 'm2.verdict' ? raw : raw.verdict) as Record<string, unknown>;
@@ -59,8 +396,13 @@ export function readMorningVerdict(ledgerPath: string, missionId: string) {
       const exactPass = gate?.headSha === v.headSha && v.headSha !== null && gate?.origin === 'live' &&
         gate.status === 'pass' && gate.remediation === 'pass' && v.simulated === false;
       const stale = v.decision === 'verified' && !exactPass;
-      verdict = { event: Number(latest.seq), decision: stale ? 'blocked' : String(v.decision),
-        reason: stale ? 'report-exact-gate-evidence-missing' : v.reason, headSha: v.headSha, simulated: v.simulated };
+      verdict = {
+        event: Number(latest.seq),
+        decision: stale ? 'blocked' : String(v.decision),
+        reason: stale ? 'report-exact-gate-evidence-missing' : String(v.reason),
+        headSha: v.headSha === null ? null : String(v.headSha),
+        simulated: v.simulated,
+      };
     }
     const operations = db.prepare('SELECT count(*) AS total, coalesce(sum(resultSeq IS NULL),0) AS unresolved FROM operations WHERE missionId=?')
       .get(missionId)!;
@@ -73,10 +415,13 @@ export function readMorningVerdict(ledgerPath: string, missionId: string) {
     };
     const candidateArtifact = latestFirst.find(event => event.kind === 'm2.local-artifact' &&
       verdict?.headSha && object(event.payload).headSha === verdict.headSha);
-    const candidate = verdict?.headSha ? { sha: verdict.headSha, sealed: Boolean(candidateArtifact),
-      generator: verdict.simulated ? 'simulated' : modelReceipt('blue') ? 'tirion' : 'unavailable' } : null;
+    const candidate = verdict?.headSha ? {
+      sha: verdict.headSha,
+      sealed: Boolean(candidateArtifact),
+      generator: verdict.simulated ? 'simulated' : modelReceipt('blue') ? 'tirion' : 'unavailable',
+    } : null;
     const localEvent = latestFirst.find(event => event.kind === 'm2.local');
-    let local = null;
+    let local: MorningVerdictSnapshot['local'] = null;
     if (localEvent && verdict?.headSha) {
       const localEvidence = object(localEvent.payload);
       if (localEvidence.headSha !== verdict.headSha || localEvidence.origin !== 'live' ||
@@ -91,39 +436,395 @@ export function readMorningVerdict(ledgerPath: string, missionId: string) {
           !challenge || !['pass', 'fail', 'unavailable', 'not-run'].some(status => status === challenge.status) ||
           !Array.isArray(rule) || rule.length !== 2 ||
           !rule.every(run => run?.revision === verdict.headSha && runStatus(run.status))) return invalid();
-      local = { event: Number(localEvent.seq), integrity: localEvidence.integrity, scope: localEvidence.scope,
+      local = {
+        event: Number(localEvent.seq),
+        integrity: localEvidence.integrity,
+        scope: localEvidence.scope,
         candidateRule: rule.map(run => String(run.status)),
-        candidateRegression: { status: regression.status, tests: regression.tests, skips: regression.skips,
-          passed: regression.status === 'pass' ? regression.tests - regression.skips : null },
-        challenge: String(challenge.status), challengeReceipt: modelReceipt('challenge') };
+        candidateRegression: {
+          status: regression.status,
+          tests: regression.tests,
+          skips: regression.skips,
+          passed: regression.status === 'pass' ? regression.tests - regression.skips : null,
+        },
+        challenge: String(challenge.status),
+        challengeReceipt: modelReceipt('challenge'),
+      };
     }
-    const inference = db.prepare(`SELECT coalesce(sum(max(reservedRequests,coalesce(reportedRequests,0))),0) AS counted,
+    const inference = db.prepare(`SELECT
+      coalesce(sum(max(reservedRequests,coalesce(reportedRequests,0))),0) AS counted,
       coalesce(sum(reportedRequests),0) AS reported,
-      coalesce(sum(CASE WHEN reportedRequests IS NULL THEN reservedRequests ELSE 0 END),0) AS unknownReserved
+      coalesce(sum(CASE WHEN reportedRequests IS NULL THEN reservedRequests ELSE 0 END),0) AS unknownReserved,
+      sum(reportedInputTokens) AS inputTokens,
+      sum(reportedCachedInputTokens) AS cachedInputTokens,
+      sum(reportedOutputTokens) AS outputTokens
       FROM inference_attempts WHERE missionId=?`).get(missionId)!;
     if (![operations.total, operations.unresolved, inference.counted, inference.reported, inference.unknownReserved]
       .every(value => count(value, Number.MAX_SAFE_INTEGER))) return invalid();
-    return { schemaVersion: 1, missionId, baselineSha: pins.baselineSha, ledgerState: m.state, eventCutoff: m.seq,
-      baseline, scout, verdict, candidate, local, operations: { total: Number(operations.total), unresolved: Number(operations.unresolved) },
-      inference: { counted: Number(inference.counted), reported: Number(inference.reported),
-        unknownReserved: Number(inference.unknownReserved), actualCashInr: null }, timeline };
-  } finally { db.close(); }
+    const opsTotal = Number(operations.total);
+    const opsUnresolved = Number(operations.unresolved);
+    const counted = Number(inference.counted);
+    const reported = Number(inference.reported);
+    const unknownReserved = Number(inference.unknownReserved);
+    const startUtc = timeline.length ? timeline[0].timeUtc : null;
+    const endUtc = timeline.length ? timeline[timeline.length - 1].timeUtc : null;
+    const wallElapsedMs = startUtc && endUtc ? Math.max(0, Date.parse(endUtc) - Date.parse(startUtc)) : null;
+
+    const degradedPeriods: DegradedPeriod[] = [];
+    for (const ev of events) {
+      const kind = String(ev.kind);
+      if (kind === 'm2.scout-blocked' || kind === 'm2.model-budget-blocked' || kind === 'mission.degraded') {
+        const raw = ev.payload ? object(ev.payload) : {};
+        const vObj = raw.verdict && typeof raw.verdict === 'object' ? raw.verdict as Record<string, unknown> : raw;
+        const reason = typeof vObj.reason === 'string' && matches(vObj.reason, eventName) ? vObj.reason : kind;
+        degradedPeriods.push({ seq: Number(ev.seq), timeUtc: String(ev.timestampUtc), kind, reason });
+      }
+    }
+
+    const caseFiles: ReportCaseFile[] = [];
+    const mappedStatus = mapVerdictStatus(verdict?.decision);
+    const primaryAction = nextActionForReason(verdict?.reason, verdict?.decision, opsUnresolved);
+    if (verdict) {
+      const evidenceIds: string[] = [];
+      if (baseline) evidenceIds.push(`baseline:${baseline.evidenceSha256}`);
+      if (scout) evidenceIds.push(`scout:${scout.evidenceSha256}`);
+      if (diagnostic) evidenceIds.push(`provider-log:${diagnostic.sourceLogSha256}`);
+      if (local?.challengeReceipt) evidenceIds.push(`challenge:${local.challengeReceipt.evidenceSha256}`);
+      const pendingDependencies: string[] = [];
+      if (!scout) pendingDependencies.push('Scoped Scout Sonar MCP receipt');
+      if (!candidate) pendingDependencies.push('Candidate repair and local sealing');
+      if (!local) pendingDependencies.push('Candidate static check, Docker regression, and independent challenge');
+      if (verdict.decision !== 'verified') pendingDependencies.push('Exact candidate SHA Sonar analysis and quality gate');
+      const evidenceChain: { stage: string; status: string; detail: string }[] = [
+        {
+          stage: 'Baseline reproduction',
+          status: baseline ? (baseline.failed === 0 ? 'pass' : 'fail') : 'unknown',
+          detail: baseline ? `${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped` : 'Unavailable',
+        },
+        {
+          stage: 'Discovery / Scout',
+          status: scout ? 'pass' : (verdict.reason === 'scout-mcp-unavailable' ? 'blocked' : 'unknown'),
+          detail: scout
+            ? `Admitted at event ${scout.event}`
+            : (diagnostic ? `${diagnostic.provider} ${diagnostic.providerStatus} (${diagnostic.providerReason})` : 'Not admitted'),
+        },
+        {
+          stage: 'Repair / Candidate seal',
+          status: candidate ? (candidate.sealed ? 'pass' : 'blocked') : 'not-run',
+          detail: candidate ? `${candidate.sha} (${candidate.generator})` : 'Not reached',
+        },
+        {
+          stage: 'Local regression / integrity',
+          status: local ? (local.scope && local.integrity && local.candidateRegression.status === 'pass' ? 'pass' : 'fail') : 'not-run',
+          detail: local ? `scope=${local.scope}, integrity=${local.integrity}, regression=${local.candidateRegression.status}` : 'Not reached',
+        },
+        {
+          stage: 'Independent challenge',
+          status: local ? local.challenge : 'not-run',
+          detail: local?.challengeReceipt ? `Completed at event ${local.challengeReceipt.event}` : (local ? local.challenge : 'Not reached'),
+        },
+        {
+          stage: 'Exact Sonar gate',
+          status: verdict.decision === 'verified' ? 'pass' : 'blocked',
+          detail: verdict.decision === 'verified' ? 'Exact candidate SHA passed' : verdict.reason,
+        },
+      ];
+      const caseId = candidate ? `case-${candidate.sha.slice(0, 12)}` : `case-event-${verdict.event}`;
+      caseFiles.push({
+        id: caseId,
+        title: candidate ? `Candidate ${candidate.sha.slice(0, 12)}` : `Mission outcome (${verdict.reason})`,
+        category: 'current',
+        verdict: mappedStatus,
+        reason: verdict.reason,
+        headSha: verdict.headSha,
+        baselineSha: pins.baselineSha,
+        seeded: false,
+        evidenceChain,
+        evidenceIds,
+        pendingDependencies: verdict.decision === 'verified' ? [] : pendingDependencies,
+        safeLinks: [],
+        nextAction: primaryAction,
+      });
+    }
+
+    // Separate historical verdict events so they are never double-counted with the latest verdict.
+    let historicalAttempts = 0;
+    for (const ev of verdictEvents.slice(1)) {
+      const raw = object(ev.payload);
+      const v = (ev.kind === 'm2.verdict' ? raw : raw.verdict) as Record<string, unknown>;
+      if (!v || !['blocked', 'verified', 'rejected'].some(value => value === v.decision) ||
+          !matches(v.reason, eventName) || (v.headSha !== null && !matches(v.headSha, sha))) continue;
+      historicalAttempts++;
+      caseFiles.push({
+        id: `history-event-${Number(ev.seq)}`,
+        title: `Historical attempt at event ${Number(ev.seq)} (${String(v.reason)})`,
+        category: 'historical',
+        verdict: mapVerdictStatus(String(v.decision)),
+        reason: String(v.reason),
+        headSha: v.headSha === null ? null : String(v.headSha),
+        baselineSha: pins.baselineSha,
+        seeded: false,
+        evidenceChain: [{ stage: 'Historical record', status: String(v.decision), detail: `Event ${Number(ev.seq)} (${String(ev.kind)})` }],
+        evidenceIds: [`event:${Number(ev.seq)}`],
+        pendingDependencies: [],
+        safeLinks: [],
+        nextAction: 'Retained for audit history only; excluded from current candidate counts.',
+      });
+    }
+
+    const accepted = mappedStatus === 'accepted' ? 1 : 0;
+    const rejected = mappedStatus === 'rejected' ? 1 : 0;
+    const blocked = mappedStatus === 'blocked' ? 1 : 0;
+    const verifiedFindings = accepted;
+
+    const queueItems: Omit<HumanReviewItem, 'rank'>[] = [];
+    if (opsUnresolved > 0) {
+      queueItems.push({
+        priority: 1,
+        category: 'safety-blocker',
+        id: 'blocker-unresolved-ops',
+        title: 'Unresolved owned operations require reconciliation',
+        reason: `${opsUnresolved} of ${opsTotal} recorded operations lack a terminal result.`,
+        evidenceIds: [`ledger-seq:${m.seq}`],
+        nextAction: 'Reconcile unresolved operations before dispatching any new work.',
+        safeLink: null,
+      });
+    }
+    if (verdict && verdict.reason === 'provider-attempt-budget-exceeded') {
+      queueItems.push({
+        priority: 1,
+        category: 'safety-blocker',
+        id: 'blocker-provider-budget',
+        title: 'Provider attempt overrun recorded',
+        reason: 'Reported provider attempts exceeded the conservative reservation.',
+        evidenceIds: [`event:${verdict.event}`],
+        nextAction: primaryAction,
+        safeLink: null,
+      });
+    }
+    if (verdict?.decision === 'verified' && verdict.headSha) {
+      queueItems.push({
+        priority: 2,
+        category: 'verified-draft',
+        id: `review-${verdict.headSha.slice(0, 12)}`,
+        title: `Review verified candidate ${verdict.headSha.slice(0, 12)}`,
+        reason: 'All mandatory local and exact-revision checks passed. Draft only; human merges.',
+        evidenceIds: [`event:${verdict.event}`, ...(baseline ? [`baseline:${baseline.evidenceSha256}`] : [])],
+        nextAction: primaryAction,
+        safeLink: null,
+      });
+    } else if (verdict) {
+      queueItems.push({
+        priority: 3,
+        category: 'blocked-investigation',
+        id: `investigate-event-${verdict.event}`,
+        title: verdict.decision === 'rejected' ? 'Review rejected candidate evidence' : 'Blocked investigation awaits dependency recovery',
+        reason: verdict.reason,
+        evidenceIds: [
+          `event:${verdict.event}`,
+          ...(diagnostic ? [`provider-log:${diagnostic.sourceLogSha256}`] : []),
+          ...(baseline ? [`baseline:${baseline.evidenceSha256}`] : []),
+        ],
+        nextAction: primaryAction,
+        safeLink: null,
+      });
+    } else {
+      queueItems.push({
+        priority: 3,
+        category: 'blocked-investigation',
+        id: 'investigate-pending',
+        title: 'Mission has no terminal verdict yet',
+        reason: `Ledger state ${String(m.state)} at event ${Number(m.seq)}.`,
+        evidenceIds: [`ledger-seq:${Number(m.seq)}`],
+        nextAction: primaryAction,
+        safeLink: null,
+      });
+    }
+    queueItems.sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const humanReviewQueue: HumanReviewItem[] = queueItems.map((item, idx) => ({ rank: idx + 1, ...item }));
+
+    const exploredScope: string[] = [];
+    const unexploredScope: string[] = [];
+    if (baseline) exploredScope.push(`Pinned baseline Docker suite (${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped)`);
+    else unexploredScope.push('Baseline Docker test execution');
+    if (scout) exploredScope.push(`Scoped Sonar MCP admission (event ${scout.event})`);
+    else unexploredScope.push('Scoped Sonar MCP issue admission');
+    if (candidate) exploredScope.push(`Candidate sealing (${candidate.sha})`);
+    else unexploredScope.push('Candidate repair and sealing');
+    if (local) exploredScope.push(`Candidate local checks and challenge (${local.challenge})`);
+    else unexploredScope.push('Candidate static check, Docker regression, and independent challenge');
+    if (verdict?.decision === 'verified') exploredScope.push('Exact candidate SHA Sonar quality gate');
+    else unexploredScope.push('Exact candidate SHA Sonar quality gate and draft PR');
+
+    const limitations = [
+      'No claim that the target repository is free of defects.',
+      'Accepted for human review never means merged; auto-merge is prohibited.',
+      'Actual incremental cash spend is unknown when provider billing is not reported.',
+      'Continuous activity is never inferred between recorded ledger events.',
+      'Hashes detect accidental inconsistency only, not host-administrator tampering.',
+    ];
+    if (baseline && baseline.skipped > 0) {
+      limitations.push(`Baseline suite skipped ${baseline.skipped} tests; skip reasons require separate audit.`);
+    }
+    if (unknownReserved > 0) {
+      limitations.push(`${unknownReserved} provider request reservation(s) have unknown actual provider usage and remain conservatively counted.`);
+    }
+
+    const recoveryNote = opsUnresolved > 0
+      ? `Last durable checkpoint is event ${Number(m.seq)} (${String(m.state)}). Reconcile ${opsUnresolved} unresolved operation(s) before resuming.`
+      : `Last durable checkpoint is event ${Number(m.seq)} (${String(m.state)}). Zero unresolved operations. Do not replay non-idempotent inference attempts without fresh authorization.`;
+
+    const snapshot: MorningVerdictSnapshot = {
+      schemaVersion: 1,
+      missionId,
+      configSha256: String(pins.configSha256),
+      deadlineUtc: String(pins.deadlineUtc),
+      baselineSha: String(pins.baselineSha),
+      ledgerState: String(m.state),
+      eventCutoff: Number(m.seq),
+      baseline,
+      scout,
+      verdict,
+      candidate,
+      local,
+      operations: { total: opsTotal, unresolved: opsUnresolved },
+      inference: { counted, reported, unknownReserved, actualCashInr: null },
+      costBreakdown: {
+        countedRequests: counted,
+        reportedRequests: reported,
+        unknownReservedRequests: unknownReserved,
+        inputTokens: inference.inputTokens === null ? null : Number(inference.inputTokens),
+        cachedInputTokens: inference.cachedInputTokens === null ? null : Number(inference.cachedInputTokens),
+        outputTokens: inference.outputTokens === null ? null : Number(inference.outputTokens),
+        actualCashInr: null,
+        subscriptionEstimateUsdMicros: null,
+      },
+      timing: {
+        startUtc,
+        endUtc,
+        wallElapsedMs,
+        timezone: 'UTC',
+        plannedMaxMs: PLANNED_MAX_MS,
+        activeTimeMeasured: false,
+        unattendedIntervalMeasured: false,
+      },
+      counts: { accepted, rejected, blocked, verifiedFindings, historicalAttempts },
+      terminalStatus: deriveTerminalStatus(String(m.state), verdict),
+      caseFiles,
+      degradedPeriods,
+      humanReviewQueue,
+      scopeAndLimits: { exploredScope, unexploredScope, limitations },
+      recovery: {
+        lastCheckpointSeq: Number(m.seq),
+        ledgerState: String(m.state),
+        unresolvedOperations: opsUnresolved,
+        instructions: recoveryNote,
+      },
+      timeline,
+      ...(diagnostic ? { providerDiagnostic: diagnostic } : {}),
+    };
+    return snapshot;
+  } finally {
+    db.close();
+  }
 }
 
-const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-  .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+function formatDuration(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms < 0) return 'unknown';
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
 
-/** Render the same factual snapshot in three formats without a clock, network or model. */
-export function renderMorningVerdict(snapshot: ReturnType<typeof readMorningVerdict>) {
-  const { baseline, scout, verdict, candidate, local, inference, operations } = snapshot;
-  const facts = [
-    `Mission ${snapshot.missionId}. Ledger state ${snapshot.ledgerState}, event ${snapshot.eventCutoff}.`,
-    `Baseline ${snapshot.baselineSha}.`,
-    verdict ? `Verdict ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : 'Verdict pending.',
+function verdictBadgeClass(status: string): string {
+  if (status === 'accepted' || status === 'completed' || status === 'pass') return 'badge-accepted';
+  if (status === 'rejected' || status === 'failed' || status === 'fail') return 'badge-rejected';
+  if (status === 'blocked' || status === 'partial' || status === 'degraded') return 'badge-blocked';
+  return 'badge-unknown';
+}
+
+function renderSafeLink(label: string, href: string): string {
+  const safe = safeHref(href);
+  if (!safe) return `<span class="muted">${escapeHtml(label)} (invalid link suppressed)</span>`;
+  const isRemote = safe.startsWith('https://');
+  return `<a href="${escapeHtml(safe)}"${isRemote ? ' rel="noopener noreferrer"' : ''}>${escapeHtml(label)}</a>`;
+}
+
+/** Generate a minimal honest failure handover when the ledger is missing or unreadable (F15). */
+export function renderMissingLedgerHandover(missionId: string, reason: string): MorningVerdictArtifacts {
+  const safeMission = redactReportText(missionId, 128);
+  const safeReason = redactReportText(reason, 256);
+  const payload = {
+    schemaVersion: 1,
+    missionId: safeMission,
+    terminalStatus: 'failed' as const,
+    ledgerAvailable: false,
+    reason: safeReason,
+    metrics: null,
+    actualCashInr: null,
+    recoveryInstructions: 'Verify ledger path, permissions, and SQLite integrity before attempting recovery. Do not fabricate metrics or verdicts.',
+  };
+  const markdown = [
+    '# The Morning Verdict — Minimal Failure Handover',
+    '',
+    `- Mission: ${escapeHtml(safeMission)}`,
+    '- Status: FAILED (ledger unavailable — no invented metrics)',
+    `- Reason: ${escapeHtml(safeReason)}`,
+    '- Actual incremental cash cost: unknown',
+    `- Recovery: ${payload.recoveryInstructions}`,
+    '',
+  ].join('\n');
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>The Morning Verdict — Failure Handover</title>` +
+    `<style>:root{color-scheme:dark;background:#0B1220;color:#E2E8F0;font:1rem/1.55 system-ui,sans-serif}` +
+    `body{margin:0 auto;max-width:68rem;padding:1rem;overflow-wrap:anywhere}` +
+    `h1{color:#E8BA83}.card{background:#172131;border:1px solid #2A3950;border-radius:.75rem;padding:1rem;margin:1rem 0}` +
+    `.badge-rejected{color:#FCA5A5;font-weight:700}:focus-visible{outline:2px solid #E8BA83}` +
+    `@media print{:root{background:#fff;color:#000}h1,.badge-rejected{color:#000}.card{background:#fff;border-color:#999}}</style></head>` +
+    `<body><main><h1>The Morning Verdict — Minimal Failure Handover</h1>` +
+    `<section class="card"><p><span class="badge-rejected">FAILED — LEDGER UNAVAILABLE</span></p>` +
+    `<p>Mission: <strong>${escapeHtml(safeMission)}</strong></p>` +
+    `<p>Reason: ${escapeHtml(safeReason)}</p>` +
+    `<p>Metrics and cash cost: <strong>unknown</strong> (no fabricated data).</p>` +
+    `<p>Recovery: ${escapeHtml(payload.recoveryInstructions)}</p></section></main></body></html>\n`;
+  const socialDigest = `# Mission Update (Redacted, Draft — Human Approval Required)\n\n` +
+    `- Status: Failed (ledger unavailable)\n- No verified findings or metrics claimed.\n- Requires human review before sharing.\n`;
+  return { json: JSON.stringify(payload, null, 2) + '\n', markdown, html, socialDigest };
+}
+
+/** Render the same immutable factual snapshot in JSON, Markdown, self-contained HTML, and redacted social digest. */
+export function renderMorningVerdict(
+  snapshot: MorningVerdictSnapshot,
+  options?: RenderMorningVerdictOptions,
+): MorningVerdictArtifacts {
+  const {
+    baseline, scout, verdict, candidate, local, inference, operations,
+    timing, counts, caseFiles, degradedPeriods, humanReviewQueue, scopeAndLimits, recovery,
+  } = snapshot;
+  const diag = snapshot.providerDiagnostic;
+  const repoLabel = redactReportText(options?.repository ?? 'not-recorded-in-ledger', 160);
+  const topAction = humanReviewQueue[0]?.nextAction ?? recovery.instructions;
+  const durationLabel = formatDuration(timing.wallElapsedMs);
+  const safeArtifactLinks = (options?.artifactLinks ?? [])
+    .map(link => ({ label: redactReportText(link.label, 128), href: safeHref(link.href) }))
+    .filter((link): link is { label: string; href: string } => link.href !== null);
+
+  const facts: string[] = [
+    `Mission ${snapshot.missionId}. Terminal status: ${snapshot.terminalStatus.toUpperCase()}. Ledger state ${snapshot.ledgerState}, event ${snapshot.eventCutoff}.`,
+    `Repository: ${repoLabel}. Baseline SHA: ${snapshot.baselineSha}.`,
+    `Counts (distinct latest candidate verdicts): accepted=${counts.accepted}, rejected=${counts.rejected}, blocked=${counts.blocked}. Verified findings: ${counts.verifiedFindings}. Historical attempts (separate): ${counts.historicalAttempts}.`,
+    'Accepted for human review does not mean merged. Auto-merge is prohibited.',
+    `Timing (UTC): start=${timing.startUtc ?? 'unknown'}, end=${timing.endUtc ?? 'unknown'}, wall elapsed=${durationLabel} (active and unattended intervals not separately measured; planned max 7h).`,
+    verdict ? `Latest verdict: ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : 'Verdict pending.',
     ...(candidate?.sealed && candidate.generator === 'tirion' ? ['Tirion generated the candidate and the broker sealed it locally.'] : []),
     baseline ? `Baseline Docker: ${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped. Proof ${baseline.evidenceSha256}.` :
       'Baseline Docker evidence unavailable.',
     ...(scout ? [`Scoped Scout admitted at event ${scout.event}. Evidence ${scout.evidenceSha256}.`] : []),
+    ...(diag ? [`Provider diagnostic: session ${diag.sessionId}, ${diag.provider} ${diag.providerStatus} (${diag.providerReason}), usage reported=${diag.providerUsageReported}, source log SHA-256 ${diag.sourceLogSha256}.`] : []),
     ...(local ? [
       `Candidate scope ${local.scope ? 'passed' : 'failed'} and integrity ${local.integrity ? 'passed' : 'failed'}.`,
       `Candidate static checks: ${local.candidateRule.join(', ')}.`,
@@ -132,19 +833,269 @@ export function renderMorningVerdict(snapshot: ReturnType<typeof readMorningVerd
         : `Independent challenge: ${local.challenge}.`,
       `Candidate Docker regression: ${local.candidateRegression.status}, ${local.candidateRegression.passed ?? 'unknown'} passed, ${local.candidateRegression.skips} skipped.`,
     ] : []),
-    `${inference.counted} provider attempts counted, ${inference.reported} reported, ${inference.unknownReserved} reserved with unknown usage.`,
-    `Actual cash cost is unknown. Owned operations unresolved: ${operations.unresolved} of ${operations.total}.`,
+    `Provider attempts: ${inference.counted} counted, ${inference.reported} reported, ${inference.unknownReserved} reserved with unknown usage.`,
+    `Actual incremental cash cost: unknown. Subscription-covered estimate: unknown. Owned operations unresolved: ${operations.unresolved} of ${operations.total}.`,
+    `Top human action: ${topAction}`,
   ];
-  const timeline = snapshot.timeline.map(event => `${event.timeUtc} · ${event.seq} · ${event.kind}`);
-  const markdown = '# The Morning Verdict\n\n' + facts.map(line => '- ' + escape(line)).join('\n') +
-    '\n\n## Ledger events (UTC)\n\n' + timeline.map(line => '- ' + escape(line)).join('\n') + '\n';
-  const html = '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
-    '<title>The Morning Verdict</title><style>:root{color-scheme:dark;background:#0b1220;color:#e2e8f0;font:1rem/1.55 system-ui,sans-serif}' +
-    'body{margin:auto;max-width:65rem;padding:1rem;overflow-wrap:anywhere}h1{color:#e8ba83}textarea{box-sizing:border-box;width:100%;min-height:8rem}' +
-    ':focus-visible{outline:2px solid #e8ba83}@media print{:root{background:white;color:black}h1{color:black}textarea{display:none}}</style>' +
-    '<main><h1>The Morning Verdict</h1><ul>' + facts.map(line => `<li>${escape(line)}</li>`).join('') +
-    '</ul><details open><summary>Ledger events (UTC)</summary><ol>' + timeline.map(line => `<li>${escape(line)}</li>`).join('') +
-    '</ol></details><label for="digest">Selectable Markdown digest</label><textarea id="digest" readonly>' +
-    escape(markdown) + '</textarea></main></html>\n';
-  return { json: JSON.stringify(snapshot, null, 2) + '\n', markdown, html };
+
+  const timelineLines = snapshot.timeline.map(event => `${event.timeUtc} · #${event.seq} · ${event.kind}`);
+  const caseMarkdown = caseFiles.map(cf => {
+    const lines = [
+      `### ${escapeHtml(cf.title)} [${cf.category.toUpperCase()} · ${cf.verdict.toUpperCase()}]`,
+      `- ID: ${escapeHtml(cf.id)}`,
+      `- Reason: ${escapeHtml(cf.reason)}`,
+      `- Baseline SHA: ${escapeHtml(cf.baselineSha)}`,
+      `- Candidate SHA: ${escapeHtml(cf.headSha ?? 'unavailable')}`,
+      `- Seeded finding: ${cf.seeded ? 'yes (disclosed benchmark seed)' : 'no'}`,
+      `- Evidence IDs: ${cf.evidenceIds.length ? cf.evidenceIds.map(escapeHtml).join(', ') : 'none'}`,
+      ...(cf.pendingDependencies.length ? [`- Pending dependencies: ${cf.pendingDependencies.map(escapeHtml).join('; ')}`] : []),
+      `- Next action: ${escapeHtml(cf.nextAction)}`,
+    ];
+    return lines.join('\n');
+  });
+
+  const queueMarkdown = humanReviewQueue.map(item =>
+    `${item.rank}. [P${item.priority} ${item.category}] ${escapeHtml(item.title)} — ${escapeHtml(item.reason)} | Next: ${escapeHtml(item.nextAction)}`);
+
+  const markdown = [
+    '# The Morning Verdict',
+    ...(options?.reportMode === 'fixture' ? ['', '> **FIXTURE REPORT** — Deterministic test fixture, not live mission evidence.'] : []),
+    ...(options?.generatedAtUtc ? ['', `Snapshot generated (UTC): ${escapeHtml(options.generatedAtUtc)}`] : []),
+    '',
+    ...facts.map(line => `- ${escapeHtml(line)}`),
+    '',
+    '## Case files',
+    '',
+    ...(caseMarkdown.length ? caseMarkdown : ['- No case files recorded.']),
+    '',
+    '## Human review queue',
+    '',
+    ...(queueMarkdown.length ? queueMarkdown : ['- Queue empty.']),
+    '',
+    '## Degraded periods',
+    '',
+    ...(degradedPeriods.length
+      ? degradedPeriods.map(d => `- ${escapeHtml(d.timeUtc)} · #${d.seq} · ${escapeHtml(d.kind)} (${escapeHtml(d.reason)})`)
+      : ['- None recorded in ledger events.']),
+    '',
+    '## Scope and limitations',
+    '',
+    ...scopeAndLimits.exploredScope.map(s => `- Explored: ${escapeHtml(s)}`),
+    ...scopeAndLimits.unexploredScope.map(s => `- Unexplored: ${escapeHtml(s)}`),
+    ...scopeAndLimits.limitations.map(s => `- Limit: ${escapeHtml(s)}`),
+    '',
+    '## Recovery handover',
+    '',
+    `- ${escapeHtml(recovery.instructions)}`,
+    '',
+    '## Ledger events (UTC)',
+    '',
+    ...timelineLines.map(line => `- ${escapeHtml(line)}`),
+    '',
+  ].join('\n');
+
+  const socialDigest = [
+    '# ARIMA Mission Digest (Redacted — Human Approval Required)',
+    '',
+    options?.reportMode === 'fixture'
+      ? 'Status: **Fixture / Test Only** (not live mission evidence).'
+      : `Status: **${snapshot.terminalStatus.toUpperCase()}** (partial/blocked outcomes reported honestly).`,
+    `- Accepted candidates for human review: ${counts.accepted} (never auto-merged)`,
+    `- Rejected candidates: ${counts.rejected}`,
+    `- Blocked candidates: ${counts.blocked}`,
+    `- Verified findings: ${counts.verifiedFindings}`,
+    `- Provider attempts counted: ${inference.counted} (${inference.unknownReserved} unknown reserved)`,
+    '- Actual incremental cash cost: unknown (default ceiling INR 0)',
+    `- Wall elapsed (UTC ledger span): ${durationLabel}`,
+    `- Next action: ${redactReportText(topAction, 240)}`,
+    '',
+    '_Do not publish without explicit human review and approval._',
+    '',
+  ].join('\n');
+
+  const caseHtml = caseFiles.length
+    ? caseFiles.map(cf => `<details class="case"${cf.category === 'current' ? ' open' : ''}>` +
+        `<summary><span class="badge ${verdictBadgeClass(cf.verdict)}">${escapeHtml(cf.verdict.toUpperCase())}</span> ` +
+        `<span class="tag">${escapeHtml(cf.category)}</span> ${escapeHtml(cf.title)}</summary>` +
+        `<div class="case-body"><dl>` +
+        `<dt>Case ID</dt><dd><code>${escapeHtml(cf.id)}</code></dd>` +
+        `<dt>Reason</dt><dd>${escapeHtml(cf.reason)}</dd>` +
+        `<dt>Baseline SHA</dt><dd><code>${escapeHtml(cf.baselineSha)}</code></dd>` +
+        `<dt>Candidate SHA</dt><dd><code>${escapeHtml(cf.headSha ?? 'unavailable')}</code></dd>` +
+        `<dt>Seeded</dt><dd>${cf.seeded ? 'Yes (disclosed seed)' : 'No'}</dd>` +
+        `<dt>Evidence IDs</dt><dd>${cf.evidenceIds.length ? cf.evidenceIds.map(id => `<code>${escapeHtml(id)}</code>`).join(' ') : 'none'}</dd>` +
+        `</dl>` +
+        `<h3>Evidence chain</h3><ol class="chain">` +
+        cf.evidenceChain.map(step => `<li><span class="badge ${verdictBadgeClass(step.status)}">${escapeHtml(step.status.toUpperCase())}</span> <strong>${escapeHtml(step.stage)}:</strong> ${escapeHtml(step.detail)}</li>`).join('') +
+        `</ol>` +
+        (cf.pendingDependencies.length ? `<h3>Pending dependencies</h3><ul>${cf.pendingDependencies.map(p => `<li>${escapeHtml(p)}</li>`).join('')}</ul>` : '') +
+        `<p><strong>Next action:</strong> ${escapeHtml(cf.nextAction)}</p></div></details>`).join('')
+    : '<p class="muted">No case files recorded.</p>';
+
+  const queueHtml = humanReviewQueue.length
+    ? `<ol class="queue">${humanReviewQueue.map(item =>
+        `<li><span class="badge ${item.priority === 1 ? 'badge-rejected' : item.priority === 2 ? 'badge-accepted' : 'badge-blocked'}">` +
+        `P${item.priority} ${escapeHtml(item.category)}</span> <strong>${escapeHtml(item.title)}</strong>` +
+        `<p>${escapeHtml(item.reason)}</p>` +
+        `<p class="muted">Evidence: ${item.evidenceIds.map(id => `<code>${escapeHtml(id)}</code>`).join(' ')}</p>` +
+        `<p><strong>Next action:</strong> ${escapeHtml(item.nextAction)}</p></li>`).join('')}</ol>`
+    : '<p class="muted">Queue empty.</p>';
+
+  const degradedHtml = degradedPeriods.length
+    ? `<ul>${degradedPeriods.map(d => `<li><code>${escapeHtml(d.timeUtc)}</code> · #${d.seq} · <strong>${escapeHtml(d.kind)}</strong> — ${escapeHtml(d.reason)}</li>`).join('')}</ul>`
+    : '<p class="muted">No degraded intervals recorded in ledger events.</p>';
+
+  const linksHtml = safeArtifactLinks.length
+    ? `<section class="card" id="artifacts"><h2>Referenced artifacts</h2><ul>${safeArtifactLinks.map(l => `<li>${renderSafeLink(l.label, l.href)}</li>`).join('')}</ul></section>`
+    : '';
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Morning Verdict — ${escapeHtml(snapshot.missionId)}</title>
+<style>
+:root{color-scheme:dark;--bg:#0B1220;--surface:#172131;--border:#2A3950;--sunrise:#E8BA83;--text:#E2E8F0;--muted:#94A3B8;--accepted:#86EFAC;--rejected:#FCA5A5;--blocked:#FBBF24;--unknown:#94A3B8}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:1rem/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow-wrap:anywhere}
+body{max-width:72rem;margin:0 auto;padding:1rem}
+a{color:var(--sunrise)}
+:focus-visible{outline:2px solid var(--sunrise);outline-offset:2px}
+nav{display:flex;flex-wrap:wrap;gap:.75rem;margin-bottom:1rem;font-size:.9rem}
+.hero{background:linear-gradient(135deg,#0B1220 0%,#172131 68%,#3B2B1E 100%);border:1px solid var(--border);border-radius:.75rem;padding:1.25rem;margin-bottom:1rem}
+h1{margin:.25rem 0;color:var(--sunrise);font-size:1.75rem}
+h2{margin:0 0 .75rem;color:var(--sunrise);font-size:1.2rem}
+h3{margin:.75rem 0 .4rem;font-size:1rem}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr));gap:.65rem;margin:1rem 0}
+.kpi{background:rgba(11,18,32,.72);border:1px solid var(--border);border-radius:.5rem;padding:.65rem}
+.kpi .label{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.kpi .val{font-size:1.15rem;font-weight:700;margin-top:.15rem}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:.75rem;padding:1rem;margin-bottom:1rem}
+.badge{display:inline-block;padding:.1rem .45rem;border-radius:.35rem;font-size:.75rem;font-weight:700;border:1px solid currentColor;letter-spacing:.03em;margin-right:.35rem}
+.badge-accepted{color:var(--accepted)}
+.badge-rejected{color:var(--rejected)}
+.badge-blocked{color:var(--blocked)}
+.badge-unknown{color:var(--unknown)}
+.tag{display:inline-block;font-size:.72rem;color:var(--muted);margin-right:.35rem;text-transform:uppercase}
+.muted{color:var(--muted)}
+.notice{border-left:3px solid var(--sunrise);padding:.5rem .75rem;background:rgba(232,186,131,.08);margin:.75rem 0;font-size:.92rem}
+details.case{background:#0F1829;border:1px solid var(--border);border-radius:.5rem;padding:.65rem .85rem;margin-bottom:.65rem}
+details.case>summary{cursor:pointer;font-weight:600}
+.case-body dl{display:grid;grid-template-columns:minmax(7rem,11rem) 1fr;gap:.25rem .75rem;margin:.6rem 0}
+.case-body dt{color:var(--muted);font-size:.85rem}
+.case-body dd{margin:0}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85em;word-break:break-all}
+ol.chain,ol.queue,ol.timeline{padding-left:1.25rem;margin:.4rem 0}
+ol.timeline li{padding:.15rem 0;border-bottom:1px solid rgba(42,57,80,.5)}
+button{background:var(--surface);color:var(--sunrise);border:1px solid var(--sunrise);border-radius:.4rem;padding:.45rem .8rem;font:inherit;font-size:.9rem;cursor:pointer;margin-bottom:.5rem}
+textarea{width:100%;min-height:11rem;background:#0B1220;color:var(--text);border:1px solid var(--border);border-radius:.4rem;padding:.6rem;font:0.85rem/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+@media (max-width:480px){.case-body dl{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media print{
+  :root{color-scheme:light;background:#fff;color:#000}
+  html,body,.hero,.card,details.case,.kpi{background:#fff!important;color:#000!important;border-color:#999!important}
+  h1,h2,a,.badge,.kpi .label,.muted{color:#000!important}
+  nav,button,textarea,#copy-status{display:none!important}
+  details.case>summary{list-style:none}
+  details.case>:not(summary){display:block!important}
+}
+</style>
+</head>
+<body>
+<nav aria-label="Report sections">
+  <a href="#summary">Summary</a>
+  <a href="#cases">Case files</a>
+  <a href="#queue">Human review queue</a>
+  <a href="#timeline">Timeline</a>
+  <a href="#scope">Scope &amp; costs</a>
+  <a href="#digest">Digest</a>
+</nav>
+<main>
+<header class="hero" id="summary">
+  <p class="muted" style="margin:0;font-size:.82rem">ARIMA · Offline deterministic handover · UTC${options?.reportMode === 'fixture' ? ' · <strong>FIXTURE ONLY</strong>' : ''}</p>
+  <h1>The Morning Verdict</h1>
+  <p style="margin:.25rem 0 .6rem">
+    <span class="badge ${verdictBadgeClass(snapshot.terminalStatus)}">${escapeHtml(snapshot.terminalStatus.toUpperCase())}</span>
+    Mission <strong><code>${escapeHtml(snapshot.missionId)}</code></strong> · Event cutoff <code>#${snapshot.eventCutoff}</code>
+  </p>
+  <p style="margin:.2rem 0;font-size:.92rem">Repository: <code>${escapeHtml(repoLabel)}</code> · Baseline: <code>${escapeHtml(snapshot.baselineSha)}</code></p>
+  <div class="kpis">
+    <div class="kpi"><div class="label">Accepted (draft)</div><div class="val badge-accepted">${counts.accepted}</div></div>
+    <div class="kpi"><div class="label">Rejected</div><div class="val badge-rejected">${counts.rejected}</div></div>
+    <div class="kpi"><div class="label">Blocked</div><div class="val badge-blocked">${counts.blocked}</div></div>
+    <div class="kpi"><div class="label">Verified findings</div><div class="val">${counts.verifiedFindings}</div></div>
+    <div class="kpi"><div class="label">Historical attempts</div><div class="val badge-unknown">${counts.historicalAttempts}</div></div>
+    <div class="kpi"><div class="label">Wall elapsed</div><div class="val">${escapeHtml(durationLabel)}</div></div>
+    <div class="kpi"><div class="label">Cash cost (INR)</div><div class="val badge-unknown">unknown</div></div>
+    <div class="kpi"><div class="label">Provider requests</div><div class="val">${inference.counted} (${inference.unknownReserved} unk)</div></div>
+  </div>
+  <div class="notice"><strong>Top human action:</strong> ${escapeHtml(topAction)}<br><span class="muted">Accepted for review never means merged. Auto-merge is prohibited.</span></div>
+</header>
+
+<section class="card" id="cases">
+  <h2>Case files</h2>
+  ${caseHtml}
+</section>
+
+<section class="card" id="queue">
+  <h2>Human review queue</h2>
+  <p class="muted" style="margin-top:0;font-size:.88rem">Safety and authorization blockers first, then verified drafts, then blocked investigations. No merge button is provided.</p>
+  ${queueHtml}
+</section>
+
+<section class="card" id="degraded">
+  <h2>Degraded intervals &amp; recovery</h2>
+  ${degradedHtml}
+  <p><strong>Recovery handover:</strong> ${escapeHtml(recovery.instructions)}</p>
+</section>
+
+<section class="card" id="timeline">
+  <h2>Overnight timeline (UTC)</h2>
+  <p class="muted" style="margin-top:0;font-size:.88rem">Ordered recorded ledger events only; no continuous activity is inferred between events. Start: <code>${escapeHtml(timing.startUtc ?? 'unknown')}</code> · End: <code>${escapeHtml(timing.endUtc ?? 'unknown')}</code></p>
+  <details open>
+    <summary>Ledger events (${timelineLines.length})</summary>
+    <ol class="timeline">${timelineLines.map(line => `<li><code>${escapeHtml(line)}</code></li>`).join('')}</ol>
+  </details>
+</section>
+
+<section class="card" id="scope">
+  <h2>Scope, costs &amp; limitations</h2>
+  <h3>Costs &amp; accounting</h3>
+  <ul>
+    <li>Provider attempts counted: <strong>${inference.counted}</strong> (reported: ${inference.reported}, reserved with unknown usage: ${inference.unknownReserved})</li>
+    <li>Actual incremental cash spend: <strong>unknown</strong> (default mission ceiling INR 0)</li>
+    <li>Subscription-covered estimate: <strong>unknown</strong></li>
+    <li>Owned operations unresolved: <strong>${operations.unresolved}</strong> of ${operations.total}</li>
+  </ul>
+  <h3>Explored scope</h3>
+  <ul>${scopeAndLimits.exploredScope.length ? scopeAndLimits.exploredScope.map(s => `<li>${escapeHtml(s)}</li>`).join('') : '<li class="muted">None recorded.</li>'}</ul>
+  <h3>Unexplored scope</h3>
+  <ul>${scopeAndLimits.unexploredScope.length ? scopeAndLimits.unexploredScope.map(s => `<li>${escapeHtml(s)}</li>`).join('') : '<li class="muted">None recorded.</li>'}</ul>
+  <h3>Limitations</h3>
+  <ul>${scopeAndLimits.limitations.map(s => `<li>${escapeHtml(s)}</li>`).join('')}</ul>
+</section>
+
+${linksHtml}
+
+<section class="card" id="digest">
+  <h2>Copyable Markdown digest</h2>
+  <button type="button" id="copy-digest">Copy Markdown digest</button>
+  <span id="copy-status" class="muted" role="status" aria-live="polite" style="margin-left:.5rem;font-size:.85rem"></span>
+  <label for="digest-text" class="muted" style="display:block;font-size:.85rem;margin-bottom:.25rem">Selectable Markdown fallback (works offline and under file://)</label>
+  <textarea id="digest-text" readonly>${escapeHtml(markdown)}</textarea>
+</section>
+</main>
+<script>
+(function(){var b=document.getElementById('copy-digest'),t=document.getElementById('digest-text'),s=document.getElementById('copy-status');if(!b||!t||!s)return;b.addEventListener('click',function(){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t.value).then(function(){s.textContent='Copied to clipboard.';},function(){t.focus();t.select();s.textContent='Clipboard unavailable; text selected for manual copy.';});}else{t.focus();t.select();s.textContent='Clipboard unavailable; text selected for manual copy.';}});})();
+</script>
+</body>
+</html>
+`;
+
+  return { json: JSON.stringify(snapshot, null, 2) + '\n', markdown, html, socialDigest };
+}
+
+export function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
 }
