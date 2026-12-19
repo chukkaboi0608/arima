@@ -7,6 +7,7 @@ import {
   type BaselineDockerExecOptions,
   type BaselineDockerExecResult,
 } from '../adapters/baseline-docker-exec.js';
+import { baselineDependencyPath } from '../baseline-install-layout.js';
 import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { exact, matches, sha } from '../m2/contracts.js';
 import {
@@ -24,75 +25,98 @@ const MAX_RUNNER_TIMEOUT_MS = 30_000;
 const MAX_STDOUT_BYTES = 64 * 1024;
 const BLACK_BOX_OWNER_LABEL = 'arima.m3.blackbox-owner';
 const RUNNER_VERSION = 'docker-p0-v1';
+const PYTHON_BIN = '/usr/local/bin/python';
+const WORK_DIR = '/work';
 
 // Fixed, auditable P0 structured PyTransitions runner. Never executes arbitrary code from input.
-const EMBEDDED_PYTRANSITIONS_RUNNER = [
-  'import json, sys',
-  'from transitions import Machine',
-  'from transitions.extensions import LockedMachine',
-  'spec = json.load(sys.stdin)',
-  'states = spec["states"]',
-  'queued = bool(spec["queued"])',
-  'models = {}',
-  'traces = {}',
-  'toggle = set()',
-  'class _Box:',
-  '    pass',
-  'def _make_guard(name, key):',
-  '    def _g():',
-  '        if name == "deny": return False',
-  '        if name == "toggle_once":',
-  '            if key in toggle: return False',
-  '            toggle.add(key); return True',
-  '        return True',
-  '    return _g',
-  'def _make_cb(label, trace, behavior, stage):',
-  '    def _cb():',
-  '        trace.append(label)',
-  '        if behavior == "throw_before_change" and stage == "before": raise RuntimeError("controlled_before")',
-  '        if behavior == "throw_after_change" and stage == "after": raise RuntimeError("controlled_after")',
-  '    return _cb',
-  'def _build(mid):',
-  '    m = _Box(); t = []',
-  '    tr = []',
-  '    for rule in spec["transitions"]:',
-  '        item = {"trigger": rule["trigger"], "source": rule["source"], "dest": rule["dest"]}',
-  '        if "guard" in rule:',
-  '            item["conditions"] = [_make_guard(rule["guard"], f"{mid}:{rule[\'trigger\']}:{rule[\'source\']}")]',
-  '        cb = rule.get("callback", "none")',
-  '        item["before"] = [_make_cb(f"before:{rule[\'trigger\']}", t, cb, "before")]',
-  '        item["after"] = [_make_cb(f"after:{rule[\'trigger\']}", t, cb, "after")]',
-  '        tr.append(item)',
-  '    mach = Machine(model=m, states=states, transitions=tr, initial=spec["initialState"], queued=queued, send_event=False)',
-  '    models[mid] = (m, mach); traces[mid] = t',
-  'for mid in spec["modelIds"]: _build(mid)',
-  'obs = []',
-  'for idx, op in enumerate(spec["operations"]):',
-  '    kind = op["op"]; mid = op["model"]',
-  '    if kind == "add_model":',
-  '        if mid not in models: _build(mid)',
-  '        m, _ = models[mid]',
-  '        obs.append({"index":idx,"op":kind,"model":mid,"returned":True,"state":m.state,"trace":list(traces[mid]),"exceptionCategory":"none"})',
-  '    elif mid not in models:',
-  '        obs.append({"index":idx,"op":kind,"model":mid,"returned":False,"state":None,"trace":[],"exceptionCategory":"invalid_operation"})',
-  '    elif kind == "remove_model":',
-  '        m, mach = models.pop(mid); mach.remove_model(m)',
-  '        obs.append({"index":idx,"op":kind,"model":mid,"returned":True,"state":None,"trace":list(traces.pop(mid, [])),"exceptionCategory":"none"})',
-  '    elif kind == "get_state":',
-  '        m, _ = models[mid]',
-  '        obs.append({"index":idx,"op":kind,"model":mid,"returned":m.state,"state":m.state,"trace":list(traces[mid]),"exceptionCategory":"none"})',
-  '    elif kind == "read_trace":',
-  '        m, _ = models[mid]',
-  '        obs.append({"index":idx,"op":kind,"model":mid,"returned":list(traces[mid]),"state":m.state,"trace":list(traces[mid]),"exceptionCategory":"none"})',
-  '    else:',
-  '        m, _ = models[mid]; exc = "none"; ret = False',
-  '        try:',
-  '            ret = bool(getattr(m, op["trigger"])())',
-  '        except RuntimeError as e:',
-  '            exc = "controlled_before_change" if str(e) == "controlled_before" else "controlled_after_change"',
-  '        obs.append({"index":idx,"op":kind,"model":mid,"returned":ret,"state":m.state,"trace":list(traces[mid]),"exceptionCategory":exc})',
-  'json.dump({"schemaVersion":1,"observations":obs}, sys.stdout, separators=(",",":"))',
-].join('\n');
+// The canonicalized ExperimentSpec JSON is passed strictly as base64 data.
+function buildPythonRunnerScript(specJsonBase64: string): string {
+  if (!/^[A-Za-z0-9+/=]+$/u.test(specJsonBase64)) {
+    throw new Error('Invalid base64 experiment payload.');
+  }
+  return [
+    'import base64, json, sys',
+    `sys.path.append(${JSON.stringify(baselineDependencyPath)})`,
+    `sys.path.append(${JSON.stringify(WORK_DIR)})`,
+    'from transitions import Machine',
+    `spec = json.loads(base64.b64decode("${specJsonBase64}").decode("utf-8"))`,
+    'states = spec["states"]',
+    'queued = bool(spec["queued"])',
+    'models = {}',
+    'traces = {}',
+    'toggle = set()',
+    'class _Box:',
+    '    pass',
+    'def _make_guard(name, key):',
+    '    def _g():',
+    '        if name == "deny": return False',
+    '        if name == "toggle_once":',
+    '            if key in toggle: return False',
+    '            toggle.add(key); return True',
+    '        return True',
+    '    return _g',
+    'def _make_cb(label, trace, behavior, stage):',
+    '    def _cb():',
+    '        trace.append(label)',
+    '        if behavior == "throw_before_change" and stage == "before": raise RuntimeError("controlled_before")',
+    '        if behavior == "throw_after_change" and stage == "after": raise RuntimeError("controlled_after")',
+    '    return _cb',
+    'pending_enqueue = {}',
+    'def _build(mid):',
+    '    m = _Box(); t = []',
+    '    tr = []',
+    '    for rule in spec["transitions"]:',
+    '        item = {"trigger": rule["trigger"], "source": rule["source"], "dest": rule["dest"]}',
+    '        if "guard" in rule:',
+    '            item["conditions"] = [_make_guard(rule["guard"], f"{mid}:{rule[\'trigger\']}:{rule[\'source\']}")]',
+    '        cb = rule.get("callback", "none")',
+    '        def _make_after(m_ref, trig, t_ref, cb_b):',
+    '            def _a():',
+    '                t_ref.append(f"after:{trig}")',
+    '                enq = pending_enqueue.pop(mid, None)',
+    '                if enq is not None:',
+    '                    getattr(m_ref, enq)()',
+    '                if cb_b == "throw_after_change": raise RuntimeError("controlled_after")',
+    '            return _a',
+    '        item["before"] = [_make_cb(f"before:{rule[\'trigger\']}", t, cb, "before")]',
+    '        item["after"] = [_make_after(m, rule["trigger"], t, cb)]',
+    '        tr.append(item)',
+    '    mach = Machine(model=m, states=states, transitions=tr, initial=spec["initialState"], queued=queued, send_event=False)',
+    '    models[mid] = (m, mach); traces[mid] = t',
+    'for mid in spec["modelIds"]: _build(mid)',
+    'obs = []',
+    'for idx, op in enumerate(spec["operations"]):',
+    '    kind = op["op"]; mid = op["model"]',
+    '    if kind == "add_model":',
+    '        if mid not in models: _build(mid)',
+    '        m, _ = models[mid]',
+    '        obs.append({"index":idx,"op":kind,"model":mid,"returned":True,"state":m.state,"trace":list(traces[mid]),"exceptionCategory":"none"})',
+    '    elif mid not in models:',
+    '        obs.append({"index":idx,"op":kind,"model":mid,"returned":False,"state":None,"trace":[],"exceptionCategory":"invalid_operation"})',
+    '    elif kind == "remove_model":',
+    '        pending_enqueue.pop(mid, None)',
+    '        m, mach = models.pop(mid); mach.remove_model(m)',
+    '        obs.append({"index":idx,"op":kind,"model":mid,"returned":True,"state":None,"trace":list(traces.pop(mid, [])),"exceptionCategory":"none"})',
+    '    elif kind == "get_state":',
+    '        m, _ = models[mid]',
+    '        obs.append({"index":idx,"op":kind,"model":mid,"returned":m.state,"state":m.state,"trace":list(traces[mid]),"exceptionCategory":"none"})',
+    '    elif kind == "read_trace":',
+    '        m, _ = models[mid]',
+    '        obs.append({"index":idx,"op":kind,"model":mid,"returned":list(traces[mid]),"state":m.state,"trace":list(traces[mid]),"exceptionCategory":"none"})',
+    '    else:',
+    '        m, _ = models[mid]; exc = "none"; ret = False',
+    '        if "enqueueTrigger" in op:',
+    '            pending_enqueue[mid] = op["enqueueTrigger"]',
+    '        try:',
+    '            ret = bool(getattr(m, op["trigger"])())',
+    '        except RuntimeError as e:',
+    '            exc = "controlled_before_change" if str(e) == "controlled_before" else "controlled_after_change"',
+    '        finally:',
+    '            pending_enqueue.pop(mid, None)',
+    '        obs.append({"index":idx,"op":kind,"model":mid,"returned":ret,"state":m.state,"trace":list(traces[mid]),"exceptionCategory":exc})',
+    'json.dump({"schemaVersion":1,"observations":obs}, sys.stdout, separators=(",",":"))',
+  ].join('\n');
+}
 
 export type BlackBoxDockerExec = (
   command: BaselineDockerCommand,
@@ -121,29 +145,31 @@ export function buildBlackBoxDockerPlan(
     throw new Error('Invalid black-box Docker plan.');
   }
   const canonicalSpec = parseBlackBoxExperimentJson(JSON.stringify(spec));
-  const payloadBytes = Buffer.from(JSON.stringify(canonicalSpec), 'utf8');
+  const specJsonBase64 = Buffer.from(JSON.stringify(canonicalSpec), 'utf8').toString('base64');
+  const payloadBytes = Buffer.from(buildPythonRunnerScript(specJsonBase64), 'utf8');
   const containerName = `arima-m3-blackbox-${owner}`;
   const createArgs = Object.freeze([
     'create',
     '--name', containerName,
     '--label', `${BLACK_BOX_OWNER_LABEL}=${owner}`,
+    '--pull=never',
     '--network=none',
     '--read-only',
+    '--ipc=none',
     '--user=65534:65534',
+    `--workdir=${WORK_DIR}`,
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
+    '--no-healthcheck',
     '--cpus=2',
     '--memory=2g',
     '--memory-swap=2g',
     '--pids-limit=128',
     '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,uid=65534,gid=65534,mode=0700',
     '--interactive',
-    '--attach=STDIN',
-    '--attach=STDOUT',
-    '--attach=STDERR',
-    '--entrypoint=python3',
+    `--entrypoint=${PYTHON_BIN}`,
     imageId,
-    '-I', '-B', '-S', '-c', EMBEDDED_PYTRANSITIONS_RUNNER,
+    '-I', '-B', '-S', '-',
   ]);
   return Object.freeze({ containerName, owner, imageId, timeoutMs, createArgs, payloadBytes });
 }
@@ -288,5 +314,30 @@ export function validateBlackRedRoleIsolation(blackRedRoot: string, protectedPat
         throw new Error('Symlinks are forbidden inside black-red role root.');
       }
     }
+  });
+}
+
+/** Authorized production entry point for Docker-backed Black Red behavioral discovery.
+ * Enforces S03 role isolation before launching the isolated PyTransitions container. */
+export async function runAuthorizedBlackBoxExperiment(options: Readonly<{
+  blackRedRoot: string;
+  protectedPaths: readonly string[];
+  imageId: string;
+  targetSha: string;
+  spec: ExperimentSpec;
+  seed: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  docker?: BlackBoxDockerExec;
+}>): Promise<ExperimentResult> {
+  validateBlackRedRoleIsolation(options.blackRedRoot, options.protectedPaths);
+  return runBlackBoxInDocker({
+    imageId: options.imageId,
+    targetSha: options.targetSha,
+    spec: options.spec,
+    seed: options.seed,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.docker ? { docker: options.docker } : {}),
   });
 }

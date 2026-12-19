@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   buildBlackBoxDockerPlan,
+  runAuthorizedBlackBoxExperiment,
   runBlackBoxInDocker,
   validateBlackRedRoleIsolation,
   type BlackBoxDockerExec,
@@ -26,18 +27,26 @@ const validSpec: ExperimentSpec = {
 test('black-box Docker plan enforces full N10/S03 isolation flags and rejects invalid image IDs', () => {
   const plan = buildBlackBoxDockerPlan(IMAGE_ID, validSpec, 5_000, '0'.repeat(32));
   for (const flag of [
+    '--pull=never',
     '--network=none',
     '--read-only',
+    '--ipc=none',
     '--user=65534:65534',
+    '--workdir=/work',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
+    '--no-healthcheck',
     '--cpus=2',
     '--memory=2g',
     '--memory-swap=2g',
     '--pids-limit=128',
+    '--entrypoint=/usr/local/bin/python',
   ]) {
     assert.ok(plan.createArgs.includes(flag), `Missing required isolation flag: ${flag}`);
   }
+  assert.ok(!plan.createArgs.includes('-c'), 'Must pass runner script over stdin instead of -c');
+  assert.ok(plan.createArgs.includes('-'), 'Must execute python script from stdin');
+  assert.ok(Buffer.from(plan.payloadBytes).toString('utf8').includes('/arima-install/deps'));
   assert.throws(() => buildBlackBoxDockerPlan('python:3.14-slim', validSpec));
   assert.throws(() => buildBlackBoxDockerPlan(IMAGE_ID, validSpec, 60_000));
 });
@@ -140,4 +149,40 @@ test('validateBlackRedRoleIsolation enforces S03 disjointness, mode, and zero MC
   // Symlink inside role root fails
   symlinkSync(target, join(brRoot, 'link'));
   assert.throws(() => validateBlackRedRoleIsolation(brRoot, [target]));
+});
+
+test('runAuthorizedBlackBoxExperiment validates isolation before calling Docker', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'arima-br-auth-'));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const brRoot = join(root, 'br');
+  const target = join(root, 'target');
+  mkdirSync(brRoot, { mode: 0o700 });
+  mkdirSync(target, { mode: 0o700 });
+  let dockerCalled = false;
+  const mockDocker: BlackBoxDockerExec = async (cmd) => {
+    dockerCalled = true;
+    return {
+      ok: true, exitCode: 0, exitSignal: null, timedOut: false, aborted: false,
+      stdout: {
+        bytes: Buffer.from(cmd === 'start' ? JSON.stringify({
+          schemaVersion: 1,
+          observations: [{ index: 0, op: 'trigger', model: 'm1', returned: true, state: 'active', trace: [], exceptionCategory: 'none' }],
+        }) : ''),
+        truncated: false,
+      },
+      stderr: { bytes: Buffer.alloc(0), truncated: false },
+    };
+  };
+  await assert.rejects(() => runAuthorizedBlackBoxExperiment({
+    blackRedRoot: target, protectedPaths: [target], imageId: IMAGE_ID, targetSha: BASELINE_SHA, spec: validSpec, seed: 1, docker: mockDocker,
+  }));
+  assert.equal(dockerCalled, false);
+
+  const ok = await runAuthorizedBlackBoxExperiment({
+    blackRedRoot: brRoot, protectedPaths: [target], imageId: IMAGE_ID, targetSha: BASELINE_SHA, spec: validSpec, seed: 1, docker: mockDocker,
+  });
+  assert.equal(dockerCalled, true);
+  assert.equal(ok.origin, 'live');
+  assert.equal(ok.status, 'pass');
 });

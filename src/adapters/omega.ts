@@ -1,7 +1,34 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint } from '@future-agi/omega-core';
-import type { LedgerStore, Mission, MissionPins, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
+import type { MissionConfig } from '../contracts/mission.js';
+import type { LedgerStore, Mission, MissionPins, MissionState, OperationIntent, OperationIntentDescriptor } from '../ledger/store.js';
 import { baselinePins, isBaselineSha } from '../contracts/baseline-pins.js';
+import { runAuthorizedBlackBoxExperiment, type BlackBoxDockerExec } from '../local/production-m3-runner.js';
+import { adjudicateHypothesis, correlateAndDeduplicate } from '../m3/adjudication.js';
+import { runSimulatedBlackBoxExperiment, type SimulatedFault } from '../m3/black-box-runner.js';
+import type { ExperimentResult, Finding, Hypothesis, Invariant } from '../m3/contracts.js';
+import { loadMemoryForBaseline, type MemorySnapshot } from '../m4/memory.js';
+import {
+  evaluateOvernightReadiness,
+  summarizeUnattendedInterval,
+  type HeartbeatRecord,
+  type InterventionRecord,
+  type OvernightReadinessInput,
+  type OvernightReadinessReport,
+  type UnattendedIntervalSummary,
+} from '../m4/overnight-readiness.js';
+import { hydrateSchedulerFromLedger } from '../m4/production-gate.js';
+import {
+  canTransitionMissionState,
+  classifyProviderFailure,
+  MAX_TRANSIENT_RETRIES,
+  type DegradedInterval,
+  type ProviderFailureDecision,
+  type ProviderFailureInput,
+  type ResourceLimits,
+  type ResourceSnapshot,
+  type SchedulableTask,
+} from '../m4/scheduler.js';
 
 const states = ['CREATED', 'PREFLIGHT', 'BASELINED'] as const;
 const nodes = ['preflight', 'baseline'] as const;
@@ -250,6 +277,540 @@ export async function runSupervisedM1Worker<T>(execute: (runId: string) => Promi
     throw new Error('Omega worker workflow did not succeed.');
   }
   return completed.value;
+}
+
+export type ScheduledTaskOutcome =
+  | { readonly status: 'completed'; readonly remoteId?: string }
+  | { readonly status: 'uncertain'; readonly reason: string }
+  | {
+    readonly status: 'provider-failure';
+    readonly httpStatus?: number;
+    readonly providerStatus?: string;
+    readonly timedOut?: boolean;
+    readonly retryAfterMs?: number;
+    readonly operationOutcome: NonNullable<ProviderFailureInput['operationOutcome']>;
+    readonly affectedRoles?: readonly string[];
+  };
+
+export interface ScheduledMissionTask extends SchedulableTask {
+  readonly findingFingerprint?: string;
+  readonly blackBox?: Readonly<{
+    readonly hypothesis: Hypothesis;
+    readonly oracle?: Invariant;
+    readonly seed?: number;
+    readonly timeoutMs?: number;
+    readonly simulatedFault?: SimulatedFault;
+  }>;
+  readonly execute?: (context: Readonly<{
+    readonly mode: 'normal' | 'degraded-deterministic';
+    readonly origin: 'live' | 'simulated';
+    readonly omegaRunId: string;
+    readonly activeInvariants: readonly Invariant[];
+    readonly signal?: AbortSignal;
+  }>) => Promise<ScheduledTaskOutcome>;
+}
+
+export interface ScheduledMissionOptions {
+  readonly origin: 'live' | 'simulated';
+  readonly tasks: readonly ScheduledMissionTask[];
+  readonly resources: () => ResourceSnapshot;
+  readonly readiness?: OvernightReadinessInput;
+  readonly requireOvernightReadiness?: boolean;
+  readonly memory?: MemorySnapshot;
+  readonly blackRedIsolation?: Readonly<{
+    readonly blackRedRoot: string;
+    readonly protectedPaths: readonly string[];
+    readonly imageId: string;
+    readonly docker?: BlackBoxDockerExec;
+  }>;
+  readonly clock?: Readonly<{
+    readonly nowMs: () => number;
+    readonly monotonicMs: () => number;
+  }>;
+  readonly maxGapMs?: number;
+  readonly isManualRestartDrill?: boolean;
+  readonly novelReserveRatio?: number;
+  readonly limits?: ResourceLimits;
+  readonly signal?: AbortSignal;
+}
+
+export interface ScheduledMissionResult {
+  readonly missionId: string;
+  readonly omegaRunId: string;
+  readonly origin: 'live' | 'simulated';
+  readonly terminalState: MissionState;
+  readonly finalizeReason: string | null;
+  readonly deferReason: string | null;
+  readonly readiness: OvernightReadinessReport | null;
+  readonly memorySummary: {
+    readonly activeInvariants: number;
+    readonly staleInvariants: number;
+    readonly knownFingerprints: number;
+    readonly rejectedPaths: number;
+  } | null;
+  readonly findings: readonly Finding[];
+  readonly completedOperationIds: readonly string[];
+  readonly uncertainOperationIds: readonly string[];
+  readonly skippedCompletedTaskIds: readonly string[];
+  readonly memorySkippedTaskIds: readonly string[];
+  readonly degradedIntervals: readonly DegradedInterval[];
+  readonly providerFailureDecisions: readonly ProviderFailureDecision[];
+  readonly unattendedInterval: UnattendedIntervalSummary;
+  readonly remainingRequests: number | null;
+  readonly providerBudgetOverrun: boolean;
+}
+
+const TERMINAL_STATES = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
+
+function readLedgerEventsBounded(store: LedgerStore, missionId: string) {
+  const events = [];
+  for (let cursor = 0, pageCount = 0; pageCount < 50; pageCount++) {
+    const page = store.listEvents(missionId, cursor, 100);
+    events.push(...page);
+    if (page.length < 100) return events;
+    cursor = page[page.length - 1].seq;
+  }
+  throw new Error('Mission event history exceeded coordinator bound.');
+}
+
+function collectIntervalRecords(store: LedgerStore, missionId: string): {
+  heartbeats: HeartbeatRecord[];
+  interventions: InterventionRecord[];
+} {
+  const heartbeats: HeartbeatRecord[] = [];
+  const interventions: InterventionRecord[] = [];
+  for (const event of readLedgerEventsBounded(store, missionId)) {
+    if (!event.payload) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      const value: unknown = JSON.parse(event.payload);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      parsed = value as Record<string, unknown>;
+    } catch { continue; }
+    if (event.kind === 'mission.heartbeat' &&
+        typeof parsed.utcMs === 'number' && Number.isFinite(parsed.utcMs) &&
+        typeof parsed.monotonicMs === 'number' && Number.isFinite(parsed.monotonicMs)) {
+      heartbeats.push({
+        utcMs: parsed.utcMs,
+        monotonicMs: parsed.monotonicMs,
+        ...(parsed.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}),
+      });
+    } else if (event.kind === 'mission.intervention' &&
+        typeof parsed.utcMs === 'number' && Number.isFinite(parsed.utcMs) &&
+        typeof parsed.reason === 'string') {
+      interventions.push({ utcMs: parsed.utcMs, reason: parsed.reason });
+    }
+  }
+  return { heartbeats, interventions };
+}
+
+function targetStateForTask(kind: SchedulableTask['kind'], degraded: boolean): MissionState {
+  if (degraded) return 'DEGRADED';
+  switch (kind) {
+    case 'discovery': return 'DISCOVERING';
+    case 'adjudication': return 'ADJUDICATING';
+    case 'repair': return 'REPAIRING';
+    case 'challenge': return 'CHALLENGING';
+    case 'deterministic-verification':
+    case 'reconciliation': return 'ADJUDICATING';
+    case 'report': return 'REPORTING';
+  }
+}
+
+/** Run the scheduled M3/M4 mission loop under Omega supervision.
+ * Wires hydrateSchedulerFromLedger, MissionScheduler, cross-run memory invalidation,
+ * overnight readiness gating, authorized Docker-backed Black Red discovery, durable
+ * heartbeats, continuous unattended interval accounting, degraded-mode deterministic
+ * execution, and safe finalization directly into the existing Omega coordinator. */
+export async function runScheduledMissionWorkflow(
+  store: LedgerStore,
+  expected: MissionPins,
+  config: MissionConfig,
+  options: ScheduledMissionOptions,
+): Promise<ScheduledMissionResult> {
+  const { id, configSha256, baselineSha, deadlineUtc } = expected;
+  const { origin, signal } = options;
+  const nowMs = options.clock?.nowMs ?? (() => Date.now());
+  const monotonicMs = options.clock?.monotonicMs ?? (() => Math.floor(performance.now()));
+
+  function requirePinnedMission(): Mission {
+    const mission = store.getMission(id);
+    if (!mission || mission.configSha256 !== configSha256 || mission.baselineSha !== baselineSha ||
+        mission.deadlineUtc !== deadlineUtc) {
+      throw new Error('Mission pins do not match the ledger.');
+    }
+    if (origin === 'live' && config.dataClassification === 'synthetic') {
+      throw new Error('Synthetic mission config cannot run with live origin.');
+    }
+    return mission;
+  }
+
+  let current = requirePinnedMission();
+  if (TERMINAL_STATES.has(current.state)) {
+    throw new Error(`Mission ${id} is already in terminal state ${current.state}.`);
+  }
+
+  const scheduler = hydrateSchedulerFromLedger(store, id, config, {
+    ...(options.novelReserveRatio !== undefined ? { novelReserveRatio: options.novelReserveRatio } : {}),
+    ...(options.limits ? { limits: options.limits } : {}),
+  });
+
+  function appendEvent(kind: string, payload: unknown, nextState?: MissionState): void {
+    current = requirePinnedMission();
+    const target = nextState && nextState !== current.state && canTransitionMissionState(current.state, nextState)
+      ? nextState
+      : current.state;
+    const seq = store.appendEvent(id, current.seq, kind, JSON.stringify(payload), {
+      state: target,
+      checkpoint: current.checkpoint,
+    });
+    current = { ...current, seq, state: target };
+  }
+
+  function emitHeartbeat(nextState?: MissionState): void {
+    const utcMs = nowMs();
+    const mono = monotonicMs();
+    appendEvent('mission.heartbeat', {
+      utcMs,
+      monotonicMs: mono,
+      state: nextState ?? current.state,
+      degraded: scheduler.degraded,
+      queueSize: scheduler.queueSize,
+      remainingRequests: scheduler.remainingRequests,
+      origin,
+      ...(options.isManualRestartDrill === true ? { isManualRestartDrill: true } : {}),
+    }, nextState);
+  }
+
+  let omegaRunId: string | undefined;
+  let invalidRun = false;
+  let outcome: ScheduledMissionResult | undefined;
+  let failure: { error: unknown } | undefined;
+
+  const workflow = defineWorkflow({
+    id: 'mission-scheduler',
+    name: 'Scheduled mission coordinator',
+    steps: [
+      toolStep('coordinate', tool({
+        name: 'coordinate',
+        description: 'Execute scheduled discovery, verification, degraded-mode work, and safe finalization.',
+        execute: async () => {
+          if (invalidRun || !omegaRunId) throw new Error('Invalid Omega mission run ID.');
+          try {
+            const loadedMemory = options.memory ? loadMemoryForBaseline(options.memory, baselineSha) : undefined;
+            const memorySummary = loadedMemory ? {
+              activeInvariants: loadedMemory.activeInvariants.length,
+              staleInvariants: loadedMemory.staleInvariants.length,
+              knownFingerprints: loadedMemory.knownFindingFingerprints.size,
+              rejectedPaths: loadedMemory.rejectedPathFingerprints.size,
+            } : null;
+            if (memorySummary) {
+              appendEvent('mission.memory', { ...memorySummary, baselineSha, origin });
+            }
+
+            const readinessReport = options.readiness
+              ? evaluateOvernightReadiness({
+                ...options.readiness,
+                unresolvedOperations: Math.max(options.readiness.unresolvedOperations, scheduler.uncertainOperationIds.length),
+                providerBudgetOverrun: options.readiness.providerBudgetOverrun || scheduler.providerBudgetOverrun,
+              })
+              : null;
+            if (readinessReport) {
+              appendEvent('mission.readiness', { ...readinessReport, origin });
+            }
+
+            const taskById = new Map<string, ScheduledMissionTask>();
+            const transientAttempts = new Map<string, number>();
+            const skippedCompletedTaskIds: string[] = [];
+            const memorySkippedTaskIds: string[] = [];
+            const findingsEntries: { hypothesis: Hypothesis; finding: Finding }[] = [];
+            const providerFailureDecisions: ProviderFailureDecision[] = [];
+
+            const finalizeSafely = (
+              requestedState: MissionState,
+              finalizeReason: string | null,
+              deferReason: string | null,
+            ): ScheduledMissionResult => {
+              if (finalizeReason === 'human-stop' && canTransitionMissionState(current.state, 'STOPPING')) {
+                emitHeartbeat('STOPPING');
+              }
+              if (canTransitionMissionState(current.state, 'REPORTING')) {
+                emitHeartbeat('REPORTING');
+              }
+              const terminalState: MissionState = canTransitionMissionState(current.state, requestedState)
+                ? requestedState
+                : (canTransitionMissionState(current.state, 'PARTIAL') ? 'PARTIAL' : current.state);
+              emitHeartbeat(terminalState);
+              const { heartbeats, interventions } = collectIntervalRecords(store, id);
+              const unattendedInterval = summarizeUnattendedInterval(heartbeats, interventions, options.maxGapMs);
+              const findings = correlateAndDeduplicate(findingsEntries);
+              const finalized: ScheduledMissionResult = Object.freeze({
+                missionId: id,
+                omegaRunId: omegaRunId!,
+                origin,
+                terminalState,
+                finalizeReason,
+                deferReason,
+                readiness: readinessReport,
+                memorySummary,
+                findings,
+                completedOperationIds: scheduler.completedOperationIds,
+                uncertainOperationIds: scheduler.uncertainOperationIds,
+                skippedCompletedTaskIds: Object.freeze(skippedCompletedTaskIds),
+                memorySkippedTaskIds: Object.freeze(memorySkippedTaskIds),
+                degradedIntervals: scheduler.degradedIntervals,
+                providerFailureDecisions: Object.freeze(providerFailureDecisions),
+                unattendedInterval,
+                remainingRequests: scheduler.remainingRequests,
+                providerBudgetOverrun: scheduler.providerBudgetOverrun,
+              });
+              appendEvent('mission.finalized', {
+                terminalState,
+                finalizeReason,
+                deferReason,
+                origin,
+                completedCount: finalized.completedOperationIds.length,
+                uncertainCount: finalized.uncertainOperationIds.length,
+                findingsCount: findings.length,
+                unattendedInterval,
+                providerBudgetOverrun: finalized.providerBudgetOverrun,
+                remainingRequests: finalized.remainingRequests,
+              });
+              return finalized;
+            };
+
+            emitHeartbeat();
+
+            if (options.requireOvernightReadiness === true && readinessReport && !readinessReport.ready) {
+              outcome = finalizeSafely('FAILED', 'overnight-readiness-blocked', null);
+              return { ok: true };
+            }
+
+            // Hydrate tasks while refusing completed replay, uncertain retry, or memory-rejected duplicates.
+            for (const task of options.tasks) {
+              taskById.set(task.id, task);
+              if (task.operationState === 'completed' || (task.operationId && scheduler.hasCompletedOperation(task.operationId))) {
+                skippedCompletedTaskIds.push(task.id);
+                continue;
+              }
+              if (task.operationState === 'uncertain' || (task.operationId && scheduler.hasUncertainOperation(task.operationId))) {
+                const opId = task.operationId ?? task.id;
+                scheduler.markOperationUncertain(opId);
+                appendEvent('mission.task-uncertain', { taskId: task.id, operationId: opId, reason: 'hydrated-uncertain', origin });
+                continue;
+              }
+              if (loadedMemory && task.findingFingerprint &&
+                  (loadedMemory.rejectedPathFingerprints.has(task.findingFingerprint) ||
+                   loadedMemory.knownFindingFingerprints.has(task.findingFingerprint))) {
+                memorySkippedTaskIds.push(task.id);
+                appendEvent('mission.memory-skip', { taskId: task.id, findingFingerprint: task.findingFingerprint, origin });
+                continue;
+              }
+              scheduler.enqueue(task);
+            }
+
+            let finalizeReason: string | null = null;
+            let deferReason: string | null = null;
+
+            for (;;) {
+              if (signal?.aborted) {
+                scheduler.requestHumanStop();
+              }
+              const decision = scheduler.nextDispatch(nowMs(), options.resources());
+              if (decision.action === 'finalize') {
+                finalizeReason = decision.reason;
+                break;
+              }
+              if (decision.action === 'defer') {
+                deferReason = decision.reason;
+                break;
+              }
+              const task = taskById.get(decision.task.id)!;
+              const opId = task.operationId ?? task.id;
+              const nextState = targetStateForTask(task.kind, scheduler.degraded);
+              emitHeartbeat(nextState);
+
+              let taskOutcome: ScheduledTaskOutcome;
+              if (task.blackBox) {
+                const { hypothesis, oracle, seed = 1, timeoutMs, simulatedFault } = task.blackBox;
+                const resolvedOracle = oracle ?? loadedMemory?.activeInvariants.find(inv => inv.id === hypothesis.oracleInvariantId);
+                const runOnce = async (runIndex: number): Promise<ExperimentResult> => {
+                  if (origin === 'live') {
+                    if (!options.blackRedIsolation) {
+                      throw new Error('Live black-box discovery requires blackRedIsolation configuration.');
+                    }
+                    return runAuthorizedBlackBoxExperiment({
+                      blackRedRoot: options.blackRedIsolation.blackRedRoot,
+                      protectedPaths: options.blackRedIsolation.protectedPaths,
+                      imageId: options.blackRedIsolation.imageId,
+                      targetSha: baselineSha,
+                      spec: hypothesis.experimentSpec,
+                      seed: seed + runIndex,
+                      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                      ...(signal ? { signal } : {}),
+                      ...(options.blackRedIsolation.docker ? { docker: options.blackRedIsolation.docker } : {}),
+                    });
+                  }
+                  return runSimulatedBlackBoxExperiment(hypothesis.experimentSpec, {
+                    targetSha: baselineSha,
+                    seed: seed + runIndex,
+                    runIndex,
+                    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                    ...(simulatedFault ? { fault: simulatedFault } : {}),
+                  });
+                };
+                const run1 = await runOnce(0);
+                const run2 = await runOnce(1);
+                const finding = adjudicateHypothesis({
+                  hypothesis,
+                  oracle: resolvedOracle,
+                  baselineSha,
+                  runs: [run1, run2],
+                });
+                findingsEntries.push({ hypothesis, finding });
+                appendEvent('mission.discovery-adjudicated', {
+                  taskId: task.id,
+                  findingId: finding.id,
+                  classification: finding.classification,
+                  origin: run1.origin,
+                });
+                taskOutcome = { status: 'completed' };
+              } else if (task.execute) {
+                taskOutcome = await task.execute({
+                  mode: decision.mode,
+                  origin,
+                  omegaRunId: omegaRunId!,
+                  activeInvariants: loadedMemory?.activeInvariants ?? Object.freeze([]),
+                  ...(signal ? { signal } : {}),
+                });
+              } else {
+                taskOutcome = { status: 'completed' };
+              }
+
+              if (taskOutcome.status === 'completed') {
+                scheduler.markOperationCompleted(opId);
+                appendEvent('mission.task-completed', {
+                  taskId: task.id,
+                  operationId: opId,
+                  kind: task.kind,
+                  mode: decision.mode,
+                  origin,
+                });
+              } else if (taskOutcome.status === 'uncertain') {
+                scheduler.markOperationUncertain(opId);
+                appendEvent('mission.task-uncertain', {
+                  taskId: task.id,
+                  operationId: opId,
+                  kind: task.kind,
+                  reason: taskOutcome.reason,
+                  origin,
+                });
+              } else {
+                const used = transientAttempts.get(task.id) ?? 0;
+                const role = task.role ?? task.kind;
+                const affectedRoles = taskOutcome.affectedRoles ?? [role];
+                const classified = classifyProviderFailure({
+                  role,
+                  ...(taskOutcome.httpStatus !== undefined ? { httpStatus: taskOutcome.httpStatus } : {}),
+                  ...(taskOutcome.providerStatus !== undefined ? { providerStatus: taskOutcome.providerStatus } : {}),
+                  ...(taskOutcome.timedOut !== undefined ? { timedOut: taskOutcome.timedOut } : {}),
+                  ...(taskOutcome.retryAfterMs !== undefined ? { retryAfterMs: taskOutcome.retryAfterMs } : {}),
+                  transientAttemptsUsed: used,
+                  remainingBudgetMs: Date.parse(deadlineUtc) - nowMs(),
+                  ...(scheduler.remainingRequests !== null ? { remainingRequests: scheduler.remainingRequests } : {}),
+                  providerBudgetOverrun: scheduler.providerBudgetOverrun,
+                  roleBlocked: scheduler.isRoleBlocked(role),
+                  operationOutcome: taskOutcome.operationOutcome,
+                });
+                providerFailureDecisions.push(classified);
+
+                if (taskOutcome.operationOutcome === 'uncertain') {
+                  scheduler.markOperationUncertain(opId);
+                  appendEvent('mission.task-uncertain', {
+                    taskId: task.id,
+                    operationId: opId,
+                    kind: task.kind,
+                    reason: classified.reason,
+                    origin,
+                  });
+                } else if (taskOutcome.operationOutcome === 'completed') {
+                  scheduler.markOperationCompleted(opId);
+                  appendEvent('mission.task-completed', {
+                    taskId: task.id,
+                    operationId: opId,
+                    kind: task.kind,
+                    mode: decision.mode,
+                    origin,
+                  });
+                }
+
+                if (classified.enterDegraded) {
+                  scheduler.enterDegraded(new Date(nowMs()).toISOString(), classified.reason, affectedRoles, classified.blockRole);
+                  appendEvent('mission.degraded', {
+                    reason: classified.reason,
+                    affectedRoles,
+                    blockRoles: classified.blockRole,
+                    classification: classified.classification,
+                    retryable: classified.retryable,
+                    providerRetriesDisabled: classified.providerRetriesDisabled,
+                    origin,
+                  }, 'DEGRADED');
+                }
+
+                // Only re-enqueue definite transient failures when every budget/isolation guard still permits it.
+                const canRequeue = classified.retryable &&
+                  taskOutcome.operationOutcome === 'definite-transient-failure' &&
+                  used < MAX_TRANSIENT_RETRIES &&
+                  !scheduler.hasCompletedOperation(opId) &&
+                  !scheduler.hasUncertainOperation(opId) &&
+                  !scheduler.isRoleBlocked(role) &&
+                  !scheduler.providerBudgetOverrun &&
+                  (scheduler.remainingRequests === null || scheduler.remainingRequests >= (task.estimatedRequests ?? 1));
+                if (canRequeue) {
+                  transientAttempts.set(task.id, used + 1);
+                  scheduler.enqueue(task);
+                }
+              }
+
+              emitHeartbeat();
+            }
+
+            const cleanCompletion = finalizeReason === null &&
+              (deferReason === null || deferReason === 'queue-empty') &&
+              !scheduler.degraded &&
+              !scheduler.providerBudgetOverrun &&
+              scheduler.uncertainOperationIds.length === 0 &&
+              scheduler.queueSize === 0;
+            const terminalState: MissionState = finalizeReason === 'human-stop'
+              ? 'STOPPED'
+              : (cleanCompletion ? 'COMPLETED' : 'PARTIAL');
+            outcome = finalizeSafely(terminalState, finalizeReason, deferReason);
+            return { ok: true };
+          } catch (error) {
+            failure = { error };
+            throw error;
+          }
+        },
+      }), { arguments: {}, failOnError: true }),
+    ],
+  });
+
+  const result = await createOmega().runWorkflow(workflow, id, {
+    maxSupersteps: 4,
+    nodeCache: false,
+    onEvent: async event => {
+      if (event.kind !== checkpointEvent) return;
+      const runId = event.workflowRunId;
+      if (!validRunId(runId) || (omegaRunId !== undefined && omegaRunId !== runId)) invalidRun = true;
+      else omegaRunId = runId;
+    },
+  }).catch(() => { throw failure?.error ?? new Error('Omega scheduled mission workflow did not succeed.'); });
+
+  if (failure) throw failure.error;
+  if (invalidRun || !outcome || result.status !== 'succeeded' || result.id !== omegaRunId) {
+    throw new Error('Omega scheduled mission workflow did not succeed.');
+  }
+  return outcome;
 }
 
 /** Execute local, trusted mission steps. Each invocation creates a fresh SDK app. */

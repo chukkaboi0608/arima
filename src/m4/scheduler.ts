@@ -354,6 +354,12 @@ export class MissionScheduler {
   get queueSize(): number { return this.#queue.size; }
   get remainingRequests(): number | null { return this.#remainingRequests; }
   get providerBudgetOverrun(): boolean { return this.#providerBudgetOverrun; }
+  get blockedRoles(): readonly string[] { return Object.freeze([...this.#blockedRoles]); }
+  get completedOperationIds(): readonly string[] { return Object.freeze([...this.#completedOperations]); }
+  get uncertainOperationIds(): readonly string[] { return Object.freeze([...this.#uncertainOperations]); }
+  isRoleBlocked(role: string): boolean { return this.#blockedRoles.has(role); }
+  hasCompletedOperation(operationId: string): boolean { return this.#completedOperations.has(operationId); }
+  hasUncertainOperation(operationId: string): boolean { return this.#uncertainOperations.has(operationId); }
 
   enqueue(task: SchedulableTask): void {
     if (this.#queue.has(task.id)) throw new Error(`Duplicate task ID: ${task.id}`);

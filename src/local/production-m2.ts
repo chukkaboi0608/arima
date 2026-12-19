@@ -8,7 +8,7 @@ import { digest } from '../m2/contracts.js';
 import { coordinateM2UnderLease, type M2Plan, type M2Ports } from '../m2/coordinator.js';
 import { verdict, type Verdict } from '../m2/judge.js';
 import { publicSonarRevisionReader, scoutIssuesFromReceipt } from '../m2/sonar-scout.js';
-import { hasProviderAttemptOverrun } from '../m2/stage-journal.js';
+import { hydrateSchedulerFromLedger } from '../m4/production-gate.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 import { M2RoleAuthUnavailable, requireM2ModelAuth, type M2ModelInstallation } from './production-m2-models.js';
 import { prepareLocalM2 } from './production-m2-local.js';
@@ -85,7 +85,13 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
       async function continueAdmitted(evidence: ScoutAdmission): Promise<Verdict> {
         signal?.throwIfAborted();
         assertM1WorkerMission(store, pins);
-        if (hasProviderAttemptOverrun(store, missionId)) return verdict('blocked', false, 'provider-attempt-budget-exceeded');
+        const hydrated = hydrateSchedulerFromLedger(store, missionId, config);
+        if (hydrated.providerBudgetOverrun || hydrated.remainingRequests === 0) {
+          return verdict('blocked', false, 'provider-attempt-budget-exceeded');
+        }
+        if (hydrated.isRoleBlocked('blue') || hydrated.isRoleBlocked('challenge')) {
+          return verdict('blocked', false, 'role-blocked');
+        }
         if (evidence.task.status !== 'correlated' || !evidence.task.taskId) return verdict('blocked', false, 'scout-task-unavailable');
         const findings = evidence.findings.filter(finding => config.allowedPaths.includes(finding.path) &&
           (!local || (finding.key === approvedLocalIssue.sonarIssueId && finding.rule === approvedLocalIssue.rule &&
@@ -138,7 +144,13 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         if (page.length < 100) break;
         cursor = page[page.length - 1].seq;
       }
-      if (hasProviderAttemptOverrun(store, missionId)) return verdict('blocked', false, 'provider-attempt-budget-exceeded');
+      const scoutScheduler = hydrateSchedulerFromLedger(store, missionId, config);
+      if (scoutScheduler.providerBudgetOverrun || scoutScheduler.remainingRequests === 0) {
+        return verdict('blocked', false, 'provider-attempt-budget-exceeded');
+      }
+      if (scoutScheduler.isRoleBlocked('scout')) {
+        return verdict('blocked', false, 'role-blocked');
+      }
       const authorized = { operation, mode: 'ask', projectKey, organization: config.sonarOrganization, deadlineUtc, componentPath } as const;
       const reader = publicSonarRevisionReader(projectKey, deadlineUtc, send);
       type Snapshot = Awaited<ReturnType<typeof reader.snapshot>>;
