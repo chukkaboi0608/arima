@@ -1,0 +1,146 @@
+{
+  "kind": "SEEDED-DEFECT BENCHMARK (not an upstream finding)",
+  "benchmark": "sd-001",
+  "caveats": [
+    "Seeded defect planted by the benchmark harness into a pinned upstream tree; it is NOT an upstream discovery.",
+    "Blue was a deterministic fixture that reverses the planted seed; this does NOT demonstrate autonomous Tirion repair authoring.",
+    "The candidate passed local checks only and is held at the remote gate (decision blocked/remote-gate-not-run); it was NOT remotely verified.",
+    "Pipeline validation only. Run offline in local Docker under a separate operator approval bound to this seeded target; the approval record itself is private.",
+    "Run with the repair Judge at commit bc5b36e, before the verification hardening that followed it."
+  ],
+  "utc": "2026-12-19T21:38:35.747Z",
+  "pinnedUpstreamSha": "a4f4d815ea3cc7715e73e15a26852c22a179794e",
+  "seed": {
+    "path": "transitions/core.py",
+    "from": "event_data.result = True\n                break",
+    "to": "event_data.result = True\n                if trans.dest is not None:\n                    break",
+    "seededTree": "1eb6e17195e10d38d22744ee253372d1cbeff37717556971846d12550d86deb3"
+  },
+  "approvalTarget": {
+    "kind": "seeded-benchmark",
+    "benchmarkId": "sd-001",
+    "treeSha256": "1eb6e17195e10d38d22744ee253372d1cbeff37717556971846d12550d86deb3",
+    "seedSha256": "8f9110af5c20a8bf1199359fc7bb7929dda2658a7f01af28c5075fb28064fea0"
+  },
+  "approvedProperties": [
+    "P-N1-first-match-wins",
+    "P-N2-failed-condition-falls-through",
+    "P-N8-condition-reevaluated-per-call"
+  ],
+  "blue": "deterministic fixture: reverses the planted seed (not Tirion)",
+  "seededPytest": {
+    "passed": 1429,
+    "failed": 0,
+    "skipped": 1785
+  },
+  "exploration": {
+    "instances": 657,
+    "ms": 1206550,
+    "authoritative": {
+      "P-N1-first-match-wins:verified": 20,
+      "P-N2-failed-condition-falls-through:verified": 40
+    },
+    "summary": {
+      "planned": 657,
+      "adjudicated": 657,
+      "recovered": 0,
+      "plannerDigest": "cef7b9e2b10d8fa2de2c28c8bd74705570c7e33d95f59870947b65de80d9f471",
+      "turns": 660,
+      "byProperty": {
+        "P-N1-first-match-wins": {
+          "planned": 191,
+          "attempts": 9877,
+          "exhausted": true
+        },
+        "P-N2-failed-condition-falls-through": {
+          "planned": 446,
+          "attempts": 17076,
+          "exhausted": true
+        },
+        "P-N8-condition-reevaluated-per-call": {
+          "planned": 20,
+          "attempts": 2135,
+          "exhausted": true
+        }
+      }
+    }
+  },
+  "repairedFinding": {
+    "propertyId": "P-N1-first-match-wins",
+    "findingId": "prop-find-041459d05ac4",
+    "classification": "verified",
+    "observed": "returned=false;state=q2;trace=[\"before:adv1\",\"after:adv1\",\"before:ev\",\"after:ev\",\"before:ev\",\"after:ev\"]",
+    "expected": "returned=true;state=\"q1\";traceEquals=\"[\\\"before:adv1\\\",\\\"after:adv1\\\",\\\"before:ev\\\",\\\"after:ev\\\"]\"",
+    "reproductionRuns": [
+      "exp:5ae7dc87944bacdc9c3f831bebfbbb03deb4ca0f1db988e4eba4891d5032c25e",
+      "exp:b0b23f0358f82d2aa7f6d563f7a28fc746bc7769422ed39cbbc2b3f0ad0c5214"
+    ],
+    "frequency": 2,
+    "rules": [
+      {
+        "trigger": "ev",
+        "source": "q1",
+        "dest": null,
+        "guard": "allow"
+      },
+      {
+        "trigger": "ev",
+        "source": "q1",
+        "dest": "q2",
+        "guard": "allow",
+        "callback": "throw_after_change"
+      },
+      {
+        "trigger": "ev",
+        "source": "q1",
+        "dest": "q2",
+        "guard": "deny",
+        "callback": "throw_after_change"
+      }
+    ]
+  },
+  "repair": {
+    "findingId": "prop-find-041459d05ac4",
+    "attempt": 1,
+    "decision": "blocked",
+    "reason": "remote-gate-not-run",
+    "author": "benchmark-fixture-sd-001-seed-reversal",
+    "candidateTree": "f268a7cd476d331a26114dec716cce5d4bda95e33bbfe5ab1f7c90d33c2ad5d2",
+    "changedPaths": [
+      "transitions/core.py"
+    ],
+    "reproductionKey": "44c881a3ace408c4d1e60964c7ad6cfe3c761e60d7c5b340abca05e11b708c65",
+    "checks": {
+      "baselineReproduced": true,
+      "candidateFixed": true,
+      "scope": true,
+      "integrity": true,
+      "pytest": true,
+      "regression": {
+        "total": 24,
+        "held": 24
+      },
+      "challenge": {
+        "total": 24,
+        "held": 24
+      }
+    }
+  },
+  "verificationSets": {
+    "regression": 24,
+    "challenge": 24,
+    "regressionSeed": 7,
+    "challengeSeed": 99,
+    "note": "chosen before Blue ran; challenge seed independent of exploration seed 1"
+  },
+  "candidateRestoresPinnedTree": true,
+  "resources": {
+    "totalMs": 1363873,
+    "explorationMs": 1206550,
+    "repairMs": 119210,
+    "peakRssMiB": 118.3,
+    "containersLeaked": 0,
+    "imagesLeaked": 0,
+    "operatorApprovalUnchanged": true
+  }
+}
