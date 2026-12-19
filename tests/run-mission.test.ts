@@ -9,6 +9,7 @@ import { baselinePins, scannerBaselineSha } from '../src/contracts/baseline-pins
 import { effectiveMissionIdentity } from '../src/contracts/mission-identity.js';
 import type { MissionConfig } from '../src/contracts/mission.js';
 import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
+import { runReportCli } from '../src/cli/report.js';
 import { verdict } from '../src/m2/judge.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
@@ -173,6 +174,12 @@ test('fresh mission: baseline, guided discovery, repair/Judge dispatch in REPAIR
   assert.equal(kinds.at(-1), 'mission.finalized');
   const summary = readFileSync(join(f.dirs.report, 'mission-summary.json'), 'utf8');
   assert.equal(first.report.hashes['mission-summary.json'], createHash('sha256').update(summary).digest('hex'));
+
+  // A simulated mission is labelled as a fixture report and verifies only in that mode.
+  const verifyArgs = ['verify', '--ledger', f.ledger, '--mission-id', f.pins.id, '--dir', f.dirs.report];
+  assert.equal(runReportCli([...verifyArgs, '--report-mode', 'fixture', '--repository', 'chukkaboi0608/transitions']).ok, true);
+  assert.equal(runReportCli([...verifyArgs, '--repository', 'chukkaboi0608/transitions']).ok, false);
+  assert.throws(() => runReportCli([...verifyArgs, '--report-mode', 'other']), /Invalid report arguments/);
 
   // Restart with identical arguments: terminal mission is only re-rendered, nothing is dispatched again.
   const seq = events(f.ledger, f.pins.id).length;

@@ -45,7 +45,7 @@ export function verifyMorningVerdictBundle(
   ledgerPath: string,
   missionId: string,
   dir: string,
-  options?: { readonly providerDiagnosticPath?: string; readonly repository?: string },
+  options?: { readonly providerDiagnosticPath?: string; readonly repository?: string; readonly reportMode?: 'live' | 'fixture' },
 ): ReportVerifyResult {
   if (!absoluteLocalPath(ledgerPath) || !absoluteLocalPath(dir) || !matches(missionId, identifier)) {
     throw new Error('Invalid report verify arguments.');
@@ -54,7 +54,10 @@ export function verifyMorningVerdictBundle(
     ? readProviderDiagnosticFile(options.providerDiagnosticPath, missionId)
     : undefined;
   const snapshot = readMorningVerdict(ledgerPath, missionId, providerDiagnostic ? { providerDiagnostic } : undefined);
-  const expected = renderMorningVerdict(snapshot, options?.repository ? { repository: options.repository } : undefined);
+  const expected = renderMorningVerdict(snapshot, {
+    ...(options?.repository ? { repository: options.repository } : {}),
+    ...(options?.reportMode ? { reportMode: options.reportMode } : {}),
+  });
   const mismatches: string[] = [];
   const hashes: Record<string, string> = {};
   for (const [key, filename] of Object.entries(FILE_MAP) as [keyof MorningVerdictArtifacts, string][]) {
@@ -113,7 +116,7 @@ export function runReportCli(args: string[]): { ok: boolean; payload: unknown } 
   const flags = parseFlags(
     subArgs,
     isVerify
-      ? ['--ledger', '--mission-id', '--dir', '--provider-diagnostic', '--repository']
+      ? ['--ledger', '--mission-id', '--dir', '--provider-diagnostic', '--repository', '--report-mode']
       : ['--ledger', '--mission-id', '--out', '--provider-diagnostic', '--repository'],
   );
   const ledger = flags.get('--ledger');
@@ -126,9 +129,12 @@ export function runReportCli(args: string[]): { ok: boolean; payload: unknown } 
   if (isVerify) {
     const dir = flags.get('--dir');
     if (!dir) throw new Error('Missing --dir for report verify.');
+    const reportMode = flags.get('--report-mode');
+    if (reportMode !== undefined && reportMode !== 'live' && reportMode !== 'fixture') throw new Error('Invalid report arguments.');
     const result = verifyMorningVerdictBundle(ledger, missionId, dir, {
       ...(diag ? { providerDiagnosticPath: diag } : {}),
       ...(repository ? { repository } : {}),
+      ...(reportMode ? { reportMode } : {}),
     });
     return { ok: result.ok, payload: result };
   }
