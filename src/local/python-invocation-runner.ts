@@ -155,7 +155,7 @@ export function parseInvocationPlan(raw: string): InvocationPlan {
     const p: unknown = JSON.parse(raw);
     if (!p || typeof p !== 'object' || Array.isArray(p)) throw Error();
     const x = p as Record<string, unknown>;
-    if (Object.keys(x).sort().join(',') !== 'modules,schemaVersion,steps' || x.schemaVersion !== 1 ||
+    if (Object.keys(x).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join(',') !== 'modules,schemaVersion,steps' || x.schemaVersion !== 1 ||
         !Array.isArray(x.modules) || x.modules.length < 1 || x.modules.length > 4 ||
         !x.modules.every(m => typeof m === 'string' && MODULE.test(m)) || new Set(x.modules).size !== x.modules.length ||
         !Array.isArray(x.steps) || x.steps.length < 1 || x.steps.length > 32) throw Error();
