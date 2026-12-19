@@ -61,11 +61,13 @@ function singleMessage(body: string, type: string) {
 /** One isolated invocation. Construct only inside the authorization proxy
  * process, after the protected credential binding has been resolved there.
  * The credential is not transport configuration, role state, or a spawn input. */
-export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number; componentPath?: string }>,
+export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number;
+  componentPath?: string; organization?: string }>,
   protectedBearer: string, send: typeof fetch = fetch, timeoutMs = 15_000, claimExclusive?: () => void,
   diagnostic?: (code: string) => void) {
-  const { operation, projectKey, deadlineMs, componentPath } = grant;
+  const { operation, projectKey, deadlineMs, componentPath, organization } = grant;
   if (!Object.hasOwn(sonarTools, operation) || !/^[A-Za-z0-9_.:-]{1,400}(?![\s\S])/.test(projectKey) ||
+      (organization !== undefined && !/^[a-z0-9](?:[a-z0-9-]{0,253}[a-z0-9])?(?![\s\S])/.test(organization)) ||
       !/^[A-Za-z0-9_.~+/-]{16,4096}={0,2}(?![\s\S])/.test(protectedBearer) ||
       !Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15_000) refuse();
   const gate = operation === 'get_project_quality_gate_status';
@@ -88,7 +90,8 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
     const body = JSON.stringify({ jsonrpc: '2.0', ...(notification ? {} : { id }), method, ...(params ? { params } : {}) });
     const response = await send(hosted, { method: 'POST', body, redirect: 'error', signal,
       headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json',
-        authorization: `Bearer ${protectedBearer}`, ...(session === null ? {} : { 'mcp-session-id': session }),
+        authorization: `Bearer ${protectedBearer}`, ...(organization === undefined ? {} : { SONARQUBE_ORG: organization }),
+        ...(session === null ? {} : { 'mcp-session-id': session }),
         ...(version === undefined ? {} : { 'mcp-protocol-version': version }) } });
     const returned = response.headers.get('mcp-session-id');
     if (response.redirected || (response.url && response.url !== hosted) ||
@@ -102,6 +105,7 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
     const raw = await boundedBody(response);
     if (notification) { if (raw) refuse(); return {}; }
     const reply = singleMessage(raw, response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '');
+    if (Object.hasOwn(reply, 'error')) { diagnostic?.('host-rpc-error'); refuse(); }
     keys(reply, ['jsonrpc', 'id', 'result']);
     if (reply.jsonrpc !== '2.0' || reply.id !== id || JSON.stringify(reply).includes(protectedBearer)) refuse();
     if (method === 'initialize') session = returned;
@@ -176,9 +180,15 @@ export function createHostedSonarProxy(grant: Readonly<{ operation: SonarOperati
           const outcome = await upstream(method, { name: operation, arguments: exact });
           if (!Array.isArray(outcome.content) || outcome.content.length === 0 ||
               (outcome.isError !== undefined && outcome.isError !== false) ||
-              outcome.content.some(part => { const item = object(part); return item.type !== 'text' || typeof item.text !== 'string'; })) refuse();
+              outcome.content.some(part => { const item = object(part); return item.type !== 'text' || typeof item.text !== 'string'; })) {
+            diagnostic?.('host-tool-result-rejected');
+            refuse();
+          }
           result = { content: outcome.content.map(part => ({ type: 'text', text: object(part).text })), isError: false };
-        } else refuse();
+        } else {
+          if (method === 'tools/call') diagnostic?.(claimed ? 'tool-grant-already-used' : 'tool-call-outside-grant');
+          refuse();
+        }
         const reply = JSON.stringify({ jsonrpc: '2.0', id, result });
         if (reply.includes(protectedBearer)) refuse();
         return reply;

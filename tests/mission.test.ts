@@ -71,6 +71,14 @@ test('the scanner baseline needs its own exact approval and target binding', lin
     sign(JSON.stringify({ ...scanner, ...invalid }), { baselineSha: scannerBaselineSha });
     rejects();
   }
+  const verifiedBaseScan = { runId: 1, jobId: 2, branch: 'm1-baseline', status: 'OK',
+    analysisId: '0'.repeat(8) + '-0000-0000-0000-' + '0'.repeat(12), taskId: 'synthetic-task' };
+  sign(JSON.stringify({ ...scanner, verifiedBaseScan }), { baselineSha: scannerBaselineSha });
+  assert.deepEqual(preflight(configPath, approvalPath, now).verifiedBaseScan, verifiedBaseScan);
+  sign(JSON.stringify({ ...scanner, verifiedBaseScan: { ...verifiedBaseScan, status: 'ERROR' } }), { baselineSha: scannerBaselineSha });
+  rejects();
+  sign(JSON.stringify({ ...config, verifiedBaseScan }));
+  rejects();
 });
 
 test('defaults inference to Gemini Flash-Lite and accepts an explicit provider-agnostic route', linux, t => {

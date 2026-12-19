@@ -109,11 +109,13 @@ export function scoutIssuesFromReceipt(receipt: SonarReceipt, project: string, c
       payload.branch !== undefined || payload.pullRequest !== undefined || !Array.isArray(issues) || issues.length > 5) invalid();
   const prefix = `${project}:`;
   const rows = (issues as unknown[]).map(row => {
-    const { key, rule, severity, component, line, project: issueProject, branch, pullRequest } = object(row);
+    const { key, rule, severity, component, line, textRange, project: issueProject, branch, pullRequest } = object(row);
     if (issueProject !== project || typeof component !== 'string' || !component.startsWith(prefix) ||
         (componentPath !== undefined && component !== `${prefix}${componentPath}`) ||
         branch !== undefined || pullRequest !== undefined) invalid();
-    return { key, rule, severity, line, path: component.slice(prefix.length) };
+    const start = textRange !== undefined && textRange !== null ? object(textRange).startLine : undefined;
+    if (line !== undefined && line !== null && start !== undefined && start !== line) invalid();
+    return { key, rule, severity, line: line ?? start, path: component.slice(prefix.length) };
   });
   return { findings: normalizeScoutIssues(rows, project), outputTextSha256: hash(text) };
 }

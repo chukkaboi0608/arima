@@ -7,9 +7,9 @@ import { sonarProxyClaimFile, sonarProxyClaimSeed, sonarProxyGrantFile, sonarPro
 /** The callback must not return until the trusted supervisor and proxy exit.
  * A stale lock is never reused or blindly removed on startup. */
 export async function withSonarInvocationGrant<T>(root: string,
-  grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number; componentPath?: string }>,
+  grant: Readonly<{ operation: SonarOperation; projectKey: string; deadlineMs: number; componentPath?: string; organization?: string }>,
   run: (lease: string) => Promise<T>): Promise<T> {
-  const { operation, projectKey, deadlineMs, componentPath } = grant;
+  const { operation, projectKey, deadlineMs, componentPath, organization } = grant;
   if (!Object.hasOwn(sonarTools, operation) || !/^[A-Za-z0-9_.:-]{1,400}(?![\s\S])/.test(projectKey) ||
       !Number.isSafeInteger(deadlineMs) || deadlineMs <= Date.now()) throw new Error('Invalid hosted Sonar grant.');
   sonarQuery(operation, projectKey, componentPath);
@@ -49,7 +49,7 @@ export async function withSonarInvocationGrant<T>(root: string,
       try {
         const initial = statGrant(file);
         if ((initial.mode & 0o7777n) !== 0o600n) throw new Error('Unsupported umask for Sonar grant.');
-        writeFileSync(file, JSON.stringify({ operation, projectKey, deadlineMs, componentPath }));
+        writeFileSync(file, JSON.stringify({ operation, projectKey, deadlineMs, componentPath, organization }));
         ownGrant = statGrant(file);
         ownGrant = statGrant(file);
       } finally { closeSync(file); }

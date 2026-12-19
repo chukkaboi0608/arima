@@ -50,7 +50,8 @@ export async function runProductionM1(options: Readonly<{
   return withBaselineCleanup(async () => {
     assertM1WorkerMission(baselined, pins);
     const observation = await withProductionTirion(tirion, identity, {
-      operation: assignment.operation, projectKey: config.sonarProjectKey, mode: assignment.mode, deadlineUtc: pins.deadlineUtc,
+      operation: assignment.operation, projectKey: config.sonarProjectKey, organization: config.sonarOrganization,
+      mode: assignment.mode, deadlineUtc: pins.deadlineUtc,
     }, (launch, schemaPath) => runProductionSonar(baselined, configPath, approvalPath, { ...assignment, schemaPath }, launch, signal));
     return { missionId: pins.id, state: 'BASELINED' as const, observation };
   }, () => baselined.close(), 'Production M1 and ledger close failed.');

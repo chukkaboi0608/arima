@@ -91,13 +91,14 @@ function openGrant(root: string, lease?: string) {
     }
     if (len === bytes.length) invalid();
     const data = readSonarWireObject(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, len)));
-    const { operation, projectKey, deadlineMs, componentPath } = data;
-    if (Object.keys(data).length !== (componentPath === undefined ? 3 : 4) ||
+    const { operation, projectKey, deadlineMs, componentPath, organization } = data;
+    if (Object.keys(data).length !== 3 + Number(componentPath !== undefined) + Number(organization !== undefined) ||
         (componentPath !== undefined && typeof componentPath !== 'string') ||
+        (organization !== undefined && typeof organization !== 'string') ||
         typeof operation !== 'string' || !Object.hasOwn(sonarTools, operation) ||
         typeof projectKey !== 'string' || typeof deadlineMs !== 'number' || !Number.isSafeInteger(deadlineMs) ||
         deadlineMs <= Date.now()) invalid();
-    return { grant: { operation: operation as SonarOperation, projectKey, deadlineMs, componentPath }, claim() {
+    return { grant: { operation: operation as SonarOperation, projectKey, deadlineMs, componentPath, organization }, claim() {
       withActiveLock(root, current => withGrantFile(current, grantFd => {
         const now = fstatSync(current, { bigint: true });
         const grant = fstatSync(grantFd, { bigint: true });

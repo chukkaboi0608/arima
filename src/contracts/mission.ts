@@ -25,6 +25,17 @@ export interface MissionConfig {
   /** Defaults to private so mission content cannot be routed to a public API accidentally. */
   readonly dataClassification?: 'private' | 'public' | 'synthetic';
   readonly inference?: Partial<RuntimeInferenceConfig>;
+  /** Base-only attestation from the authenticated operator scanner workflow. */
+  readonly verifiedBaseScan?: VerifiedBaseScan;
+}
+
+export interface VerifiedBaseScan {
+  readonly runId: number;
+  readonly jobId: number;
+  readonly branch: 'm1-baseline';
+  readonly status: 'OK';
+  readonly analysisId: string;
+  readonly taskId: string;
 }
 
 export interface RuntimeInferenceConfig {
@@ -45,7 +56,7 @@ const CONFIG_KEYS = [
   'allowedPaths', 'testProfile', 'deadlineUtc', 'requestLimit', 'concurrency',
   'paidInr', 'publish', 'sonarRegion', 'sonarProjectKey', 'sonarOrganization',
 ] as const satisfies readonly (keyof MissionConfig)[];
-const OPTIONAL_CONFIG_KEYS = ['inference', 'dataClassification'] as const satisfies readonly (keyof MissionConfig)[];
+const OPTIONAL_CONFIG_KEYS = ['inference', 'dataClassification', 'verifiedBaseScan'] as const satisfies readonly (keyof MissionConfig)[];
 
 function reject(): never {
   throw new Error('Invalid mission preflight.');
@@ -96,6 +107,15 @@ function futureUtc(value: unknown, nowMs: number): value is string {
 
 function positive(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max;
+}
+
+function validBaseScan(value: unknown): value is VerifiedBaseScan {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return Object.keys(row).length === 6 && positive(row.runId, Number.MAX_SAFE_INTEGER) &&
+    positive(row.jobId, Number.MAX_SAFE_INTEGER) && row.branch === 'm1-baseline' && row.status === 'OK' &&
+    matches(row.analysisId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/) &&
+    matches(row.taskId, /^[A-Za-z0-9_-]{1,128}(?![\s\S])/);
 }
 
 const INFERENCE_KEYS = ['providerProfile', 'baseModel', 'requestsPerMinute', 'tokensPerMinute', 'requestsPerDay'] as const;
@@ -180,6 +200,8 @@ export function preflightWithPins(configPath: string, approvalPath: string, nowM
         !matches(config.sonarProjectKey, /^(?=[A-Za-z0-9_.:-]*[A-Za-z_.:-])[A-Za-z0-9_.:-]{1,400}(?![\s\S])/) ||
         !matches(config.sonarOrganization, /^[a-z0-9](?:[a-z0-9-]{0,253}[a-z0-9])?(?![\s\S])/) ||
         (Object.hasOwn(config, 'inference') && !validInference(config.inference)) ||
+        (Object.hasOwn(config, 'verifiedBaseScan') &&
+          (baselineSha !== scannerBaselineSha || !validBaseScan(config.verifiedBaseScan))) ||
         (config.dataClassification !== undefined && config.dataClassification !== 'private' &&
           config.dataClassification !== 'public' && config.dataClassification !== 'synthetic')) reject();
     if (approvalPath === root || approvalPath.startsWith(`${root}/`)) reject();

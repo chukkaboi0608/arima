@@ -17,8 +17,8 @@ const rpc = (method: string, params?: object) => JSON.stringify({ jsonrpc: '2.0'
   ...(method.startsWith('notifications/') ? {} : { id: 'local-id' }), params });
 const refused = { message: 'MCP request refused or hosted response invalid.' };
 
-type Fault = 'redirect' | 'id' | 'session' | 'oversize' | 'incomplete-sse' | 'secret' | 'timeout';
-function fixture(fault?: Fault, componentPath?: string) {
+type Fault = 'redirect' | 'id' | 'session' | 'oversize' | 'incomplete-sse' | 'secret' | 'timeout' | 'malformed';
+function fixture(fault?: Fault, componentPath?: string, organization?: string) {
   const sent: Array<{ method: string; id?: number; params?: unknown }> = [];
   const expectedCall = componentPath === undefined ? call :
     { name: operation, arguments: { files: [`${projectKey}:${componentPath}`], pageSize: 5 } };
@@ -27,6 +27,7 @@ function fixture(fault?: Fault, componentPath?: string) {
     assert.equal(init?.method, 'POST');
     assert.equal(init?.redirect, 'error');
     assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${sentinel}`);
+    assert.equal(new Headers(init?.headers).get('sonarqube_org'), organization ?? null);
     const body = String(init?.body);
     assert.ok(!body.includes(sentinel));
     const request = JSON.parse(body);
@@ -53,6 +54,7 @@ function fixture(fault?: Fault, componentPath?: string) {
         if (fault === 'id') return reply(result, {}, request.id + 1);
         if (fault === 'session') return reply(result, { 'mcp-session-id': 'wrong' });
         if (fault === 'oversize') return new Response('x'.repeat(256 * 1024 + 1));
+        if (fault === 'malformed') return new Response('{"jsonrpc":', { headers: { 'content-type': 'application/json' } });
         if (fault === 'secret') return reply({ content: [{ type: 'text', text: sentinel }] });
         if (fault === 'timeout') return new Promise((_, reject) => {
           init!.signal!.addEventListener('abort', () => reject(new Error(sentinel)), { once: true });
@@ -63,7 +65,8 @@ function fixture(fault?: Fault, componentPath?: string) {
       default: return assert.fail('unexpected upstream method');
     }
   };
-  const handle = createHostedSonarProxy({ operation, projectKey, deadlineMs: Date.now() + 5000, componentPath }, sentinel, syntheticHttp, 50);
+  const handle = createHostedSonarProxy({ operation, projectKey, deadlineMs: Date.now() + 5000, componentPath, organization },
+    sentinel, syntheticHttp, 50);
   return { handle, sent, syntheticHttp, async ready() {
     await handle(rpc('initialize', { protocolVersion, clientInfo: { name: 'untrusted' }, capabilities: { roots: {} } }));
     assert.equal(await handle(rpc('notifications/initialized')), undefined);
@@ -97,7 +100,7 @@ test('hosts exactly the assigned tool, forwards only the exact grant, and cannot
 
 test('a file-scoped Scout grant sends only the approved fully qualified component', async () => {
   const file = 'transitions/extensions/states.py';
-  const { handle, ready, sent } = fixture(undefined, file);
+  const { handle, ready, sent } = fixture(undefined, file, 'approved-org');
   await ready();
   await assert.rejects(handle(rpc('tools/call', call)), refused);
   await assert.rejects(handle(rpc('tools/call', { name: operation, arguments: { files: ['other:states.py'], pageSize: 5 } })), refused);
@@ -106,7 +109,7 @@ test('a file-scoped Scout grant sends only the approved fully qualified componen
 });
 
 test('rejects invalid hosted responses without leaking credentials or reopening the grant', async t => {
-  for (const fault of ['redirect', 'id', 'session', 'oversize', 'incomplete-sse', 'secret', 'timeout'] as const) {
+  for (const fault of ['redirect', 'id', 'session', 'oversize', 'incomplete-sse', 'secret', 'timeout', 'malformed'] as const) {
     await t.test(fault, async () => {
       const keepAlive = setTimeout(() => {}, 1000); // AbortSignal.timeout itself does not keep Node alive.
       try {
@@ -116,6 +119,27 @@ test('rejects invalid hosted responses without leaking credentials or reopening 
         await assert.rejects(handle(rpc('tools/call', call)), refused);
         assert.equal(sent.filter(request => request.method === 'tools/call').length, 1);
       } finally { clearTimeout(keepAlive); }
+    });
+  }
+});
+
+test('required hosted Sonar handshake fences authentication errors and unavailable responses', async t => {
+  for (const status of [401, 403, 503]) {
+    await t.test(String(status), async () => {
+      let requests = 0;
+      const diagnostics: string[] = [];
+      const handle = createHostedSonarProxy({ operation, projectKey, deadlineMs: Date.now() + 5000 }, sentinel,
+        async () => {
+          requests++;
+          return new Response(sentinel, { status });
+        }, 50, undefined, code => diagnostics.push(code));
+      const initialization = rpc('initialize', { protocolVersion, capabilities: {}, clientInfo: { name: 'fixture' } });
+      await assert.rejects(handle(initialization), refused);
+      await assert.rejects(handle(initialization), refused);
+      await assert.rejects(handle(rpc('tools/list')), refused);
+      assert.equal(requests, 1);
+      assert.equal(diagnostics.filter(code => code.startsWith('host-response-')).join(), `host-response-${status}`);
+      assert.ok(diagnostics.every(code => !code.includes(sentinel)));
     });
   }
 });

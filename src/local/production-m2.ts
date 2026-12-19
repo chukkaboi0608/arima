@@ -35,10 +35,11 @@ type ScoutAdmission = Readonly<{
   before: Awaited<ReturnType<RevisionReader['snapshot']>>;
   after: Awaited<ReturnType<RevisionReader['snapshot']>>;
   mcp: { tool: string; receiptSha256: string; runId: string; sessionId: string };
-  task: Awaited<ReturnType<RevisionReader['task']>>;
+  task: Awaited<ReturnType<RevisionReader['task']>> & { readonly source?: 'approved-hosted-base-scan' };
 } & ReturnType<typeof scoutIssuesFromReceipt>>;
 
 const operation = 'search_sonar_issues_in_projects';
+const approvedLocalIssue = Object.freeze({ sonarIssueId: 'AaKKMEMoIVlIqOnXCi8b', rule: 'python:S8520', line: 233 });
 const within = (path: string, root: string) => path === root || path.startsWith(`${root}/`);
 
 /** Continue the pinned mission without reusing Scout's home for model roles. */
@@ -86,7 +87,10 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         assertM1WorkerMission(store, pins);
         if (hasProviderAttemptOverrun(store, missionId)) return verdict('blocked', false, 'provider-attempt-budget-exceeded');
         if (evidence.task.status !== 'correlated' || !evidence.task.taskId) return verdict('blocked', false, 'scout-task-unavailable');
-        if (!evidence.findings.some(finding => config.allowedPaths.includes(finding.path))) {
+        const findings = evidence.findings.filter(finding => config.allowedPaths.includes(finding.path) &&
+          (!local || (finding.key === approvedLocalIssue.sonarIssueId && finding.rule === approvedLocalIssue.rule &&
+            finding.line === approvedLocalIssue.line)));
+        if (!findings.length) {
           return verdict('blocked', false, 'no-in-scope-issue');
         }
         try {
@@ -103,7 +107,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
           catch { return verdict('blocked', false, 'local-verification-setup-invalid'); }
         }
         if (!next) return verdict('blocked', false, 'downstream-production-unavailable');
-        const { after, mcp, task, findings } = evidence;
+        const { after, mcp, task } = evidence;
         const scoutWire = JSON.stringify({ schemaVersion: 1, origin: 'live', project: projectKey, revision: after.revision,
           tool: mcp.tool, analysisId: after.analysisId, taskId: task.taskId, receiptSha256: mcp.receiptSha256,
           issues: findings.map(({ id: _id, ...issue }) => issue) });
@@ -135,7 +139,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         cursor = page[page.length - 1].seq;
       }
       if (hasProviderAttemptOverrun(store, missionId)) return verdict('blocked', false, 'provider-attempt-budget-exceeded');
-      const authorized = { operation, mode: 'ask', projectKey, deadlineUtc, componentPath } as const;
+      const authorized = { operation, mode: 'ask', projectKey, organization: config.sonarOrganization, deadlineUtc, componentPath } as const;
       const reader = publicSonarRevisionReader(projectKey, deadlineUtc, send);
       type Snapshot = Awaited<ReturnType<typeof reader.snapshot>>;
       const window: { before?: Snapshot; after?: Snapshot } = {};
@@ -150,7 +154,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
           save('scout-before', before); // Durable before supervised dispatch.
           reason = 'scout-mcp-unavailable';
           return runProductionSonar(store, configPath, approvalPath, { role: 'sonar', operation, mode: 'ask',
-            missionId, attemptId: componentPath === undefined ? 'm2-scout-v1' : 'm2-file-scout-v1', schemaPath, componentPath }, async invocation => {
+            missionId, attemptId: componentPath === undefined ? 'm2-scout-v1' : 'm2-file-scout-v2', schemaPath, componentPath }, async invocation => {
             const capture = await launch(invocation);
             if (invocation.stage === 'investigation') {
               // Bracket the tool-bearing turn, not the optional tool-free schema resume.
@@ -172,7 +176,16 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
           throw new Error('Scout analysis changed.');
         }
         reason = 'scout-task-read-invalid';
-        const task = await reader.task(after.analysisId, signal);
+        const direct = await reader.task(after.analysisId, signal);
+        const approvedBase = config.verifiedBaseScan;
+        // Only a protected operator approval can bind an authenticated
+        // workflow receipt. The public before/after reads still have to
+        // identify that same project, branch, analysis and exact revision.
+        const task = direct.status === 'not-readable' && approvedBase?.branch === after.branch &&
+          approvedBase.analysisId === after.analysisId
+          ? { status: 'correlated', taskId: approvedBase.taskId, responseSha256: digest(approvedBase),
+              source: 'approved-hosted-base-scan' as const }
+          : direct;
         reason = 'scout-issue-content-invalid';
         const issues = scoutIssuesFromReceipt(receipt, projectKey, componentPath);
         reason = 'scout-mission-changed';
