@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ExperimentSpec } from './contracts.js';
+import type { ExperimentSpec, TransitionRule } from './contracts.js';
 import { PROPERTY_BASELINE_SHA, PROPERTY_CATALOGUE, PROPERTY_RUNNER_VERSION, UNIVERSAL_PRECONDITIONS, type PropertyDefinition } from './property-catalogue.js';
 import type { InstanceCheck } from './property-generator.js';
 
@@ -33,9 +33,18 @@ export function findProperty(id: string, catalogue: readonly PropertyDefinition[
   return catalogue.find(definition => definition.id === id);
 }
 
-export function deriveExpectedObservations(propertyId: string, spec: ExperimentSpec, opIndex: number): readonly InstanceCheck[] | null {
-  const def = findProperty(propertyId);
-  if (def === undefined || !def.executable || def.authority !== 'authoritative-candidate') return null;
+export interface TargetContext {
+  /** State of the target model just before the target operation. */
+  readonly state: string;
+  /** The single transition applied by each prefix trigger on the target model, in order. */
+  readonly prefixRules: readonly TransitionRule[];
+  /** Transitions for the target trigger from `state`, in declaration order. */
+  readonly rules: readonly TransitionRule[];
+  readonly targetModel: string;
+  readonly targetTrigger: string;
+}
+/** The universal preconditions of the catalogue; null when any fails. */
+export function replayToTarget(spec: ExperimentSpec, opIndex: number): TargetContext | null {
   if (spec.transitions.some(rule => rule.guard !== undefined && rule.guard !== 'allow' && rule.guard !== 'deny')) return null;
   const triggers = [...spec.transitions.map(rule => rule.trigger), ...spec.operations.flatMap(op => op.op === 'trigger' ? [op.trigger] : [])];
   if (triggers.some(trigger => trigger.startsWith('to_') || trigger.startsWith('is_') || trigger.startsWith('may_') ||
@@ -44,6 +53,7 @@ export function deriveExpectedObservations(propertyId: string, spec: ExperimentS
   const target = spec.operations[opIndex];
   if (target?.op !== 'trigger' || !spec.modelIds.includes(target.model) || target.enqueueTrigger !== undefined) return null;
   let state = spec.initialState;
+  const prefixRules: TransitionRule[] = [];
   for (let i = 0; i < opIndex; i++) {
     const op = spec.operations[i];
     if (op === undefined || op.op === 'add_model' || op.op === 'remove_model' || (op.op === 'trigger' && op.enqueueTrigger !== undefined)) return null;
@@ -54,9 +64,21 @@ export function deriveExpectedObservations(propertyId: string, spec: ExperimentS
     const rule = matches[0];
     if (rule === undefined || (rule.guard !== undefined && rule.guard !== 'allow') ||
       (rule.callback !== undefined && rule.callback !== 'record') || rule.dest === null) return null;
+    prefixRules.push(rule);
     state = rule.dest;
   }
   const rules = spec.transitions.filter(rule => rule.trigger === target.trigger && rule.source === state);
+  return Object.freeze({ state, prefixRules: Object.freeze(prefixRules), rules: Object.freeze(rules),
+    targetModel: target.model, targetTrigger: target.trigger });
+}
+
+export function deriveExpectedObservations(propertyId: string, spec: ExperimentSpec, opIndex: number): readonly InstanceCheck[] | null {
+  const def = findProperty(propertyId);
+  if (def === undefined || !def.executable || def.authority !== 'authoritative-candidate') return null;
+  const context = replayToTarget(spec, opIndex);
+  if (context === null) return null;
+  const { state, rules } = context;
+  const target = { trigger: context.targetTrigger };
   const ok = (rule: (typeof rules)[number]): boolean =>
     (rule.guard === undefined || rule.guard === 'allow') && (rule.callback === undefined || rule.callback === 'record');
   const check = (field: InstanceCheck['field'], expectedValue: string | boolean): InstanceCheck => Object.freeze({ field, expectedValue });
