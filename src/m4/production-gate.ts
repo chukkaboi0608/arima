@@ -33,7 +33,9 @@ export function hydrateSchedulerFromLedger(
   store: LedgerStore,
   missionId: string,
   config: MissionConfig,
-  options?: { readonly novelReserveRatio?: number; readonly limits?: ResourceLimits },
+  options?: { readonly novelReserveRatio?: number; readonly limits?: ResourceLimits;
+    /** Caller-held resource lifetimes (verified by the caller), not uncertain work. */
+    readonly heldOperationIds?: readonly string[] },
 ): MissionScheduler {
   const mission = store.getMission(missionId);
   if (!mission) {
@@ -89,6 +91,7 @@ export function hydrateSchedulerFromLedger(
     scheduler.markOperationUncertain(opId);
   }
   for (const op of store.listUnresolved(missionId, '', 100)) {
+    if (options?.heldOperationIds?.includes(op.id)) continue;
     scheduler.markOperationUncertain(op.id);
   }
   return scheduler;

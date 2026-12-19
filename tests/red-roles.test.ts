@@ -168,3 +168,29 @@ test('the scheduled workflow adjudicates Red follow-ups and refuses non-determin
   await assert.rejects(runScheduledMissionWorkflow(second.store, second.pins, second.missionConfig,
     { origin: 'simulated', resources, tasks: [bad] }), /Invalid scheduled follow-up task/);
 });
+
+test('a caller-held open discovery image lifetime is not uncertain work; other held IDs are refused', async t => {
+  const resources = () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 0,
+    freeDiskBytes: DEFAULT_RESOURCE_LIMITS.minFreeDiskBytes + 1 });
+  const intent = (store: LedgerStore, id: string, opId: string, kind: string) =>
+    store.recordIntent(id, store.getMission(id)!.seq, { id: opId, kind, requestSha256: 'a'.repeat(64) });
+  const ok = await baselined(t, 'red-held-image');
+  intent(ok.store, 'red-held-image', 'baseline-image-held', 'baseline.image');
+  const result = await runScheduledMissionWorkflow(ok.store, ok.pins, ok.missionConfig, { origin: 'simulated', resources,
+    tasks: [], heldImageOperationIds: ['baseline-image-held'] });
+  assert.equal(result.terminalState, 'COMPLETED');
+  assert.deepEqual(result.uncertainOperationIds, []);
+
+  const unheld = await baselined(t, 'red-unheld-image');
+  intent(unheld.store, 'red-unheld-image', 'baseline-image-open', 'baseline.image');
+  const partial = await runScheduledMissionWorkflow(unheld.store, unheld.pins, unheld.missionConfig, { origin: 'simulated', resources, tasks: [] });
+  assert.equal(partial.terminalState, 'PARTIAL');
+  assert.deepEqual(partial.uncertainOperationIds, ['baseline-image-open']);
+
+  const other = await baselined(t, 'red-held-other');
+  intent(other.store, 'red-held-other', 'repair-op', 'm2.repair');
+  for (const held of [['repair-op'], ['missing-op']]) {
+    await assert.rejects(runScheduledMissionWorkflow(other.store, other.pins, other.missionConfig,
+      { origin: 'simulated', resources, tasks: [], heldImageOperationIds: held }), /not an open baseline image lifetime/);
+  }
+});

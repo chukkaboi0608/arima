@@ -185,6 +185,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     }) });
     const releaseImage = async () => { const owned = image; image = undefined; await owned?.cleanup(); };
     const tasks: ScheduledMissionTask[] = [];
+    let heldImageOperationIds: string[] = [];
     const invariants = guided?.invariants ?? [];
     const submissions = new IndependentSubmissionStore();
     // Accepted Red submissions from an earlier run are rebuilt from the ledger, never regenerated.
@@ -203,7 +204,10 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     }
     const redEnabled = values.has('--role-root');
     if (origin === 'live' && (redEnabled || tasks.length)) {
+      const before = store.listUnresolved(missionId, '', 100);
+      if (before.length) throw new Error('Mission has unresolved operations before discovery image staging.');
       image = await buildBaselineImage(workspace, signal, journal, pinnedSha);
+      heldImageOperationIds = store.listUnresolved(missionId, '', 100).filter(op => op.kind === 'baseline.image').map(op => op.id);
     }
     if (redEnabled) {
       const install = { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion') };
@@ -241,7 +245,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     let readiness: OvernightReadinessInput | undefined;
     if (readinessFlags !== undefined) {
       const r = readinessFlags as Record<(typeof READINESS_KEYS)[number], boolean>;
-      readiness = { ...r, baselineVerified: true, unresolvedOperations: store.listUnresolved(missionId, '', 100).length,
+      readiness = { ...r, baselineVerified: true, unresolvedOperations: store.listUnresolved(missionId, '', 100)
+        .filter(op => !heldImageOperationIds.includes(op.id)).length,
         providerBudgetOverrun: false, paidInr: config.paidInr, freeDiskBytes: freeDisk(), missionStorageBytes: ledgerBytes(),
         plannedDurationMs: Date.parse(config.deadlineUtc) - Date.now(), finalizationReserveMs: FINALIZATION_RESERVE_MS,
         unapprovedFallbackEnabled: false };
@@ -252,6 +257,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
       ...(guided ? { memory: { schemaVersion: 1, invariants: guided.invariants, knownFindingFingerprints: [], rejectedPaths: [] } } : {}),
+      ...(image && heldImageOperationIds.length ? { heldImageOperationIds } : {}),
       ...(blackRedRoot && image ? { blackRedIsolation: { blackRedRoot, protectedPaths, imageId: image.imageId } } : {}),
     });
     await releaseImage();

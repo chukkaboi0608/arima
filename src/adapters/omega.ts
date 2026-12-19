@@ -324,6 +324,8 @@ export interface ScheduledMissionOptions {
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
   readonly memory?: MemorySnapshot;
+  /** Open baseline.image lifetimes the caller holds for discovery and releases itself. */
+  readonly heldImageOperationIds?: readonly string[];
   readonly blackRedIsolation?: Readonly<{
     readonly blackRedRoot: string;
     readonly protectedPaths: readonly string[];
@@ -482,9 +484,13 @@ export async function runScheduledMissionWorkflow(
     throw new Error(`Mission ${id} is already in terminal state ${current.state}.`);
   }
 
+  const held = options.heldImageOperationIds ?? [];
+  const openImages = new Set(store.listUnresolved(id, '', 100).filter(op => op.kind === 'baseline.image').map(op => op.id));
+  if (held.some(opId => !openImages.has(opId))) throw new Error('Held operation is not an open baseline image lifetime.');
   const scheduler = hydrateSchedulerFromLedger(store, id, config, {
     ...(options.novelReserveRatio !== undefined ? { novelReserveRatio: options.novelReserveRatio } : {}),
     ...(options.limits ? { limits: options.limits } : {}),
+    ...(held.length ? { heldOperationIds: held } : {}),
   });
 
   function appendEvent(kind: string, payload: unknown, nextState?: MissionState): void {
