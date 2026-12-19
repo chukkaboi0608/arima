@@ -75,6 +75,13 @@ export function experimentFeatures(spec: ExperimentSpec): InteractionFeature[] {
   return INTERACTION_FEATURES.filter(feature => features.has(feature));
 }
 
+// "after:go" names its trigger after the last colon; only that part is renamed.
+const canonTrace = (entry: string, rename: (trigger: string) => string) => {
+  const cut = entry.lastIndexOf(':') + 1;
+  return cut > 0 && cut < entry.length ? entry.slice(0, cut) + rename(entry.slice(cut)) : entry;
+};
+const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 /** Structural signature: the same experiment with renamed states, triggers or models matches. */
 export function experimentSignature(spec: ExperimentSpec, predicate: Hypothesis['failurePredicate']): string {
   const names = new Map<string, string>();
@@ -92,7 +99,7 @@ export function experimentSignature(spec: ExperimentSpec, predicate: Hypothesis[
   const expected = predicate.field === 'state' && typeof predicate.expectedValue === 'string'
     ? canon('s', predicate.expectedValue)
     : predicate.field === 'traceIncludes' && typeof predicate.expectedValue === 'string'
-      ? predicate.expectedValue.replace(/[^:]+$/u, value => canon('t', value) ?? value)
+      ? canonTrace(predicate.expectedValue, trigger => canon('t', trigger)!)
       : predicate.expectedValue;
   return createHash('sha256').update(JSON.stringify([spec.queued, spec.modelIds.length, transitions, operations,
     [predicate.opIndex, predicate.field, expected]])).digest('hex');
@@ -132,7 +139,7 @@ export class ExplorationCoverage {
   summary(): { readonly experiments: number; readonly coveredFeaturePairs: readonly string[]; readonly uncoveredFeatures: readonly string[] } {
     return {
       experiments: this.#signatures.size,
-      coveredFeaturePairs: [...this.#pairs].sort().slice(0, 40),
+      coveredFeaturePairs: [...this.#pairs].sort(byCodePoint).slice(0, 40),
       uncoveredFeatures: INTERACTION_FEATURES.filter(feature => !this.#features.has(feature)),
     };
   }
