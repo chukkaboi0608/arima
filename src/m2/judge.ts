@@ -6,7 +6,7 @@ export function checkedRun(value: unknown, pins: { revision: string; testHash: s
   const r = exact(value, 'origin', 'revision', 'testHash', 'environment', 'suite', 'artifactId', 'status', 'tests', 'skips');
   if (!isOrigin(r.origin) || r.revision !== pins.revision || !matches(r.revision, sha) || r.testHash !== pins.testHash ||
       !matches(r.testHash, hex) || !matches(r.environment, hex) || !matches(r.suite, hex) || !matches(r.artifactId, hex) ||
-      (r.status !== 'pass' && r.status !== 'assertion-failure' && r.status !== 'infra-error') ||
+      (r.status !== 'pass' && r.status !== 'assertion-failure' && r.status !== 'infra-error' && r.status !== 'oracle-unproven') ||
       !count(r.tests) || !count(r.skips) || r.skips > r.tests) invalid();
   return Object.freeze({ origin: r.origin, revision: r.revision, testHash: r.testHash, environment: r.environment,
     suite: r.suite, artifactId: r.artifactId, status: r.status, tests: r.tests, skips: r.skips });
@@ -34,7 +34,9 @@ export interface LocalChecks {
   readonly candidateRule: readonly [CheckedRun, CheckedRun];
   readonly baselineRegression: CheckedRun;
   readonly candidateRegression: CheckedRun;
-  readonly challenge: ReturnType<typeof checkedChallenge>;
+  readonly challenge: ReturnType<typeof checkedChallenge> | Readonly<{
+    origin: Origin; status: 'not-run'; reason: 'local-verification-incomplete';
+  }>;
 }
 export type GateCheck = Readonly<{ origin: Origin; status: 'pass' | 'fail'; remediation: 'pass' | 'fail';
   pr: number; headSha: string; taskId: string; analysisId: string; baseAnalysisId: string; evidenceIds: readonly string[] }>;
@@ -62,6 +64,7 @@ export function judge(local: LocalChecks, gate?: GateCheck): Verdict {
     return decide('blocked', 'invalid-rule-oracle');
   }
   if (local.baselineRule.some(run => run.status !== 'assertion-failure')) return decide('blocked', 'baseline-not-reproduced');
+  if (local.candidateRule.some(run => run.status === 'oracle-unproven')) return decide('blocked', 'static-oracle-unproven');
   if (local.candidateRule.some(run => run.status !== 'pass')) return decide('rejected', 'rule-not-remediated');
   const base = local.baselineRegression, candidate = local.candidateRegression;
   if (base.status !== 'pass' || base.tests <= base.skips || candidate.testHash !== base.testHash) {

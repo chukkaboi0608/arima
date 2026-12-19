@@ -26,7 +26,7 @@ const observation = { schemaVersion: 1, origin, tool: sonarTools.search_sonar_is
   analysisId: 'simulated-discovery', taskId: 'simulated-discovery-task', receiptSha256: hash('simulated-scout'), issues: [issue, issue] };
 
 function fixture(t: TestContext, options: { lost?: boolean; tamper?: boolean; gate?: string; stale?: boolean;
-  remains?: boolean; regression?: boolean; localOnly?: boolean } = {}) {
+  remains?: boolean; regression?: boolean; localOnly?: boolean; candidateRule?: 'oracle-unproven' | 'assertion-failure' } = {}) {
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'm2-simulated-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const ledger = join(scratch, 'ledger.sqlite');
@@ -43,7 +43,7 @@ function fixture(t: TestContext, options: { lost?: boolean; tamper?: boolean; ga
       publicContractPaths: ['README.md'], allowedPaths: [path], testProfile: 'pytest', deadlineUtc: pins.deadlineUtc,
       requestLimit: 20, concurrency: 1, paidInr: 0, publish: false, sonarRegion: 'US', sonarProjectKey: project,
       sonarOrganization: 'simulated-org', dataClassification: 'synthetic' } };
-  let created = 0, authored = 0;
+  let created = 0, authored = 0, challenged = 0;
   let pr: object | null = null;
   const ports: M2Ports = {
     origin,
@@ -62,10 +62,13 @@ function fixture(t: TestContext, options: { lost?: boolean; tamper?: boolean; ga
       const source = snapshot.files.find(file => file.path === path)!.readBytes().toString();
       const holds = kind === 'rule' ? source.includes('sample."') : source.includes('sample') &&
         !(options.regression && revision === headSha);
+      const status = kind === 'rule' && revision === headSha && options.candidateRule
+        ? options.candidateRule : holds ? 'pass' : 'assertion-failure';
       return { origin, revision, testHash, environment: hash('simulated-runtime'), suite: hash(kind),
-        artifactId: hash(`${kind}:${revision}:${source}`), status: holds ? 'pass' : 'assertion-failure', tests: 1, skips: 0 };
+        artifactId: hash(`${kind}:${revision}:${source}`), status, tests: 1, skips: 0 };
     },
     challenge: async input => {
+      challenged++;
       assert.deepEqual(input, { contract: { oracleId: plan.oracleId, invariant: 'authorized-static-rule' }, observation: 'contract-holds' });
       return { origin, value: { oracleId: plan.oracleId, origin, status: 'pass', artifactId: hash('simulated-challenge') } };
     },
@@ -93,7 +96,7 @@ function fixture(t: TestContext, options: { lost?: boolean; tamper?: boolean; ga
   };
   const { github: _github, sonar: _sonar, ...localPorts } = ports;
   return { run: () => runM2Cli([], { ledger, plan, ports: options.localOnly ? localPorts : ports }),
-    ledger, pins, plan, config: plan.config, counts: () => [created, authored] };
+    ledger, pins, plan, config: plan.config, counts: () => [created, authored], challenges: () => challenged };
 }
 
 test('a local-only M2 candidate keeps its verified local checks and stays blocked for publication evidence', async t => {
@@ -107,6 +110,26 @@ test('a local-only M2 candidate keeps its verified local checks and stays blocke
     assert.equal(store.listEvents(f.pins.id).filter(event => event.kind === 'm2.local').length, 1);
   } finally { store.close(); }
 });
+
+for (const [candidateRule, decision, reason] of [
+  ['oracle-unproven', 'blocked', 'static-oracle-unproven'],
+  ['assertion-failure', 'rejected', 'rule-not-remediated'],
+] as const) {
+  test(`static verification handles ${candidateRule} without admitting a challenge or gate`, async t => {
+    const f = fixture(t, { candidateRule });
+    const expected = { decision, simulated: true, reason, headSha };
+    assert.deepEqual(await f.run(), expected);
+    assert.deepEqual(await f.run(), expected);
+    assert.deepEqual(f.counts(), [0, 1]);
+    assert.equal(f.challenges(), 0);
+    const store = new LedgerStore(f.ledger);
+    try {
+      const local = JSON.parse(store.listEvents(f.pins.id).find(event => event.kind === 'm2.local')!.payload!);
+      assert.equal(local.candidateRegression.status, 'pass');
+      assert.deepEqual(local.challenge, { origin, status: 'not-run', reason: 'local-verification-incomplete' });
+    } finally { store.close(); }
+  });
+}
 
 for (const dataClassification of ['private', 'public'] as const) {
   test(`coordinator routes ${dataClassification} Google to a block without model or candidate effects`,

@@ -261,15 +261,19 @@ async function prepareCandidate(plan: M2Plan, ports: M2Ports, ctx: {
   store.recordResult(missionId, sequence(), id, headSha);
   const candidateRule = [await run('rule', headSha, snapshot), await run('rule', headSha, snapshot)] as const;
   const candidateRegression = await run('regression', headSha, snapshot);
-  const observation = candidateRule.every(r => r.status === 'pass') ? 'contract-holds' :
-    candidateRule.some(r => r.status === 'infra-error') ? 'unavailable' : 'contract-violated';
+  const local = { headSha, origin: ports.origin, integrity: candidate.integrity, scope: candidate.scope,
+    baselineRule, candidateRule, baselineRegression, candidateRegression,
+    challenge: { origin: ports.origin, status: 'not-run', reason: 'local-verification-incomplete' } as const };
+  // A challenge cannot repair absent local evidence. Persist the checks and avoid
+  // spending a provider attempt when the deterministic checks already block or reject.
+  if (judge(local).reason !== 'challenge-unavailable') return local;
+  const observation = 'contract-holds';
   const challengeInput = Object.freeze({ contract: Object.freeze({ oracleId, invariant: 'authorized-static-rule' as const }), observation });
   const challenge = ports.origin === 'live' ? await live!.challenge(challengeInput, journal('challenge'), signal) :
     checkedChallenge(await runM2Model(store, missionId, config, 'simulated', 'challenge', signal, () =>
       ports.challenge(challengeInput, signal)), oracleId);
   if (challenge.origin !== ports.origin) invalid();
-  return { headSha, origin: ports.origin, integrity: candidate.integrity, scope: candidate.scope,
-    baselineRule, candidateRule, baselineRegression, candidateRegression, challenge };
+  return { ...local, challenge };
 }
 
 function decodeScout(json: string, project: string, baselineSha: string) {

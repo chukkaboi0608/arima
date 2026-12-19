@@ -19,8 +19,13 @@ test('the static check recognizes the pinned rule shape and refuses unrelated so
   const check = (source: string) => checkStaticS8520(Buffer.from(baseline), Buffer.from(source), signal);
   assert.equal(check(baseline), 'assertion-failure');
   assert.equal(check(edited), 'pass');
-  assert.equal(check(edited.replace('return method_list', 'return []')), 'infra-error');
-  assert.equal(check(edited + '\n# NOSONAR\n'), 'infra-error');
+  assert.equal(check(edited.replace('return method_list', 'return []')), 'oracle-unproven');
+  assert.equal(check(edited + '\n# NOSONAR\n'), 'oracle-unproven');
+  assert.equal(check(edited.replace('return method_list', 'return (')), 'oracle-unproven');
+  const broader = edited.replace('method_list = list(chain.from_iterable(', 'method_list = list(set(chain.from_iterable(')
+    .replace("if hasattr(c, 'dynamic_methods')))", "if hasattr(c, 'dynamic_methods'))))");
+  assert.equal(check(broader), 'oracle-unproven');
+  assert.equal(checkStaticS8520(Buffer.from('broken baseline ('), Buffer.from(edited), signal), 'infra-error');
 });
 
 test('candidate capture and sealing preserve protected tracked filenames with spaces', { skip: process.platform !== 'linux' }, async t => {
