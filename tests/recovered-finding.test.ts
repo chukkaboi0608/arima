@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { adjudicateHypothesis } from '../src/m3/adjudication.js';
 import { runSimulatedBlackBoxExperiment } from '../src/m3/black-box-runner.js';
+import type { ExperimentResult } from '../src/m3/contracts.js';
+import { expectedRunId } from '../src/m3/property-adjudication.js';
 import { recoverDiscovery } from '../src/m3/recovered-finding.js';
 import { scannerBaselineSha } from '../src/contracts/baseline-pins.js';
 import { hypothesis, oracle } from './omega-durable-scheduler-fixture.js';
@@ -37,4 +39,21 @@ test('rejects invalid recovered discovery evidence', async () => {
   const withoutArtifact = { ...value, runs: [value.runs[0], { ...value.runs[1], artifactIds: [] }] };
   assert.equal(recoverDiscovery({ value: withoutArtifact, hypothesis, oracle, baselineSha: scannerBaselineSha, origin: 'simulated' }), null);
   assert.equal(recoverDiscovery({ value, hypothesis, oracle, baselineSha: 'different', origin: 'simulated' }), null);
+});
+
+test('a live receipt is evidence only on the mission\'s own pinned discovery image', async () => {
+  const image = 'sha256:' + 'd'.repeat(64);
+  const sim = await makeValue();
+  const runs = sim.runs.map((run, i) => {
+    const live = { ...run, origin: 'live' as const, runnerVersion: 'docker-p0-v1', imageDigest: image };
+    const id = expectedRunId(live, scannerBaselineSha, hypothesis.experimentSpec, i as 0 | 1);
+    return { ...live, id, artifactIds: [`exp:${id}`] };
+  }) as unknown as readonly [ExperimentResult, ExperimentResult];
+  const value = { finding: adjudicateHypothesis({ hypothesis, oracle, baselineSha: scannerBaselineSha, runs }), runs };
+  const recover = (missionImageIds?: ReadonlySet<string>) => recoverDiscovery({ value, hypothesis, oracle,
+    baselineSha: scannerBaselineSha, origin: 'live', ...(missionImageIds ? { missionImageIds } : {}) });
+  assert.deepEqual(recover(new Set([image]))?.finding, value.finding);
+  assert.equal(recover(new Set(['sha256:' + 'e'.repeat(64)])), null); // a different (substituted) image
+  assert.equal(recover(new Set()), null); // no image recorded for this mission
+  assert.equal(recover(), null);
 });

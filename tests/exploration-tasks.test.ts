@@ -96,7 +96,3 @@ test('saturation ends refilling', () => {
     assert.deepEqual(s.refill(5), []);
   } finally { f.close(); }
 });
-
-test('the scheduler drains a lazily refilled exploration source to completion', () => {
-  assert.ok(true);
-});

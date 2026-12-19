@@ -8,6 +8,7 @@ import { INSTANCE_PROPERTY_IDS, type InstancePropertyId, type PropertyInstance }
 
 export const EXPLORATION_PLANNED_EVENT = 'm3.exploration-planned';
 export const EXPLORATION_ADJUDICATED_EVENT = 'm3.property-adjudicated';
+const RECORD_FIELDS: ReadonlySet<string> = new Set(['attempt', 'kind', 'plannerDigest', 'propertyId', 'semanticKey', 'turn']);
 export type RunPair = (instance: PropertyInstance, seeds: readonly [number, number], signal?: AbortSignal) =>
   Promise<readonly [ExperimentResult, ExperimentResult]>;
 export interface ExplorationSourceOptions {
@@ -34,9 +35,8 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
     const value: unknown = JSON.parse(event.payload ?? 'null');
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid persisted exploration record.');
     const row = value as Record<string, unknown>;
-    const keys = Object.keys(row).sort();
-    const expected = ['attempt', 'kind', 'plannerDigest', 'propertyId', 'semanticKey', 'turn'].sort();
-    if (JSON.stringify(keys) !== JSON.stringify(expected) || typeof row.plannerDigest !== 'string' ||
+    const keys = Object.keys(row);
+    if (keys.length !== RECORD_FIELDS.size || !keys.every(key => RECORD_FIELDS.has(key)) || typeof row.plannerDigest !== 'string' ||
       !Number.isInteger(row.turn) || !INSTANCE_PROPERTY_IDS.includes(row.propertyId as InstancePropertyId) ||
       (row.kind !== 'planned' && row.kind !== 'exhausted') || !Number.isInteger(row.attempt) ||
       !(row.semanticKey === null || typeof row.semanticKey === 'string')) throw new Error('Invalid persisted exploration record.');

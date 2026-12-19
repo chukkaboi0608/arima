@@ -586,6 +586,14 @@ export async function runScheduledMissionWorkflow(
 
             const resolveOracle = (task: ScheduledMissionTask) => task.blackBox?.oracle ??
               loadedMemory?.activeInvariants.find(inv => inv.id === task.blackBox?.hypothesis.oracleInvariantId);
+            // Content-identical rebuilds record their own image ID, so every recorded ID is this mission's pinned image.
+            const missionImageIds = new Set<string>();
+            for (const event of eventsOfKinds(store, id, ['mission.discovery-image'])) {
+              let imageId: unknown;
+              try { imageId = (JSON.parse(event.payload ?? 'null') as Record<string, unknown> | null)?.imageId; } catch { imageId = undefined; }
+              if (typeof imageId !== 'string' || imageId.length === 0) throw new Error('Invalid persisted discovery image.');
+              missionImageIds.add(imageId);
+            }
             const adjudicatedByTask = new Map<string, unknown>();
             for (const event of eventsOfKinds(store, id, ['mission.discovery-adjudicated'])) {
               let payload: unknown;
@@ -708,7 +716,7 @@ export async function runScheduledMissionWorkflow(
                 const row = result as Record<string, unknown>;
                 // The mission's origin, never the journaled claim, decides which evidence is admissible.
                 const recovered = recoverDiscovery({ value: row, hypothesis: task.blackBox.hypothesis,
-                  oracle: resolveOracle(task), baselineSha, origin });
+                  oracle: resolveOracle(task), baselineSha, origin, missionImageIds });
                 if (!recovered) return false;
                 const runOrigin = recovered.runs[0].origin;
                 findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: recovered.finding });
@@ -727,14 +735,16 @@ export async function runScheduledMissionWorkflow(
             };
 
             // Hydrate tasks while refusing completed replay, uncertain retry, or memory-rejected duplicates.
-            for (const task of options.tasks) {
+            // One admission path for every task, whether scheduled at start or refilled lazily later, so each receives the
+            // same ledger/Omega recovery decisions.
+            const admitTask = async (task: ScheduledMissionTask): Promise<void> => {
               taskById.set(task.id, task);
               const opId = task.operationId ?? task.id;
               if (task.blackBox && adjudicatedByTask.has(task.id) && task.operationState !== 'completed' &&
                   !scheduler.hasCompletedOperation(opId)) {
                 const payload = adjudicatedByTask.get(task.id);
                 const recovered = recoverDiscovery({ value: payload, hypothesis: task.blackBox.hypothesis,
-                  oracle: resolveOracle(task), baselineSha, origin });
+                  oracle: resolveOracle(task), baselineSha, origin, missionImageIds });
                 if (recovered) {
                   findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: recovered.finding });
                   scheduler.markOperationCompleted(opId);
@@ -746,7 +756,7 @@ export async function runScheduledMissionWorkflow(
                   appendEvent('mission.task-uncertain', { taskId: task.id, operationId: opId,
                     reason: 'adjudication-without-settlement', origin });
                 }
-                continue;
+                return;
               }
               const latest = attempts.get(opId);
               if (options.taskJournal && latest !== undefined) {
@@ -756,7 +766,7 @@ export async function runScheduledMissionWorkflow(
                 if (recovery.action !== 'run') appendEvent('mission.task-recovery', { taskId: task.id, operationId: opId,
                   attempt: latest, decision: recovery.action, ...(recovery.action === 'uncertain' ? { reason: recovery.reason } : {}), origin });
                 if (recovery.action === 'settle-from-journal') {
-                  if (settleFromJournal(task, recovery.result)) { skippedCompletedTaskIds.push(task.id); continue; }
+                  if (settleFromJournal(task, recovery.result)) { skippedCompletedTaskIds.push(task.id); return; }
                   recovery = { action: 'uncertain', reason: 'omega-arima-disagreement' };
                 }
                 if (recovery.action === 'uncertain') {
@@ -771,7 +781,7 @@ export async function runScheduledMissionWorkflow(
                       scheduler.markOperationCompleted(opId);
                       appendEvent('mission.task-completed', { taskId: task.id, operationId: opId, kind: task.kind,
                         utcMs: nowMs(), origin, reconciledFrom: 'arima-ledger' });
-                      skippedCompletedTaskIds.push(task.id); continue;
+                      skippedCompletedTaskIds.push(task.id); return;
                     }
                     notStarted = reconciled === 'not-started';
                     reason = `ledger-${reconciled}`;
@@ -779,30 +789,31 @@ export async function runScheduledMissionWorkflow(
                   if (!notStarted) {
                     scheduler.markOperationUncertain(opId);
                     appendEvent('mission.task-uncertain', { taskId: task.id, operationId: opId, reason, origin });
-                    continue;
+                    return;
                   }
                   // Provably never dispatched: falls through and runs again under a new attempt epoch.
                 }
               }
               if (task.operationState === 'completed' || (task.operationId && scheduler.hasCompletedOperation(task.operationId))) {
                 skippedCompletedTaskIds.push(task.id);
-                continue;
+                return;
               }
               if (task.operationState === 'uncertain' || (task.operationId && scheduler.hasUncertainOperation(task.operationId))) {
                 const opId = task.operationId ?? task.id;
                 scheduler.markOperationUncertain(opId);
                 appendEvent('mission.task-uncertain', { taskId: task.id, operationId: opId, reason: 'hydrated-uncertain', origin });
-                continue;
+                return;
               }
               if (loadedMemory && task.findingFingerprint &&
                   (loadedMemory.rejectedPathFingerprints.has(task.findingFingerprint) ||
                    loadedMemory.knownFindingFingerprints.has(task.findingFingerprint))) {
                 memorySkippedTaskIds.push(task.id);
                 appendEvent('mission.memory-skip', { taskId: task.id, findingFingerprint: task.findingFingerprint, origin });
-                continue;
+                return;
               }
               scheduler.enqueue(task);
-            }
+            };
+            for (const task of options.tasks) await admitTask(task);
 
             let finalizeReason: string | null = null;
             let deferReason: string | null = null;
@@ -825,10 +836,8 @@ export async function runScheduledMissionWorkflow(
                     if (task.kind !== 'discovery' || task.deterministic !== true || !task.execute || task.blackBox || task.requiresAi || taskById.has(task.id)) {
                       throw new Error('Invalid exploration task.');
                     }
-                    taskById.set(task.id, task);
                     explorationIds.add(task.id);
-                    const operation = task.operationId ?? task.id;
-                    if (!scheduler.hasCompletedOperation(operation) && !scheduler.hasUncertainOperation(operation)) scheduler.enqueue(task);
+                    await admitTask(task);
                   }
                 }
               }
@@ -913,7 +922,7 @@ export async function runScheduledMissionWorkflow(
                   options.boundaryProbe?.('after-step', opId);
                   if (task.blackBox) {
                     const replayed = capturedFinding ?? recoverDiscovery({ value: step.result, hypothesis: task.blackBox.hypothesis,
-                      oracle: resolveOracle(task), baselineSha, origin });
+                      oracle: resolveOracle(task), baselineSha, origin, missionImageIds });
                     if (replayed) {
                       findingsEntries.push({ hypothesis: task.blackBox.hypothesis, finding: replayed.finding });
                       appendEvent('mission.discovery-adjudicated', { taskId: task.id, findingId: replayed.finding.id,

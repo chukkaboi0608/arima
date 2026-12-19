@@ -15,6 +15,8 @@ export function recoverDiscovery(input: {
   readonly oracle: Invariant | undefined;
   readonly baselineSha: string;
   readonly origin: 'live' | 'simulated';
+  /** Image identities this mission recorded for its discovery image (mission.discovery-image). A live receipt must name one. */
+  readonly missionImageIds?: ReadonlySet<string>;
 }): RecoveredDiscovery | null {
   try {
     const plain = (value: unknown): value is Record<string, unknown> => value !== null &&
@@ -36,6 +38,8 @@ export function recoverDiscovery(input: {
         (input.origin === 'live' && run1.origin !== 'live') ||
         run1.runnerVersion !== (run1.origin === 'live' ? 'docker-p0-v1' : 'simulated-p0-1') ||
         run1.id === run2.id || run1.seed === run2.seed) return null;
+    // A live receipt is only evidence for this mission if it ran on the mission's own pinned discovery image.
+    if (run1.origin === 'live' && !(input.missionImageIds?.has(run1.imageDigest) ?? false)) return null;
     for (const [i, run] of runs.entries()) {
       if (run.targetSha !== input.baselineSha ||
           run.id !== expectedRunId(run, input.baselineSha, input.hypothesis.experimentSpec, i as 0 | 1) ||
