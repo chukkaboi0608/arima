@@ -35,7 +35,8 @@ const LOCK = join(DEV_HOME, 'dev-lane.lock');
 const EVIDENCE = join(DEV_HOME, 'evidence');
 // Operator decisions (2026-12-19): ChatGPT OAuth on the current Go account with gpt-6-luna is the
 // development provider: at most 500 requests per UTC day (raised from 60 to 120, then to 240, on
-// 2026-12-19, and to 500 by the operator on 2026-12-19 through the hackathon submission; earlier records
+// 2026-12-19, and to 500 by the operator on 2026-12-19 through the hackathon submission, then to 750 by the operator on
+// 2026-12-19 (shared by every development workstream); earlier records
 // count toward it), 8 per task, 16 for a task marked --complex, zero retries, one session
 // at a time, no provider/model/account switching, stop at provider limits.
 // Gemini is reserved for ARIMA runtime missions: its development cap is 0.
@@ -45,7 +46,7 @@ const PROVIDERS = {
   // receiptProvider: what Tirion's result JSON reports as `provider` (the service, not the profile name).
   google: { profile: 'google', receiptProvider: 'google', model: 'gemini-3.5-flash-lite', configSet: 'arima_dev', dailyCap: 0,
     sharedWithRuntime: true, authSource: 'stored (User)' },
-  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6-luna', configSet: 'arima_dev_chatgpt', dailyCap: 500,
+  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6-luna', configSet: 'arima_dev_chatgpt', dailyCap: 750,
     sharedWithRuntime: false, authSource: 'oauth' },
 };
 const DEV_ENV = { HOME: DEV_HOME, TIRION_HOME: DEV_HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', PATH: '/usr/local/bin:/usr/bin:/bin' };
