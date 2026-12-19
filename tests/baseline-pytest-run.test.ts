@@ -10,6 +10,12 @@ import { runBaselinePytest, runCandidatePytest } from '../src/adapters/baseline-
 import { runProductionBaseline } from '../src/local/production-baseline.js';
 import { APPROVED_BASELINE_TREE } from '../src/local/snapshot-baseline.js';
 
+import { EMPTY_SHA256 } from '../src/adapters/baseline-pytest-plan.js';
+
+const pytestMarker = (passed: number, failed: number, skipped: number, exit: number, failedSha256 = EMPTY_SHA256) =>
+  `ARIMA_BASELINE_PYTEST_V2 ${JSON.stringify({ passed, failed, errors: 0, skipped, passedSha256: 'a'.repeat(64),
+    skippedSha256: 'a'.repeat(64), failedSha256, exit })}\n`;
+
 const imageId = `sha256:${'a'.repeat(64)}`;
 const containerId = 'b'.repeat(64);
 const stageLabels = {
@@ -71,14 +77,14 @@ function fakeDocker(t: TestContext, options: { startExitCode?: number; rmExitCod
       stdout = `${containerId}\n`;
     } else if (command === 'start') {
       // Even valid-looking evidence and exit 0 must not turn a timeout into success.
-      const evidence = 'ARIMA_BASELINE_PYTEST_V1 {"passed":1,"failed":0,"errors":0,"skipped":0,"exit":0}\n';
+      const evidence = pytestMarker(1, 0, 0, 0);
       if (options.startExitCode === undefined) {
         child.stdout.write(evidence);
         child.stdin.once('finish', attached);
         return child;
       }
       stdout = options.candidateFailure
-        ? 'ARIMA_BASELINE_PYTEST_V1 {"passed":1,"failed":1,"errors":0,"skipped":0,"exit":1}\n' : evidence;
+        ? pytestMarker(1, 1, 0, 1, 'b'.repeat(64)) : evidence;
       exitCode = options.startExitCode;
       assert.ok(container);
       container.State.Status = 'exited';
@@ -111,7 +117,8 @@ test('M2 captures a real pytest assertion failure shape as failure evidence and 
     new AbortController().signal, { missionId: 'm2-fixture', journal: {
       recordIntent: () => { events.push('intent'); }, recordResult: () => { events.push('result'); },
     } });
-  assert.deepEqual(result, { passed: 1, failed: 1, errors: 0, skipped: 0, containerId, imageId });
+  assert.deepEqual(result, { passed: 1, failed: 1, errors: 0, skipped: 0, passedSha256: 'a'.repeat(64), skippedSha256: 'a'.repeat(64),
+    failedSha256: 'b'.repeat(64), containerId, imageId });
   assert.deepEqual(events, ['intent', 'result']);
   assertCleanup(docker.calls);
 });

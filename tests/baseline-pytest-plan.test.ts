@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  buildBaselinePytestPlan, validateBaselinePytestEvidence, type BaselinePytestEvidence,
+  buildBaselinePytestPlan, EMPTY_SHA256, readPytestCounts, validateBaselinePytestEvidence,
+  type BaselinePytestEvidence,
 } from '../src/adapters/baseline-pytest-plan.js';
 
 const image = `sha256:${'c'.repeat(64)}`;
 const plan = buildBaselinePytestPlan(image);
-const prefix = 'ARIMA_BASELINE_PYTEST_V1 ';
-const marker = (passed = 42, failed = 0, errors = 0, skipped = 1, exit = 0) =>
-  `${prefix}${JSON.stringify({ passed, failed, errors, skipped, exit })}\n`;
+const prefix = 'ARIMA_BASELINE_PYTEST_V2 ';
+const marker = (passed = 42, failed = 0, errors = 0, skipped = 1, exit = 0,
+  passedSha256 = 'a'.repeat(64), skippedSha256 = 'a'.repeat(64), failedSha256 = EMPTY_SHA256) =>
+  `${prefix}${JSON.stringify({ passed, failed, errors, skipped, passedSha256, skippedSha256, failedSha256, exit })}\n`;
+const digest = (ids: string[]) => createHash('sha256').update([...ids].sort().join('\n')).digest('hex');
 
 function evidence(text = marker(), exitCode = 0): BaselinePytestEvidence {
   return {
@@ -39,6 +43,10 @@ test('plans only the fixed isolated invocation by full immutable image ID', () =
 test('accepts only successful positive results with a unique canonical final marker', () => {
   const good = marker();
   assert.equal(validateBaselinePytestEvidence(evidence(good)), true);
+  assert.deepEqual(readPytestCounts(evidence(good)), {
+    passed: 42, failed: 0, errors: 0, skipped: 1, passedSha256: 'a'.repeat(64),
+    skippedSha256: 'a'.repeat(64), failedSha256: EMPTY_SHA256,
+  });
   assert.equal(validateBaselinePytestEvidence(evidence(`not a summary\n\n${good}`)), true);
   assert.equal(validateBaselinePytestEvidence(evidence(marker(1, 0, 0, 0))), true);
   for (const bad of [
@@ -48,6 +56,10 @@ test('accepts only successful positive results with a unique canonical final mar
     good.replace('"errors":0,', ''), good.replace('"passed":42', '"passed": 42'),
     good.replace('42', '042'), good.replace('42', '4.2e1'), good.replace('42', '"42"'),
     good.replace('42', 'true'), marker(0), marker(42, 1), marker(42, 0, 1),
+    marker(42, 0, 0, 1, 0, 'a'.repeat(63)),
+    marker(42, 0, 0, 1, 0, 'A'.repeat(64)),
+    good.replace(/,"passedSha256":"[0-9a-f]{64}"/, ''),
+    marker(42, 0, 0, 1, 0, 'a'.repeat(64), 'a'.repeat(64), 'b'.repeat(64)),
     marker(-1), marker(1_000_000_000), marker(42, 0, 0, -1), marker(42, 0, 0, 1, 1),
   ]) assert.equal(validateBaselinePytestEvidence(evidence(bad)), false, JSON.stringify(bad));
 });
@@ -102,9 +114,15 @@ def main(args, *, plugins):
     session = SimpleNamespace(config=SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=lookup)))
     hook = plugins[0].pytest_sessionfinish(session)
     next(hook)
-    reporter.stats.update(passed=[None] * 2, skipped=[None])
+    reporter.stats.update(passed=[SimpleNamespace(nodeid='t.py::a'), SimpleNamespace(nodeid='t.py::b')],
+                          skipped=[SimpleNamespace(nodeid='t.py::s')])
+    if mode == 'anonymous':
+        reporter.stats['passed'][0] = None
     if mode == 'bad':
-        reporter.stats.update(failed=[None], error=[None] * 3)
+        reporter.stats.update(failed=[SimpleNamespace(nodeid='t.py::f')],
+                              error=[SimpleNamespace(nodeid='t.py::e1'),
+                                     SimpleNamespace(nodeid='t.py::e2'),
+                                     SimpleNamespace(nodeid='t.py::e3')])
     try:
         hook.send(None)
     except StopIteration:
@@ -125,12 +143,17 @@ def main(args, *, plugins):
     return;
   }
   assert.equal(good.status, 0, good.stderr);
-  assert.equal(good.stdout, `999 passed in 0.01s\n${marker(2)}`);
+  assert.equal(good.stdout, `999 passed in 0.01s\n${marker(2, 0, 0, 1, 0,
+    digest(['t.py::a', 't.py::b']), digest(['t.py::s']))}`);
   assert.equal(validateBaselinePytestEvidence(evidence(good.stdout, good.status)), true);
   const bad = run('bad');
   assert.equal(bad.status, 1, bad.stderr);
-  assert.equal(bad.stdout, `999 passed in 0.01s\n${marker(2, 1, 3, 1, 1)}`);
+  assert.equal(bad.stdout, `999 passed in 0.01s\n${marker(2, 1, 3, 1, 1,
+    digest(['t.py::a', 't.py::b']), digest(['t.py::s']), digest(['t.py::e1', 't.py::e2', 't.py::e3', 't.py::f']))}`);
   assert.equal(validateBaselinePytestEvidence(evidence(bad.stdout, bad.status)), false);
+  const anonymous = run('anonymous');
+  assert.equal(anonymous.status, 1, anonymous.stderr);
+  assert.match(anonymous.stderr, /pytest report without a test identity/);
   const missing = run('missing');
   assert.equal(missing.status, 1, missing.stderr);
   assert.match(missing.stderr, /missing or out-of-range pytest result/);

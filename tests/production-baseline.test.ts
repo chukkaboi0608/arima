@@ -12,6 +12,11 @@ import { acquireBaselineBrokerLease, intentDescriptorSha256, LedgerStore } from 
 import type { verifyPinnedCommit } from '../src/local/git-baseline.js';
 import type { runProductionBaseline } from '../src/local/production-baseline.js';
 import { APPROVED_BASELINE_TREE } from '../src/local/snapshot-baseline.js';
+import { EMPTY_SHA256 } from '../src/adapters/baseline-pytest-plan.js';
+
+const pytestMarker = (passed: number, failed: number, skipped: number, exit: number, failedSha256 = EMPTY_SHA256) =>
+  `ARIMA_BASELINE_PYTEST_V2 ${JSON.stringify({ passed, failed, errors: 0, skipped, passedSha256: 'a'.repeat(64),
+    skippedSha256: 'a'.repeat(64), failedSha256, exit })}\n`;
 
 const pins = {
   id: 'production-cleanup', configSha256: 'a'.repeat(64),
@@ -156,7 +161,7 @@ function fakeDocker(calls: string[], controller: AbortController, observer: Ledg
       containers.get(id)!.State.Status = 'exited';
       return dockerResult(id === installerId
         ? '{"files":511,"sha256":"05b04ecbd415b3a34cc9a9399fb8da733e8f53f002d7f70a36153f78f341d7e8"}\n'
-        : 'ARIMA_BASELINE_PYTEST_V1 {"passed":1,"failed":0,"errors":0,"skipped":2,"exit":0}\n');
+        : pytestMarker(1, 0, 2, 0));
     }
     if (command === 'commit') {
       const installer = containers.get(installerId)!;

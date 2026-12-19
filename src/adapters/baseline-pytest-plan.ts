@@ -4,11 +4,13 @@ const python = '/usr/local/bin/python';
 const work = '/work';
 const scratch = '/scratch';
 const logLimit = 64 * 1024;
-const prefix = 'ARIMA_BASELINE_PYTEST_V1 ';
+const prefix = 'ARIMA_BASELINE_PYTEST_V2 ';
 const count = '(0|[1-9][0-9]{0,8})';
-const marker = new RegExp(`^${prefix}\\{"passed":${count},"failed":${count},"errors":${count},"skipped":${count},"exit":([0-9]{1,3})\\}\\n(?![\\s\\S])`);
+const digestPattern = '"([0-9a-f]{64})"';
+const marker = new RegExp(`^${prefix}\\{"passed":${count},"failed":${count},"errors":${count},"skipped":${count},"passedSha256":${digestPattern},"skippedSha256":${digestPattern},"failedSha256":${digestPattern},"exit":([0-9]{1,3})\\}\\n(?![\\s\\S])`);
 
 const wrapper = `
+import hashlib
 import json
 import os
 import stat
@@ -81,12 +83,26 @@ def run_pytest(deps, work, temp):
                     'errors': len(reporter.stats.get('error', ())),
                     'skipped': len(reporter.stats.get('skipped', ())),
                 }
+                def ids(*keys):
+                    names = []
+                    for key in keys:
+                        for report in reporter.stats.get(key, ()):
+                            nodeid = getattr(report, 'nodeid', None)
+                            if not isinstance(nodeid, str) or not nodeid:
+                                raise RuntimeError('pytest report without a test identity')
+                            names.append(nodeid)
+                    return sorted(set(names))
+                def digest(names):
+                    return hashlib.sha256('\\n'.join(names).encode('utf-8')).hexdigest()
+                self.result.update(passedSha256=digest(ids('passed')),
+                                   skippedSha256=digest(ids('skipped')),
+                                   failedSha256=digest(ids('failed', 'error')))
             return result
 
     counts = Counts()
     code = int(pytest.main(['-q', '-p', 'no:cacheprovider', '--capture=sys',
                             '--basetemp', os.path.join(temp, 'pytest'), work], plugins=[counts]))
-    if counts.result is None or any(value > 999999999 for value in counts.result.values()) or not 0 <= code <= 255:
+    if counts.result is None or any(counts.result[key] > 999999999 for key in ('passed', 'failed', 'errors', 'skipped')) or not 0 <= code <= 255:
         raise RuntimeError('missing or out-of-range pytest result')
     counts.result['exit'] = code
     return counts.result
@@ -114,6 +130,8 @@ def main():
 
 main()
 `;
+
+export const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 export interface BaselinePytestPlan {
   /** Docker create argv. Start attached with stdin enabled and send only stdin below, then EOF. */
@@ -166,8 +184,12 @@ export function readPytestCounts(evidence: BaselinePytestEvidence) {
   const start = text.indexOf(prefix);
   if (start === -1 || (start > 0 && text[start - 1] !== '\n') || start !== text.lastIndexOf(prefix)) return;
   const result = marker.exec(text.slice(start));
-  if (!result || Number(result[5]) !== evidence.exitCode || result[3] !== '0' ||
+  if (!result || Number(result[8]) !== evidence.exitCode || result[3] !== '0' ||
       (evidence.exitCode === 0 ? result[1] === '0' || result[2] !== '0' : result[2] === '0')) return;
-  const [, passed, failed, errors, skipped] = result;
-  return { passed: Number(passed), failed: Number(failed), errors: Number(errors), skipped: Number(skipped) };
+  const [, passed, failed, errors, skipped, passedSha256, skippedSha256, failedSha256] = result;
+  if (failed === '0' && errors === '0' && failedSha256 !== EMPTY_SHA256) return;
+  return {
+    passed: Number(passed), failed: Number(failed), errors: Number(errors), skipped: Number(skipped),
+    passedSha256, skippedSha256, failedSha256,
+  };
 }
