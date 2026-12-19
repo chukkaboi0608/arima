@@ -19,6 +19,8 @@ import { runMissionBaseline } from '../src/mission-baseline.js';
 type Globals = typeof globalThis & {
   __arimaRunMissionBaseline?: (...args: unknown[]) => Promise<unknown>;
   __arimaRunMissionM2?: (...args: unknown[]) => Promise<unknown>;
+  __arimaRunMissionModels?: (...args: unknown[]) => unknown;
+  __arimaRunMissionSnapshot?: (...args: unknown[]) => unknown;
 };
 const g = globalThis as Globals;
 
@@ -34,6 +36,13 @@ async function loadCli() {
       }
       if (specifier === '../local/production-baseline.js') {
         return stub('export const runProductionBaseline = (...a) => globalThis.__arimaRunMissionBaseline(...a);');
+      }
+      if (specifier === '../local/snapshot-baseline.js') {
+        return stub('export const captureApprovedSnapshot = (...a) => globalThis.__arimaRunMissionSnapshot(...a);');
+      }
+      if (specifier === '../local/production-m2-models.js') {
+        return stub('export const productionM2Models = (...a) => globalThis.__arimaRunMissionModels("live", ...a);'
+          + ' export const simulatedM2ModelLaunch = (...a) => globalThis.__arimaRunMissionModels("simulated", ...a);');
       }
       if (specifier === '../local/production-m2.js') {
         return stub('export const runProductionM2 = (...a) => globalThis.__arimaRunMissionM2(...a);');
@@ -267,4 +276,61 @@ test('guided hypotheses must declare operator provenance and baseline-pinned inv
   assert.throws(() => parseGuidedInvestigation({ schemaVersion: 1, invariants: [], hypotheses: [hypothesis, hypothesis] },
     sha, baselineSha), /provenance/);
   assert.throws(() => parseGuidedInvestigation({ schemaVersion: 1, invariants: [], hypotheses: [], extra: 1 }, sha, baselineSha));
+});
+
+test('Red roles run as budgeted scheduler tasks before discovery and repair; their hypotheses are adjudicated', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-red');
+  await baseline(f.ledger, f.pins);
+  const investigation = join(f.dirs.operator, 'invariants.json');
+  writeFileSync(investigation, JSON.stringify({ schemaVersion: 1, invariants: [oracle], hypotheses: [] }), { mode: 0o600 });
+  const order: string[] = [];
+  const flat = { component: 'transitions.core', expected: 'state becomes active', oracleInvariantId: oracle.id,
+    rationale: 'destination contract', estimatedEffort: 1, novelty: 2, states: ['idle', 'active'], initialState: 'idle',
+    queued: false, modelIds: ['m1'], transitions: [{ trigger: 'start', source: 'idle', dest: 'active', guard: 'allow', callback: 'none' }],
+    operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }],
+    failurePredicate: { opIndex: 0, field: 'state', expectedValue: 'active' } };
+  const turn = (role: string, session: string) => async (input: Record<string, unknown>,
+    run: (stage: 'initial', dispatch: () => Promise<unknown>) => Promise<{ text: string; session: string; evidenceSha256: string }>) => {
+    order.push(role);
+    if (role === 'black-red') assert.ok(!('sourceOutline' in input) && !('testNames' in input));
+    const r = await run('initial', async () => ({ session, text: JSON.stringify({ hypotheses: [flat] }),
+      evidenceSha256: 'a'.repeat(64), modelSteps: 1, usage: { providerAttempts: 1, inputTokens: 50, cachedInputTokens: 0, outputTokens: 10 } }));
+    return { text: r.text, session: r.session, evidenceSha256: r.evidenceSha256 };
+  };
+  g.__arimaRunMissionModels = (origin, install, config, scratch) => {
+    assert.equal(origin, 'simulated');
+    assert.deepEqual(Object.keys(install as object).sort(), ['omega', 'roleRoot', 'tirion']);
+    assert.equal(scratch, f.dirs.scratch);
+    void config;
+    return { whiteRed: turn('white-red', 'sess_1111111111111111'), blackRed: turn('black-red', 'sess_2222222222222222') };
+  };
+  g.__arimaRunMissionBaseline = async () => assert.fail('baseline must not rerun');
+  g.__arimaRunMissionM2 = async (_c, _a, scout) => {
+    order.push('repair');
+    assert.equal((scout as { missionId: string }).missionId, f.pins.id);
+    return verdict('blocked', true, 'synthetic-config-not-dispatched');
+  };
+  const roleArgs = ['--role-root', f.dirs.roles, '--omega', join(f.root, 'omega'), '--tirion', join(f.root, 'tirion'),
+    '--model-auth-root', join(f.root, 'model-role'), '--scratch', f.dirs.scratch];
+  let captures = 0;
+  g.__arimaRunMissionSnapshot = (_workspace, sha) => {
+    captures++;
+    assert.equal(sha, f.pins.baselineSha);
+    const file = (path: string, text: string) => ({ path, mode: 0o644, size: text.length, readBytes: () => Buffer.from(text) });
+    return { treeDigest: 'x', files: [file('README.md', '# States\npublic contract\n'), file('transitions/core.py', 'class Machine:\n')] };
+  };
+  const result = await runMissionCli([...f.args, ...roleArgs, '--hypotheses', investigation, '--black-red-root', f.dirs['black-red']]);
+  assert.equal(result.state, 'COMPLETED');
+  assert.deepEqual(order.slice(0, 2).sort(), ['black-red', 'white-red']);
+  assert.equal(order.at(-1), 'repair');
+  const all = events(f.ledger, f.pins.id);
+  const submitted = all.filter(e => e.kind === 'm3.hypotheses-submitted').map(e => JSON.parse(e.payload!));
+  assert.deepEqual(submitted.map(x => [x.role, x.accepted.length, x.rejected]).sort(), [['black-red', 1, 0], ['white-red', 1, 0]]);
+  assert.equal(all.filter(e => e.kind === 'mission.discovery-adjudicated').length, 2);
+  assert.equal(result.scheduled!.findings, 2);
+  assert.equal(captures, 1);
+  const store = new LedgerStore(f.ledger);
+  try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 2); } finally { store.close(); }
 });

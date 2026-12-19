@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { hashBaselineEvidence, runScheduledMissionWorkflow } from '../src/adapters/omega.js';
+import { baselinePins, scannerBaselineSha } from '../src/contracts/baseline-pins.js';
+import type { MissionConfig } from '../src/contracts/mission.js';
+import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
+import { M2RoleAuthUnavailable } from '../src/local/production-m2-models.js';
+import type { CapturedSnapshot } from '../src/local/snapshot-baseline.js';
+import { IndependentSubmissionStore } from '../src/m3/adjudication.js';
+import type { Invariant } from '../src/m3/contracts.js';
+import {
+  blackRedContext, hydrateRedSubmissions, normalizeRedHypotheses, RED_SUBMISSION_EVENT, redRoleTask, whiteRedContext,
+  type RedModels,
+} from '../src/m3/red-roles.js';
+import { DEFAULT_RESOURCE_LIMITS } from '../src/m4/scheduler.js';
+import { runMissionBaseline } from '../src/mission-baseline.js';
+
+const baselineSha = scannerBaselineSha;
+const SOURCE_CANARY = 'SOURCE_ONLY_CANARY_TOKEN';
+const file = (path: string, text: string) => ({ path, mode: 0o644 as const, size: Buffer.byteLength(text),
+  readBytes: () => Buffer.from(text) });
+const snapshot: CapturedSnapshot = { treeDigest: 'x', files: [
+  file('README.md', '# Intro\nhello\n## Callbacks and transitions\nCallbacks run in order.\n## License\nMIT\n'),
+  file('transitions/core.py', `class Machine:\n    def add_transition(self):\n        x = "${SOURCE_CANARY}"\n`),
+  file('tests/test_core.py', 'def test_transition():\n    pass\ndef test_queued():\n    pass\n'),
+  file('transitions/other.py', 'def not_allowed():\n    pass\n'),
+] };
+const config = { allowedPaths: ['transitions/core.py'], publicContractPaths: ['README.md'] };
+const oracle: Invariant = { id: 'inv-start-dest', statement: 'start from idle must enter active', component: 'transitions.core',
+  sourceType: 'contract', sourceRef: 'README.md#states', applicableSha: baselineSha, status: 'approved', rationale: 'contract' };
+const flat = (overrides: Record<string, unknown> = {}) => ({ component: 'transitions.core', expected: 'state becomes active',
+  oracleInvariantId: oracle.id, rationale: 'destination contract', estimatedEffort: 1, novelty: 2,
+  states: ['idle', 'active'], initialState: 'idle', queued: false, modelIds: ['m1'],
+  transitions: [{ trigger: 'start', source: 'idle', dest: 'active', guard: 'allow', callback: 'none' }],
+  operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'get_state', model: 'm1', trigger: '', enqueueTrigger: '' }],
+  failurePredicate: { opIndex: 0, field: 'returned', expectedValue: 'true' }, ...overrides });
+const reply = (session: string, hypotheses: unknown[]) => ({ text: JSON.stringify({ hypotheses }), session, evidenceSha256: 'e'.repeat(64) });
+
+test('White Red sees only approved-path declarations and test names; Black Red sees only public contract sections', () => {
+  const white = whiteRedContext(snapshot, config);
+  assert.match(white.sourceOutline, /# transitions\/core\.py\nclass Machine:\n {4}def add_transition\(self\):/u);
+  assert.doesNotMatch(white.sourceOutline, new RegExp(`${SOURCE_CANARY}|not_allowed`, 'u'));
+  assert.deepEqual(white.testNames, ['test_transition', 'test_queued']);
+  const black = blackRedContext(snapshot, config);
+  assert.match(black.publicContract, /Callbacks run in order/u);
+  assert.doesNotMatch(black.publicContract, new RegExp(`${SOURCE_CANARY}|class Machine|License`, 'u'));
+});
+
+test('Red replies are converted, fully validated and counted; leaks and malformed entries are dropped', () => {
+  const submissions = new IndependentSubmissionStore();
+  const white = normalizeRedHypotheses('white-red', reply('sess_aaaaaaaaaaaaaaaa', [flat(),
+    flat({ states: ['idle', 'idle'] }), flat({ operations: [{ op: 'exec', model: 'm1', trigger: '', enqueueTrigger: '' }] })]), submissions);
+  assert.equal(white.accepted.length, 1);
+  assert.equal(white.rejected, 2);
+  const [h] = white.accepted;
+  assert.equal(h.role, 'white-red');
+  assert.equal(h.sessionId, 'sess_aaaaaaaaaaaaaaaa');
+  assert.equal(h.failurePredicate.expectedValue, true);
+  assert.deepEqual(h.experimentSpec.operations[0], { op: 'trigger', model: 'm1', trigger: 'start' });
+  const black = normalizeRedHypotheses('black-red', reply('sess_bbbbbbbbbbbbbbbb', [flat({ rationale: 'see core.py' }), flat()]), submissions);
+  assert.equal(black.accepted.length, 1);
+  assert.equal(black.rejected, 1);
+  // A Black Red session may not reuse a White Red session.
+  assert.equal(normalizeRedHypotheses('black-red', reply('sess_aaaaaaaaaaaaaaaa', [flat({ novelty: 3 })]), submissions).rejected, 1);
+  assert.throws(() => normalizeRedHypotheses('white-red', reply('sess_cccccccccccccccc', [flat(), flat(), flat(), flat()]), submissions));
+  assert.throws(() => normalizeRedHypotheses('white-red', { ...reply('sess_c', []), text: '{"hypotheses":[],"x":1}' }, submissions));
+});
+
+async function baselined(t: import('node:test').TestContext, id: string) {
+  const root = mkdtempSync('/tmp/arima-red-roles-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new LedgerStore(join(root, 'ledger.sqlite'));
+  t.after(() => store.close());
+  const deadlineUtc = new Date(Date.now() + 6 * 3_600_000).toISOString();
+  const pins: MissionPins = { id, configSha256: 'a'.repeat(64), baselineSha, deadlineUtc };
+  store.createMission(pins);
+  const proof = { baselineSha, brokerSucceeded: true, exitCode: 0, testsPassed: 1, testsFailed: 0, timedOut: false, oom: false,
+    stdoutTruncated: false, stderrTruncated: false, provenance: { imageId: `sha256:${'a'.repeat(64)}`,
+      baseImageId: `sha256:${'b'.repeat(64)}`, sourceTreeDigest: baselinePins[baselineSha].tree, sourceArchiveSha256: 'c'.repeat(64),
+      wheelManifestDigest: 'd'.repeat(64), wheelArchiveSha256: 'e'.repeat(64), containerId: 'f'.repeat(64), testsSkipped: 0 } };
+  await runMissionBaseline(store, pins, { requireProductionProof: true, preflight: () => pins,
+    baseline: async () => ({ ...proof, evidenceSha256: hashBaselineEvidence(pins, proof) }) });
+  const m = store.getMission(id)!;
+  store.appendEvent(id, m.seq, 'test.state', null, { state: 'DISCOVERING', checkpoint: m.checkpoint });
+  const missionConfig: MissionConfig = { schemaVersion: 1, repository: baselinePins[baselineSha].repository, baselineSha,
+    targetRoot: '/nonexistent', publicContractPaths: ['README.md'], allowedPaths: ['transitions/core.py'], testProfile: 'pytest',
+    deadlineUtc, requestLimit: 10, concurrency: 1, paidInr: 0, publish: false, sonarRegion: 'US',
+    sonarProjectKey: baselinePins[baselineSha].sonar.project, sonarOrganization: baselinePins[baselineSha].sonar.organization,
+    dataClassification: 'synthetic', inference: { providerProfile: 'google', baseModel: 'gemini-3.5-flash-lite' } };
+  return { store, pins, missionConfig };
+}
+
+test('a Red role turn is reserved, journaled and persisted once; restart hydrates instead of re-asking', async t => {
+  const { store, pins, missionConfig } = await baselined(t, 'red-turn');
+  const seen: { role: string; keys: string[] }[] = [];
+  const receipt = { session: 'sess_dddddddddddddddd', evidenceSha256: 'f'.repeat(64), modelSteps: 1,
+    usage: { providerAttempts: 1, inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 } };
+  const models: RedModels = {
+    whiteRed: async (input, run) => {
+      seen.push({ role: 'white-red', keys: Object.keys(input).sort() });
+      const r = await run('initial', async () => ({ ...receipt, text: JSON.stringify({ hypotheses: [flat()] }) }));
+      return { text: r.text, session: r.session, evidenceSha256: r.evidenceSha256 };
+    },
+    blackRed: async () => assert.fail('not used'),
+  };
+  const submissions = new IndependentSubmissionStore();
+  const task = redRoleTask('white-red', { store, pins, config: missionConfig, origin: 'simulated', invariants: [oracle],
+    submissions, snapshot: () => snapshot, models: () => models });
+  const ctx = { mode: 'normal' as const, origin: 'simulated' as const, omegaRunId: 'run', activeInvariants: [] };
+  const outcome = await task.execute!(ctx);
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.status === 'completed' && outcome.followUp?.length, 1);
+  assert.deepEqual(seen, [{ role: 'white-red', keys: ['approvedInvariants', 'baselineSha', 'runnerInterface', 'sourceOutline', 'testNames'] }]);
+  assert.equal(store.listInferenceAttempts(pins.id).length, 1);
+  const events = store.listEvents(pins.id, 0, 100);
+  const submitted = events.filter(e => e.kind === RED_SUBMISSION_EVENT);
+  assert.equal(submitted.length, 1);
+  assert.equal(JSON.parse(submitted[0].payload!).receiptSha256, 'f'.repeat(64));
+  assert.ok(events.some(e => e.kind === 'm2.model-receipt'));
+
+  // The deterministic attempt ID refuses a second dispatch for the same mission and role.
+  let redispatched = 0;
+  const again = redRoleTask('white-red', { store, pins, config: missionConfig, origin: 'simulated', invariants: [oracle],
+    submissions: new IndependentSubmissionStore(), snapshot: () => snapshot,
+    models: () => ({ ...models, whiteRed: async (input, run) => { await run('initial', async () => { redispatched++; return { ...receipt, text: '{}' }; }); return assert.fail(); } }) });
+  assert.equal((await again.execute!(ctx)).status, 'uncertain');
+  assert.equal(redispatched, 0);
+  assert.equal(store.listInferenceAttempts(pins.id).length, 1);
+
+  const hydrated = hydrateRedSubmissions(store, pins.id, new IndependentSubmissionStore());
+  assert.deepEqual(hydrated.map(h => h.id), (outcome.status === 'completed' ? outcome.followUp ?? [] : []).map(f => f.blackBox!.hypothesis.id));
+});
+
+test('unavailable model-role auth is recorded as blocked without any reservation', async t => {
+  const { store, pins, missionConfig } = await baselined(t, 'red-auth');
+  const task = redRoleTask('black-red', { store, pins, config: missionConfig, origin: 'live', invariants: [],
+    submissions: new IndependentSubmissionStore(), snapshot: () => snapshot,
+    models: () => { throw new M2RoleAuthUnavailable('google-role-auth-unavailable'); } });
+  const outcome = await task.execute!({ mode: 'normal', origin: 'live', omegaRunId: 'run', activeInvariants: [] });
+  assert.deepEqual(outcome, { status: 'completed' });
+  assert.equal(store.listInferenceAttempts(pins.id).length, 0);
+  const blocked = store.listEvents(pins.id, 0, 100).filter(e => e.kind === 'm3.red-blocked');
+  assert.deepEqual(JSON.parse(blocked[0].payload!), { role: 'black-red', reason: 'google-role-auth-unavailable', origin: 'live' });
+});
+
+test('the scheduled workflow adjudicates Red follow-ups and refuses non-deterministic follow-ups', async t => {
+  const resources = () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 0,
+    freeDiskBytes: DEFAULT_RESOURCE_LIMITS.minFreeDiskBytes + 1 });
+  const { store, pins, missionConfig } = await baselined(t, 'red-workflow');
+  const submissions = new IndependentSubmissionStore();
+  const [h] = normalizeRedHypotheses('black-red', reply('sess_eeeeeeeeeeeeeeee', [flat()]), submissions).accepted;
+  const { discoveryTask } = await import('../src/m3/red-roles.js');
+  const generator = { id: 'gen', operationId: 'gen', kind: 'discovery' as const, requiresAi: false, estimatedDurationMs: 1000, novel: true,
+    priority: { impact: 3 as const, evidenceConfidence: 3 as const, novelty: 3 as const, riskRelevance: 3 as const,
+      estimatedEffort: 0 as const, repeatPenalty: 0 as const, rationale: 'gen' },
+    execute: async () => ({ status: 'completed' as const, followUp: [discoveryTask(h, [oracle], 'red')] }) };
+  const result = await runScheduledMissionWorkflow(store, pins, missionConfig, { origin: 'simulated', resources,
+    tasks: [generator], memory: { schemaVersion: 1, invariants: [oracle], knownFindingFingerprints: [], rejectedPaths: [] } });
+  assert.equal(result.terminalState, 'COMPLETED');
+  assert.deepEqual([...result.completedOperationIds].sort(), ['gen', `discovery-${h.id}`].sort());
+  assert.equal(result.findings.length, 1);
+
+  const second = await baselined(t, 'red-workflow-bad');
+  const bad = { ...generator, execute: async () => ({ status: 'completed' as const,
+    followUp: [{ ...discoveryTask(h, [oracle], 'red'), execute: async () => ({ status: 'completed' as const }) }] }) };
+  await assert.rejects(runScheduledMissionWorkflow(second.store, second.pins, second.missionConfig,
+    { origin: 'simulated', resources, tasks: [bad] }), /Invalid scheduled follow-up task/);
+});

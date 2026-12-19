@@ -1,0 +1,193 @@
+import { createHash } from 'node:crypto';
+import { ProviderAttemptBudgetExceeded } from '../adapters/inference.js';
+import type { ScheduledMissionTask, ScheduledTaskOutcome } from '../adapters/omega.js';
+import type { MissionConfig } from '../contracts/mission.js';
+import type { LedgerStore, MissionPins } from '../ledger/store.js';
+import { M2RoleAuthUnavailable, type RedRoleInput, type RedRoleReply } from '../local/production-m2-models.js';
+import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
+import { m2StageJournal, type RunStage } from '../m2/stage-journal.js';
+import { IndependentSubmissionStore } from './adjudication.js';
+import {
+  CALLBACK_BEHAVIORS, GUARD_NAMES, MAX_EXPERIMENT_OPS, validateHypothesis, type Hypothesis, type Invariant,
+} from './contracts.js';
+
+export type RedRole = 'white-red' | 'black-red';
+export const RED_SUBMISSION_EVENT = 'm3.hypotheses-submitted';
+const OUTLINE_BYTES = 10 * 1024, TEST_NAME_BYTES = 3 * 1024, CONTRACT_BYTES = 10 * 1024, MAX_REPLY_BYTES = 64 * 1024;
+
+/** Static description of the fixed structured runner; contains no target source. */
+export const RUNNER_INTERFACE = [
+  'Runner: fixed PyTransitions state machine, one Machine per experiment, models identified by modelIds.',
+  'states: 1-16 names; initialState must be one of them; transitions: 1-32 {trigger, source, dest|"" (internal), guard, callback}.',
+  `guard: ${GUARD_NAMES.join('|')}; callback: ${CALLBACK_BEHAVIORS.join('|')}; queued: boolean.`,
+  `operations (1-${MAX_EXPERIMENT_OPS}): trigger {model, trigger, enqueueTrigger|""}, get_state, read_trace, add_model, remove_model.`,
+  'Observation per operation: returned, state, trace, exceptionCategory (none|controlled_before_change|controlled_after_change|invalid_operation|infra_error).',
+  'failurePredicate {opIndex, field: state|returned|exceptionCategory|traceIncludes, expectedValue} describes the EXPECTED correct value.',
+].join('\n');
+
+function capped(lines: readonly string[], bytes: number): string {
+  let out = '';
+  for (const line of lines) {
+    if (Buffer.byteLength(out) + Buffer.byteLength(line) + 1 > bytes) break;
+    out += `${line}\n`;
+  }
+  return out;
+}
+
+const decode = (file: CapturedSnapshot['files'][number]) =>
+  new TextDecoder('utf-8', { fatal: false }).decode(file.readBytes());
+
+/** White Red context from the frozen baseline bytes: declarations of the approved paths and public test names. */
+export function whiteRedContext(snapshot: CapturedSnapshot, config: Pick<MissionConfig, 'allowedPaths'>) {
+  const outline: string[] = [];
+  for (const file of snapshot.files.filter(f => config.allowedPaths.includes(f.path))) {
+    outline.push(`# ${file.path}`);
+    for (const line of decode(file).split('\n')) {
+      if (/^\s*(?:async\s+def|def|class)\s+\w+/u.test(line)) outline.push(line.replace(/\s+$/u, '').slice(0, 200));
+    }
+  }
+  const testNames: string[] = [];
+  for (const file of snapshot.files.filter(f => /^tests\/test_[A-Za-z0-9_]+\.py$/u.test(f.path))) {
+    for (const match of decode(file).matchAll(/^\s*def\s+(test_\w+)/gmu)) testNames.push(match[1]);
+  }
+  const names = capped(testNames, TEST_NAME_BYTES).split('\n').filter(Boolean);
+  return Object.freeze({ sourceOutline: capped(outline, OUTLINE_BYTES), testNames: Object.freeze(names) });
+}
+
+/** Black Red context: only the declared public contract documents, never source paths or White Red output. */
+export function blackRedContext(snapshot: CapturedSnapshot, config: Pick<MissionConfig, 'publicContractPaths'>) {
+  const sections: string[] = [];
+  for (const file of snapshot.files.filter(f => config.publicContractPaths.includes(f.path))) {
+    const text = decode(file).replace(/\r/gu, '');
+    const parts = text.split(/^(?=#{1,4}\s)/mu);
+    const relevant = parts.filter(part => /^#{1,4}\s.*(?:transition|state|callback|queue|condition|guard|internal|reflexive|model|trigger)/imu.test(part));
+    sections.push(...(relevant.length ? relevant : [text]));
+  }
+  return Object.freeze({ publicContract: capped(sections.join('\n').split('\n'), CONTRACT_BYTES) });
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Red role item.');
+  return value as Record<string, unknown>;
+}
+
+/** Convert the flat provider shape into the M3 contract. Every entry is then fully validated
+ * by IndependentSubmissionStore; invalid entries are dropped and counted, never repaired. */
+export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submissions: IndependentSubmissionStore) {
+  if (typeof reply.text !== 'string' || Buffer.byteLength(reply.text) > MAX_REPLY_BYTES) throw new Error('Invalid Red role reply.');
+  const parsed = record(JSON.parse(reply.text));
+  if (Object.keys(parsed).length !== 1 || !Array.isArray(parsed.hypotheses) || parsed.hypotheses.length > 3) {
+    throw new Error('Invalid Red role reply.');
+  }
+  const accepted: Hypothesis[] = [];
+  let rejected = 0;
+  parsed.hypotheses.forEach((raw, index) => {
+    try {
+      const h = record(raw);
+      const transitions = (h.transitions as unknown[]).map(entry => {
+        const t = record(entry);
+        return { trigger: t.trigger, source: t.source, dest: t.dest === '' ? null : t.dest, guard: t.guard, callback: t.callback };
+      });
+      const operations = (h.operations as unknown[]).map(entry => {
+        const o = record(entry);
+        if (o.op !== 'trigger') return { op: o.op, model: o.model };
+        return { op: o.op, model: o.model, trigger: o.trigger, ...(o.enqueueTrigger === '' ? {} : { enqueueTrigger: o.enqueueTrigger }) };
+      });
+      const predicate = record(h.failurePredicate);
+      const expectedValue = predicate.field === 'returned' && (predicate.expectedValue === 'true' || predicate.expectedValue === 'false')
+        ? predicate.expectedValue === 'true' : predicate.expectedValue;
+      const experimentSpec = { schemaVersion: 1, states: h.states, initialState: h.initialState, transitions, queued: h.queued,
+        modelIds: h.modelIds, operations };
+      const id = `${role === 'white-red' ? 'wr' : 'br'}-${createHash('sha256')
+        .update(JSON.stringify([role, reply.session, index, experimentSpec])).digest('hex').slice(0, 16)}`;
+      accepted.push(submissions.submit({ id, role, sessionId: reply.session, component: h.component, expected: h.expected,
+        oracleInvariantId: h.oracleInvariantId, experimentSpec,
+        failurePredicate: { opIndex: predicate.opIndex, field: predicate.field, expectedValue },
+        estimatedEffort: h.estimatedEffort, novelty: h.novelty, rationale: h.rationale }).hypothesis);
+    } catch {
+      rejected++;
+    }
+  });
+  return Object.freeze({ accepted: Object.freeze(accepted), rejected });
+}
+
+/** Deterministic Black Red discovery task for a validated hypothesis. Discovery always
+ * outranks the repair task, which needs the discovery image released first. */
+export function discoveryTask(hypothesis: Hypothesis, invariants: readonly Invariant[], rationale: string): ScheduledMissionTask {
+  const task: ScheduledMissionTask = { id: `discovery-${hypothesis.id}`, operationId: `discovery-${hypothesis.id}`, kind: 'discovery',
+    role: hypothesis.role, requiresAi: false, estimatedDurationMs: 120_000, novel: true,
+    priority: { impact: 2, evidenceConfidence: 2, novelty: hypothesis.novelty, riskRelevance: 2,
+      estimatedEffort: hypothesis.estimatedEffort, repeatPenalty: 0, rationale },
+    blackBox: { hypothesis, oracle: invariants.find(i => i.id === hypothesis.oracleInvariantId) } };
+  return Object.freeze(task);
+}
+
+function append(store: LedgerStore, missionId: string, kind: string, payload: unknown) {
+  const m = store.getMission(missionId)!;
+  store.appendEvent(missionId, m.seq, kind, JSON.stringify(payload), { state: m.state, checkpoint: m.checkpoint });
+}
+
+/** Rebuild accepted submissions from the ledger so a restart never re-asks a Red role. */
+export function hydrateRedSubmissions(store: LedgerStore, missionId: string, submissions: IndependentSubmissionStore): Hypothesis[] {
+  const hypotheses: Hypothesis[] = [];
+  for (let cursor = 0, pages = 0; pages < 50; pages++) {
+    const page = store.listEvents(missionId, cursor, 100);
+    for (const event of page) {
+      if (event.kind !== RED_SUBMISSION_EVENT || !event.payload) continue;
+      const { accepted } = JSON.parse(event.payload) as { accepted: unknown[] };
+      for (const raw of accepted) hypotheses.push(submissions.submit(validateHypothesis(raw)).hypothesis);
+    }
+    if (page.length < 100) return hypotheses;
+    cursor = page[page.length - 1].seq;
+  }
+  throw new Error('Mission event history exceeded Red hydration bound.');
+}
+
+export interface RedModels {
+  whiteRed(input: Readonly<RedRoleInput & { sourceOutline: string; testNames: readonly string[] }>, run: RunStage, signal: AbortSignal): Promise<RedRoleReply>;
+  blackRed(input: Readonly<RedRoleInput & { publicContract: string }>, run: RunStage, signal: AbortSignal): Promise<RedRoleReply>;
+}
+
+/** One budgeted, journaled Red role turn as a scheduler task. Its validated hypotheses are
+ * persisted with the receipt hash before being returned as deterministic discovery follow-ups. */
+export function redRoleTask(role: RedRole, options: Readonly<{
+  store: LedgerStore; pins: MissionPins; config: MissionConfig; origin: 'live' | 'simulated';
+  snapshot: () => CapturedSnapshot; models: () => RedModels; invariants: readonly Invariant[];
+  submissions: IndependentSubmissionStore;
+}>): ScheduledMissionTask {
+  const { store, pins, config, origin, invariants, submissions } = options;
+  const id = `red-${role}-${pins.id}`.slice(0, 64);
+  const task: ScheduledMissionTask = { id, operationId: id, kind: 'discovery', role, requiresAi: true, estimatedRequests: 1,
+    estimatedDurationMs: 5 * 60_000, novel: true,
+    priority: { impact: 2, evidenceConfidence: 1, novelty: 3, riskRelevance: 2, estimatedEffort: 1, repeatPenalty: 0,
+      rationale: `${role} autonomous hypothesis generation` },
+    execute: async ({ signal }): Promise<ScheduledTaskOutcome> => {
+      const abort = signal ?? new AbortController().signal;
+      const base: RedRoleInput = { baselineSha: pins.baselineSha, runnerInterface: RUNNER_INTERFACE,
+        approvedInvariants: invariants.filter(i => i.status === 'approved' && i.applicableSha === pins.baselineSha)
+          .map(i => ({ id: i.id, statement: i.statement, component: i.component })) };
+      let reply: RedRoleReply;
+      try {
+        const models = options.models();
+        const journal = m2StageJournal(store, pins, config, role, abort);
+        const snapshot = options.snapshot();
+        reply = role === 'white-red'
+          ? await models.whiteRed({ ...base, ...whiteRedContext(snapshot, config) }, journal, abort)
+          : await models.blackRed({ ...base, ...blackRedContext(snapshot, config) }, journal, abort);
+      } catch (error) {
+        if (error instanceof M2RoleAuthUnavailable) {
+          append(store, pins.id, 'm3.red-blocked', { role, reason: error.reason, origin });
+          return { status: 'completed' };
+        }
+        const reason = error instanceof ProviderAttemptBudgetExceeded ? 'provider-attempt-budget-exceeded' : 'red-role-dispatch-failed';
+        return { status: 'uncertain', reason };
+      }
+      let result: ReturnType<typeof normalizeRedHypotheses>;
+      try { result = normalizeRedHypotheses(role, reply, submissions); }
+      catch { result = Object.freeze({ accepted: Object.freeze([]), rejected: 1 }); }
+      append(store, pins.id, RED_SUBMISSION_EVENT, { role, sessionId: reply.session, receiptSha256: reply.evidenceSha256,
+        accepted: result.accepted, rejected: result.rejected, origin, utcMs: Date.now() });
+      return { status: 'completed', followUp: result.accepted.map(h => discoveryTask(h, invariants, `${role} hypothesis`)) };
+    } };
+  return Object.freeze(task);
+}

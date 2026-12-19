@@ -282,7 +282,12 @@ export async function runSupervisedM1Worker<T>(execute: (runId: string) => Promi
 }
 
 export type ScheduledTaskOutcome =
-  | { readonly status: 'completed'; readonly remoteId?: string }
+  | {
+    readonly status: 'completed';
+    readonly remoteId?: string;
+    /** Validated deterministic black-box discovery tasks produced by this task (Red role output). */
+    readonly followUp?: readonly ScheduledMissionTask[];
+  }
   | { readonly status: 'uncertain'; readonly reason: string }
   | {
     readonly status: 'provider-failure';
@@ -722,6 +727,18 @@ export async function runScheduledMissionWorkflow(
               }
 
               if (taskOutcome.status === 'completed') {
+                // Only deterministic, tool-free black-box discovery may be added at run time.
+                for (const next of taskOutcome.followUp ?? []) {
+                  if (next.kind !== 'discovery' || !next.blackBox || next.execute || next.requiresAi || taskById.has(next.id)) {
+                    throw new Error('Invalid scheduled follow-up task.');
+                  }
+                }
+                for (const next of taskOutcome.followUp ?? []) {
+                  taskById.set(next.id, next);
+                  if (next.operationId && (scheduler.hasCompletedOperation(next.operationId) ||
+                      scheduler.hasUncertainOperation(next.operationId))) continue;
+                  scheduler.enqueue(next);
+                }
                 scheduler.markOperationCompleted(opId);
                 appendEvent('mission.task-completed', {
                   taskId: task.id,

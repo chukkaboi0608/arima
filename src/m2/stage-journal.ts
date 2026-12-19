@@ -5,7 +5,7 @@ import { digest, invalid } from './contracts.js';
 import { m2ModelLimits } from './model-budget.js';
 import { M1_WORKER_STATES } from '../m4/scheduler.js';
 
-export type M2Role = 'investigation' | 'blue' | 'challenge';
+export type M2Role = 'investigation' | 'blue' | 'challenge' | 'white-red' | 'black-red';
 export interface ProviderAttemptEvidence {
   readonly logicalRequest: number;
   readonly attempt: number;

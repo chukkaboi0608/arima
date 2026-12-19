@@ -18,6 +18,10 @@ import { absoluteLocalPath } from '../local/files.js';
 import { verifyPinnedCommit } from '../local/git-baseline.js';
 import { runProductionBaseline } from '../local/production-baseline.js';
 import { runProductionM2, type M2ScoutInstallation } from '../local/production-m2.js';
+import { productionM2Models, simulatedM2ModelLaunch } from '../local/production-m2-models.js';
+import { captureApprovedSnapshot, type CapturedSnapshot } from '../local/snapshot-baseline.js';
+import { IndependentSubmissionStore } from '../m3/adjudication.js';
+import { discoveryTask, hydrateRedSubmissions, redRoleTask } from '../m3/red-roles.js';
 import { identifier, matches } from '../m2/contracts.js';
 import type { Verdict } from '../m2/judge.js';
 import { validateHypothesis, validateInvariant, type Hypothesis, type Invariant } from '../m3/contracts.js';
@@ -66,7 +70,7 @@ export function parseGuidedInvestigation(value: unknown, sha256: string, baselin
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid hypotheses file.');
   const { schemaVersion, invariants, hypotheses, ...rest } = value as Record<string, unknown>;
   if (schemaVersion !== 1 || Object.keys(rest).length || !Array.isArray(invariants) || !Array.isArray(hypotheses) ||
-      invariants.length > 64 || hypotheses.length === 0 || hypotheses.length > 64) {
+      invariants.length > 64 || hypotheses.length > 64 || invariants.length + hypotheses.length === 0) {
     throw new Error('Invalid hypotheses file.');
   }
   const parsedInvariants = invariants.map(validateInvariant);
@@ -92,7 +96,7 @@ function parseArgs(args: readonly string[]) {
   if (requiredFlags.some(flag => !values.has(flag))) invalidArgs();
   const m2Count = m2Flags.filter(flag => values.has(flag)).length;
   if (m2Count !== 0 && m2Count !== m2Flags.length) invalidArgs();
-  if (values.has('--hypotheses') !== values.has('--black-red-root')) invalidArgs();
+  if (values.has('--hypotheses') && !values.has('--black-red-root')) invalidArgs();
   return values;
 }
 
@@ -121,6 +125,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
   verifyPinnedCommit(config.targetRoot, checkout, config.baselineSha);
   const identity = effectiveMissionIdentity(configSha256, config);
   const origin = config.dataClassification === 'synthetic' ? 'simulated' as const : 'live' as const;
+  const pinnedSha = config.baselineSha;
+  if (!isBaselineSha(pinnedSha)) throw new Error('Mission baseline is not a pinned baseline.');
   const pins: MissionPins = { id: missionId, configSha256: identity.configSha256, baselineSha: config.baselineSha,
     deadlineUtc: config.deadlineUtc };
   const scratch = values.get('--scratch'), blackRedRoot = values.get('--black-red-root');
@@ -132,6 +138,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     throw new Error('run-mission paths overlap protected mission paths.');
   }
   if (origin === 'live' && !values.has('--role-root')) throw new Error('Live run-mission requires the M2 role installation.');
+  if (origin === 'live' && !blackRedRoot) throw new Error('Live run-mission requires an isolated Black Red root for discovery.');
   const guided = values.has('--hypotheses')
     ? (() => { const { value, sha256 } = readPrivateJson(get('--hypotheses'));
       return parseGuidedInvestigation(value, sha256, config.baselineSha); })()
@@ -178,23 +185,35 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     }) });
     const releaseImage = async () => { const owned = image; image = undefined; await owned?.cleanup(); };
     const tasks: ScheduledMissionTask[] = [];
+    const invariants = guided?.invariants ?? [];
+    const submissions = new IndependentSubmissionStore();
+    // Accepted Red submissions from an earlier run are rebuilt from the ledger, never regenerated.
+    for (const hypothesis of hydrateRedSubmissions(store, missionId, submissions)) {
+      tasks.push(discoveryTask(hypothesis, invariants, `${hypothesis.role} hypothesis`));
+    }
     if (guided) {
       const m = store.getMission(missionId)!;
       store.appendEvent(missionId, m.seq, 'mission.guided-investigation', JSON.stringify({ source: 'operator-file',
         sha256: guided.sha256, hypotheses: guided.hypotheses.length, invariants: guided.invariants.length, origin }),
       { state: m.state, checkpoint: m.checkpoint });
-      if (origin === 'live') {
-        if (!isBaselineSha(config.baselineSha)) throw new Error('Mission baseline is not a pinned baseline.');
-        image = await buildBaselineImage(workspace, signal, journal, config.baselineSha);
-      }
       for (const hypothesis of guided.hypotheses) {
-        tasks.push({ id: `discovery-${hypothesis.id}`, operationId: `discovery-${hypothesis.id}`, kind: 'discovery',
-          role: hypothesis.role, requiresAi: false, estimatedDurationMs: 120_000, novel: true,
-          // Discovery always outranks repair (score >= 8 vs 1): repair needs the image released first.
-          priority: { impact: 2, evidenceConfidence: 2, novelty: hypothesis.novelty, riskRelevance: 2,
-            estimatedEffort: hypothesis.estimatedEffort, repeatPenalty: 0, rationale: 'operator-guided hypothesis' },
-          blackBox: { hypothesis, oracle: guided.invariants.find(i => i.id === hypothesis.oracleInvariantId) } });
+        submissions.submit(hypothesis);
+        tasks.push(discoveryTask(hypothesis, guided.invariants, 'operator-guided hypothesis'));
       }
+    }
+    const redEnabled = values.has('--role-root');
+    if (origin === 'live' && (redEnabled || tasks.length)) {
+      image = await buildBaselineImage(workspace, signal, journal, pinnedSha);
+    }
+    if (redEnabled) {
+      const install = { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion') };
+      let snapshot: CapturedSnapshot | undefined;
+      const red = { store, pins, config, origin, invariants, submissions,
+        snapshot: () => snapshot ??= captureApprovedSnapshot(workspace, pinnedSha),
+        models: () => origin === 'live'
+          ? productionM2Models({ ...install, modelAuthRoot: get('--model-auth-root') }, config, get('--scratch'))
+          : simulatedM2ModelLaunch(install, config, get('--scratch')) };
+      tasks.push(redRoleTask('white-red', red), redRoleTask('black-red', red));
     }
     const scout: M2ScoutInstallation | undefined = values.has('--role-root') ? {
       ledgerPath, missionId,

@@ -29,6 +29,30 @@ const obj = (v: unknown): Record<string, unknown> => {
 const schema = (properties: object) => ({ type: 'object', properties, additionalProperties: false, required: Object.keys(properties) });
 const string = { type: 'string' };
 const put = (path: string, data: string) => writeFileSync(path, data, { flag: 'wx', mode: 0o600 });
+/** Shared Red role inputs. Approved invariants are the only oracles a hypothesis may cite. */
+export interface RedRoleInput {
+  readonly baselineSha: string;
+  readonly runnerInterface: string;
+  readonly approvedInvariants: readonly Readonly<{ id: string; statement: string; component: string }>[];
+}
+export type RedRoleReply = Readonly<{ text: string; session: string; evidenceSha256: string }>;
+const redInstruction = (context: string) => 'Propose at most 3 structured behavioral hypotheses for the black-box runner using '
+  + `${context}. Each oracleInvariantId must be one of the approved invariant IDs, or "none". `
+  + 'Use "" for an absent trigger, enqueueTrigger or internal-transition dest. Return only the bound JSON.';
+const enumOf = (values: readonly string[]) => ({ type: 'string', enum: [...values] });
+const level = { type: 'integer', minimum: 0, maximum: 3 };
+/** Flat, provider-portable shape; ARIMA converts it and validates the full Hypothesis contract. */
+const redOutputSchema = schema({ hypotheses: { type: 'array', maxItems: 3, items: schema({
+  component: string, expected: string, oracleInvariantId: string, rationale: string, estimatedEffort: level, novelty: level,
+  states: { type: 'array', items: string }, initialState: string, queued: { type: 'boolean' },
+  modelIds: { type: 'array', items: string },
+  transitions: { type: 'array', items: schema({ trigger: string, source: string, dest: string,
+    guard: enumOf(['allow', 'deny', 'toggle_once']), callback: enumOf(['none', 'record', 'throw_before_change', 'throw_after_change']) }) },
+  operations: { type: 'array', items: schema({ op: enumOf(['trigger', 'get_state', 'read_trace', 'add_model', 'remove_model']),
+    model: string, trigger: string, enqueueTrigger: string }) },
+  failurePredicate: schema({ opIndex: { type: 'integer', minimum: 0 }, field: enumOf(['state', 'returned', 'exceptionCategory', 'traceIncludes']),
+    expectedValue: string }),
+}) } });
 // Omega gets a constant task. The trampoline keeps mission contents out of argv and
 // ignores Omega's stdin; only the private, bounded prompt is fed to Tirion.
 const stdinBroker = `const fs=require('node:fs');const {spawn}=require('node:child_process');const [file,prompt,...args]=process.argv.slice(1);const fd=fs.openSync(prompt,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);const p=spawn(file,args,{shell:false,stdio:[fd,'inherit','inherit']});fs.closeSync(fd);p.on('error',()=>{process.exitCode=1});p.on('exit',code=>{process.exitCode=code??1});`;
@@ -314,6 +338,20 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
       if (replace.path !== input.finding.path || typeof replace.source !== 'string' || !replace.source ||
           Buffer.byteLength(replace.source) > 24 * 1024 || replace.source.includes('\0')) invalid();
       return replace.source;
+    },
+    /** White Red: authorized read-only source outline, public test names and approved invariants. */
+    async whiteRed(input: Readonly<RedRoleInput & { sourceOutline: string; testNames: readonly string[] }>,
+      run: RunStage, signal: AbortSignal): Promise<RedRoleReply> {
+      const r = await turn('white-red', input, redInstruction('the supplied source outline and test names'),
+        redOutputSchema, run, signal);
+      return { text: r.text, session: r.session, evidenceSha256: r.evidenceSha256 };
+    },
+    /** Black Red: public contract text, runner interface and approved invariants only; never source or White Red output. */
+    async blackRed(input: Readonly<RedRoleInput & { publicContract: string }>,
+      run: RunStage, signal: AbortSignal): Promise<RedRoleReply> {
+      const r = await turn('black-red', input, redInstruction('only the supplied public contract documentation'),
+        redOutputSchema, run, signal);
+      return { text: r.text, session: r.session, evidenceSha256: r.evidenceSha256 };
     },
     async challenge(input: Readonly<ChallengeInput>, run: RunStage, signal: AbortSignal) {
       const r = await turn('challenge', { contract: { oracleId: input.contract.oracleId, invariant: input.contract.invariant },
