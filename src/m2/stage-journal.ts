@@ -1,12 +1,25 @@
-import { inferenceBudgetLimits, runBudgetedTirionAttempt } from '../adapters/inference.js';
+import { inferenceBudgetLimits, ProviderAttemptBudgetExceeded, runBudgetedTirionAttempt } from '../adapters/inference.js';
 import type { MissionConfig } from '../contracts/mission.js';
 import type { InferenceUsage, LedgerStore, MissionPins } from '../ledger/store.js';
 import { digest, invalid } from './contracts.js';
 import { m2ModelLimits } from './model-budget.js';
 
 export type M2Role = 'investigation' | 'blue' | 'challenge';
-export type StageReceipt = Readonly<{ session: string; text: string; evidenceSha256: string; usage: InferenceUsage }>;
+export interface ProviderAttemptEvidence {
+  readonly logicalRequest: number;
+  readonly attempt: number;
+  readonly accepted: boolean;
+  readonly failureStatus: number | null;
+  readonly failureKind: 'transport' | 'server' | 'other' | null;
+}
+export type StageReceipt = Readonly<{ session: string; text: string; evidenceSha256: string; usage: InferenceUsage;
+  modelSteps?: number; providerRequests?: readonly ProviderAttemptEvidence[] }>;
 export type RunStage = (stage: 'initial' | 'resume', dispatch: () => Promise<StageReceipt>) => Promise<StageReceipt>;
+
+export function hasProviderAttemptOverrun(store: LedgerStore, missionId: string): boolean {
+  return store.listInferenceAttempts(missionId)
+    .some(attempt => attempt.reportedRequests !== null && attempt.reportedRequests > attempt.reservedRequests);
+}
 
 /** Production only. Reserve each possible provider effect separately and never replay a stage. */
 export function m2StageJournal(store: LedgerStore, pins: MissionPins, config: MissionConfig, role: M2Role,
@@ -21,18 +34,29 @@ export function m2StageJournal(store: LedgerStore, pins: MissionPins, config: Mi
       return m;
     };
     guard();
+    if (hasProviderAttemptOverrun(store, pins.id)) throw new ProviderAttemptBudgetExceeded();
     const id = digest(['m2-production-turn-v1', pins.id, role, stage]);
+    let observed: StageReceipt | undefined;
     const reply = await runBudgetedTirionAttempt(store, pins.id, id, `M2 ${role} ${stage}`, outputTokens, 1,
       inferenceBudgetLimits(config), async () => {
         guard();
-        const receipt = await dispatch();
+        const receipt = observed = await dispatch();
         return { value: receipt, usage: receipt.usage };
-      }, inputTokens);
+      }, inputTokens).catch((error: unknown) => {
+        if (error instanceof ProviderAttemptBudgetExceeded && observed) {
+          const mission = store.getMission(pins.id)!;
+          store.appendEvent(pins.id, mission.seq, 'm2.model-budget-blocked', JSON.stringify({
+            role, stage, id, sha256: observed.evidenceSha256, modelSteps: observed.modelSteps,
+            providerRequests: observed.providerRequests,
+          }), mission);
+        }
+        throw error;
+      });
     const mission = guard();
+    if (reply.modelSteps !== 1 || reply.usage.inputTokens > inputTokens || reply.usage.outputTokens > outputTokens) invalid();
     store.appendEvent(pins.id, mission.seq, 'm2.model-receipt', JSON.stringify({ role, stage, id,
       sha256: reply.evidenceSha256 }), mission);
     guard();
-    if (reply.usage.inputTokens > inputTokens || reply.usage.outputTokens > outputTokens) invalid();
     return reply;
   };
 }

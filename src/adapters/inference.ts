@@ -4,6 +4,12 @@ import { LedgerStore, type InferenceBudgetLimits, type InferenceUsage } from '..
 
 const SESSION_ID = /^sess_[0-9a-f]{16}(?![\s\S])/;
 
+export class ProviderAttemptBudgetExceeded extends Error {
+  constructor() {
+    super('Tirion exceeded the reserved provider request ceiling.');
+  }
+}
+
 export interface StructuredInferencePlan {
   readonly providerProfile: string;
   readonly baseModel: string;
@@ -19,7 +25,8 @@ function validSchemaPath(path: string): boolean {
 
 /** Build only route/schema flags; callers retain the task's existing tool allowlist. */
 export function structuredInferencePlan(profile: RuntimeInferenceConfig, schemaPath: string,
-  investigationRequestLimit = 4, routeMode: 'build-flags' | 'isolated-settings' = 'build-flags'): StructuredInferencePlan {
+  investigationRequestLimit = 4, routeMode: 'build-flags' | 'isolated-settings' = 'build-flags',
+  taskMode: 'tool-bearing' | 'tool-free' = 'tool-bearing'): StructuredInferencePlan {
   if (!validSchemaPath(schemaPath) || !/^[a-z][a-z0-9_-]{0,63}(?![\s\S])/.test(profile.providerProfile) ||
       !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}(?![\s\S])/.test(profile.baseModel) ||
       !Number.isInteger(investigationRequestLimit) || investigationRequestLimit < 1 || investigationRequestLimit > 8 ||
@@ -28,7 +35,7 @@ export function structuredInferencePlan(profile: RuntimeInferenceConfig, schemaP
   }
   const route = routeMode === 'build-flags' ? ['--build-provider-profile', profile.providerProfile,
     '--build-base-model', profile.baseModel] as const : [];
-  if (profile.providerProfile === 'google') {
+  if (profile.providerProfile === 'google' && taskMode !== 'tool-free') {
     return Object.freeze({
       providerProfile: profile.providerProfile,
       baseModel: profile.baseModel,
@@ -92,7 +99,7 @@ export async function runBudgetedTirionAttempt<T>(store: LedgerStore, missionId:
     }
     store.settleInferenceAttempt(missionId, attemptId, 'succeeded', result.usage);
     if (result.usage && result.usage.providerAttempts > maxProviderRequests) {
-      throw new Error('Tirion exceeded the reserved provider request ceiling.');
+      throw new ProviderAttemptBudgetExceeded();
     }
     return result.value;
   } catch (error) {

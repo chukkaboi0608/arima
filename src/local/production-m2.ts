@@ -8,6 +8,7 @@ import { digest } from '../m2/contracts.js';
 import { coordinateM2UnderLease, type M2Plan, type M2Ports } from '../m2/coordinator.js';
 import { verdict, type Verdict } from '../m2/judge.js';
 import { publicSonarRevisionReader, scoutIssuesFromReceipt } from '../m2/sonar-scout.js';
+import { hasProviderAttemptOverrun } from '../m2/stage-journal.js';
 import { verifyPinnedCommit } from './git-baseline.js';
 import { M2RoleAuthUnavailable, requireM2ModelAuth, type M2ModelInstallation } from './production-m2-models.js';
 import { prepareLocalM2 } from './production-m2-local.js';
@@ -83,6 +84,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
       async function continueAdmitted(evidence: ScoutAdmission): Promise<Verdict> {
         signal?.throwIfAborted();
         assertM1WorkerMission(store, pins);
+        if (hasProviderAttemptOverrun(store, missionId)) return verdict('blocked', false, 'provider-attempt-budget-exceeded');
         if (evidence.task.status !== 'correlated' || !evidence.task.taskId) return verdict('blocked', false, 'scout-task-unavailable');
         if (!evidence.findings.some(finding => config.allowedPaths.includes(finding.path))) {
           return verdict('blocked', false, 'no-in-scope-issue');
@@ -132,6 +134,7 @@ export async function runProductionM2(configPath: string, approvalPath: string, 
         if (page.length < 100) break;
         cursor = page[page.length - 1].seq;
       }
+      if (hasProviderAttemptOverrun(store, missionId)) return verdict('blocked', false, 'provider-attempt-budget-exceeded');
       const authorized = { operation, mode: 'ask', projectKey, deadlineUtc, componentPath } as const;
       const reader = publicSonarRevisionReader(projectKey, deadlineUtc, send);
       type Snapshot = Awaited<ReturnType<typeof reader.snapshot>>;

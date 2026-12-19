@@ -13,6 +13,7 @@ import { runM2, type M2Plan, type M2Ports } from '../src/m2/coordinator.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 import { m2ModelLimits, runM2Model, type ModelReply } from '../src/m2/model-budget.js';
 import type { DraftRequest } from '../src/m2/remote.js';
+import { m2StageJournal } from '../src/m2/stage-journal.js';
 
 const baselineSha = 'bd42b38f3627e6bca7274fb4d9af2e105f75da7c';
 const headSha = 'f'.repeat(40); // Simulated commit identity, not a Git object.
@@ -259,6 +260,42 @@ test('simulated model mode refuses a provider usage envelope and writes no attem
   await assert.rejects(runM2Model(store, pins.id, config, 'simulated', 'challenge', new AbortController().signal, async () =>
     ({ origin: 'live', value: 'invalid', usage: { providerAttempts: 1, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 } })));
   assert.deepEqual(store.listInferenceAttempts(pins.id), []);
+});
+
+test('a provider retry overrun is counted durably and blocks further M2 stages on reopen', async t => {
+  const { ledger, pins, config } = fixture(t);
+  const publicConfig = { ...config, dataClassification: 'public' as const };
+  const signal = new AbortController().signal;
+  const store = new LedgerStore(ledger);
+  try {
+    store.appendEvent(pins.id, 0, 'fixture.baseline', null, { state: 'BASELINED', checkpoint: '{}' });
+    const stage = m2StageJournal(store, pins, publicConfig, 'investigation', signal);
+    await assert.rejects(stage('initial', async () => ({
+      session: 'sess_0000000000000000', text: '{}', evidenceSha256: 'a'.repeat(64),
+      usage: { providerAttempts: 2, inputTokens: 20, cachedInputTokens: 5, outputTokens: 7 },
+      modelSteps: 1, providerRequests: [
+        { logicalRequest: 1, attempt: 1, accepted: false, failureStatus: 503, failureKind: 'server' },
+        { logicalRequest: 1, attempt: 2, accepted: true, failureStatus: null, failureKind: null },
+      ],
+    })), { message: 'Tirion exceeded the reserved provider request ceiling.' });
+  } finally { store.close(); }
+  const reopened = new LedgerStore(ledger);
+  try {
+    const attempts = reopened.listInferenceAttempts(pins.id);
+    assert.deepEqual(attempts.map(a => [a.reservedRequests, a.reportedRequests]), [[1, 2]]);
+    for (const role of ['investigation', 'blue', 'challenge'] as const) {
+      const stage = m2StageJournal(reopened, pins, publicConfig, role, signal);
+      await assert.rejects(stage('initial', async () => assert.fail('dispatched after an overrun')),
+        { message: 'Tirion exceeded the reserved provider request ceiling.' });
+    }
+    assert.deepEqual(reopened.listInferenceAttempts(pins.id), attempts);
+    const events = reopened.listEvents(pins.id);
+    assert.equal(events.some(e => e.kind === 'm2.model-receipt'), false);
+    const incident = JSON.parse(events.find(e => e.kind === 'm2.model-budget-blocked')!.payload!);
+    assert.equal(incident.modelSteps, 1);
+    assert.equal(incident.providerRequests[0].failureStatus, 503);
+    assert.equal(incident.providerRequests[1].attempt, 2);
+  } finally { reopened.close(); }
 });
 
 test('Scout deduplicates; investigation rejects injection, unknown artifacts, and stale SHA', () => {

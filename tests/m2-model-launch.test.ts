@@ -47,9 +47,22 @@ assert.equal(process.cwd(), join(scope, 'workspace'));
 assert.deepEqual(fs.readdirSync(process.cwd()), ['tirion-settings.toml']);
 assert.equal(fs.readFileSync('tirion-settings.toml', 'utf8'), '');
 const credentials = join(home, 'auth', 'provider-credentials.json');
-if (fs.existsSync(credentials)) {
+const direct = fs.existsSync(credentials);
+if (direct) {
   assert.equal(dirname(scope), home);
   const command = args.slice(2,4).join('.');
+  if (args[0] === '--version') {
+    process.stdout.write(fs.existsSync(join(home,'version-canary')) ?
+      'tirion 0.0.0\n' : 'tirion 0.4.0.980+ed94bc524628\n');
+    process.exit(0);
+  }
+  if (command === 'config.dump') {
+    process.stdout.write('[provider_profiles.google]\n'
+      + 'request_max_retries = ' + (fs.existsSync(join(home,'retry-canary'))?'1':'0') + '\n'
+      + 'stream_reconnect_max_retries_without_progress = 0\n'
+      + 'stream_connect_failure_retry_window_ms = 0\ncapacity_retry_window_ms = 0\n');
+    process.exit(0);
+  }
   const native = {
     'config.validate':{ok:true},
     'config.show':{value:'google/gemini-3.5-flash-lite',source:'user'},
@@ -77,6 +90,7 @@ assert.equal(value('--shell-sandbox'), 'required');
 assert.equal(value('--prompt-permission-mode'), 'fail-on-ask');
 assert.equal(value('--deny-tool'), '*');
 assert.equal(value('--max-model-requests'), '1');
+if (direct) assert.equal(value('--max-output-tokens'), '4096');
 assert.equal(value('--format'), 'result-json');
 assert.equal(value('--prompt'), '-');
 assert.ok(args.includes('--no-subagents') && args.includes('--no-memory-auto-save'));
@@ -88,20 +102,22 @@ assert.equal(value('--session-storage-dir'), join(scope, 'sessions'));
 const session = 'sess_' + createHash('sha256').update(role).digest('hex').slice(0, 16);
 const state = join(value('--session-storage-dir'), session);
 const resume = args.includes('--resume');
-assert.equal(args.includes('--output-schema'), resume);
+assert.equal(args.includes('--output-schema'), resume || direct);
 const payload = role === 'challenge' ? {oracleId:'fixture', status:'pass'} :
   role === 'blue' ? {path:'transitions/core.py', source:'LABEL = "fixed"\n'} :
   {schemaVersion:1,findingId:'fixture-finding',baselineSha:'a'.repeat(40),oracleId:'fixture',
    hypothesis:'rule-violation-at-location',artifactIds:['b'.repeat(64)]};
-if (resume) {
-  assert.equal(value('--resume'), session);
-  assert.equal(fs.readFileSync(state, 'utf8'), role);
-  assert.equal(prompt, 'Return only the structured JSON for the preceding task. No tools.');
+if (resume || direct) {
   assert.equal(value('--output-schema-retries'), '0');
   assert.equal(value('--output-schema'), '@' + join(scope, 'schema.json'));
   const schema = JSON.parse(fs.readFileSync(value('--output-schema').slice(1), 'utf8'));
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required.sort(), Object.keys(payload).sort());
+}
+if (resume) {
+  assert.equal(value('--resume'), session);
+  assert.equal(fs.readFileSync(state, 'utf8'), role);
+  assert.equal(prompt, 'Return only the structured JSON for the preceding task. No tools.');
 } else {
   assert.deepEqual(fs.readdirSync(value('--session-storage-dir')), []);
   fs.writeFileSync(state, role, {flag:'wx'});
@@ -114,13 +130,15 @@ if (resume) {
   });
   else assert.deepEqual(Object.keys(data).sort(), ['artifactIds','baselineSha','finding','oracleId']);
 }
-process.stdout.write(JSON.stringify({session_id:session,schema_version:1,provider:'google',
+const usage = {input_tokens:10,cached_input_tokens:3,output_tokens:5,provider_request_attempts:1};
+const sessionOverrun = fs.existsSync(join(home,'session-overrun-canary'));
+process.stdout.write(JSON.stringify({session_id:session,schema_version:1,provider:'google',model_steps:sessionOverrun?2:1,
   configured_model:'gemini-3.5-flash-lite',effective_model:fs.existsSync(join(home,'model-route-canary'))?'unapproved':'gemini-3.5-flash-lite',
   exit_code:0,exit_classification:'success',outcome:{status:'completed'},sandbox_degraded:false,approval_bypass:false,
-  final_text:resume ? JSON.stringify(payload) : 'analysis',permissions:{mode:'fail-on-ask',denied:0,auto_approved:0},
+  final_text:resume || direct ? JSON.stringify(payload) : 'analysis',permissions:{mode:'fail-on-ask',denied:0,auto_approved:0},
   tools:{calls:0,successes:0,errors:0,denials:0},
   effective_restrictions:{max_model_requests:1,no_subagents:true,no_memory_auto_save:true,deny_patterns:['*']},
-  usage:{turn:{input_tokens:10,cached_input_tokens:3,output_tokens:5,provider_request_attempts:1}}}));
+  usage:{turn:usage,session:sessionOverrun?{...usage,input_tokens:20,output_tokens:10,provider_request_attempts:2}:usage}}));
 `;
 
 function fixture(t: TestContext) {
@@ -199,13 +217,28 @@ test('the conditioned M2 launcher checks native auth and blocks an effective MCP
   const modelAuthRoot = join(root, 'model-only');
   for (const sub of ['', 'auth', 'config']) mkdirSync(join(modelAuthRoot, sub), { mode: 0o700 });
   writeFileSync(join(modelAuthRoot, 'auth', 'provider-credentials.json'), '{}', { mode: 0o600 });
-  writeFileSync(join(modelAuthRoot, 'config', 'user-settings.toml'), [
+  const configPath = join(modelAuthRoot, 'config', 'user-settings.toml');
+  const configText = [
     'schema_version = 1', '[provider_profiles]', '[provider_profiles.google]',
+    'request_max_retries = 0', 'stream_reconnect_max_retries_without_progress = 0',
+    'stream_connect_failure_retry_window_ms = 0', 'capacity_retry_window_ms = 0',
     '[provider_profiles.google.authentication]', '[provider_profiles.google.authentication.primary]',
     'source = "stored"', 'scope = "user"', `key = "TIRION_CREDENTIAL_${'A'.repeat(32)}"`,
     '[config_sets.arima_m2.roles]', 'ask = "google/gemini-3.5-flash-lite"', '',
-  ].join('\n'), { mode: 0o600 });
-  const models = productionM2Models({ ...installation, modelAuthRoot }, { ...config, dataClassification: 'public' }, scratch);
+  ].join('\n');
+  writeFileSync(configPath, configText.replace('request_max_retries = 0', 'request_max_retries = 1'), { mode: 0o600 });
+  const createModels = () => productionM2Models({ ...installation, modelAuthRoot },
+    { ...config, dataClassification: 'public' }, scratch);
+  assert.throws(createModels, { reason: 'model-request-policy-unverified' });
+  writeFileSync(configPath, configText);
+  const models = createModels();
+  for (const name of ['version-canary', 'retry-canary']) {
+    const marker = join(modelAuthRoot, name);
+    writeFileSync(marker, '');
+    await assert.rejects(models.investigate(investigation, async () => assert.fail('dispatched with unverified request policy'), signal),
+      { reason: 'model-request-policy-unverified' });
+    rmSync(marker);
+  }
   writeFileSync(join(modelAuthRoot, 'mcp-canary'), '');
   await assert.rejects(models.investigate(investigation, async () => assert.fail('dispatched with MCP'), signal),
     { reason: 'model-auth-provisioning-unverified' });
@@ -214,6 +247,14 @@ test('the conditioned M2 launcher checks native auth and blocks an effective MCP
   await assert.rejects(models.investigate(investigation, (_stage, dispatch) => dispatch(), signal), /Invalid M2 evidence/);
   rmSync(join(modelAuthRoot, 'model-route-canary'));
   assert.equal((await models.investigate(investigation, (_stage, dispatch) => dispatch(), signal)).findingId, input.finding.id);
+  writeFileSync(join(modelAuthRoot, 'session-overrun-canary'), '');
+  await assert.rejects(models.investigate(investigation, async (_stage, dispatch) => {
+    const receipt = await dispatch();
+    assert.equal(receipt.modelSteps, 2);
+    assert.equal(receipt.usage.providerAttempts, 2);
+    assert.equal(receipt.usage.inputTokens, 20);
+    throw new Error('fixture budget guard');
+  }, signal), /fixture budget guard/);
 });
 
 for (const tamper of ['mode', 'inode', 'symlink', 'root moved'] as const) {

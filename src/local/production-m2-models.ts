@@ -6,7 +6,8 @@ import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { runtimeInferenceConfig, type MissionConfig } from '../contracts/mission.js';
 import { count, digest, exact, hash, hex, invalid, matches, investigation, type Finding } from '../m2/contracts.js';
 import { checkedChallenge, type ChallengeInput } from '../m2/judge.js';
-import type { M2Role, RunStage, StageReceipt } from '../m2/stage-journal.js';
+import { m2ModelLimits } from '../m2/model-budget.js';
+import type { M2Role, ProviderAttemptEvidence, RunStage, StageReceipt } from '../m2/stage-journal.js';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
 import type { TirionInstallation } from './production-tirion.js';
 import { staticRuleContract, staticRulePath } from './m2-static-s8520.js';
@@ -14,6 +15,13 @@ import { completeOmegaStdout, readTirionCapture, runOmegaChild, runTirionChild }
 
 const sessionId = /^sess_[a-f0-9]{16}(?![\s\S])/u;
 const outerId = /^subagent_session_[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}(?![\s\S])/iu;
+const pinnedTirionVersion = 'tirion 0.4.0.980+ed94bc524628';
+const zeroRetrySettings = [
+  'request_max_retries = 0',
+  'stream_reconnect_max_retries_without_progress = 0',
+  'stream_connect_failure_retry_window_ms = 0',
+  'capacity_retry_window_ms = 0',
+] as const;
 const obj = (v: unknown): Record<string, unknown> => {
   if (!v || typeof v !== 'object' || Array.isArray(v)) invalid();
   return v as Record<string, unknown>;
@@ -25,7 +33,22 @@ const put = (path: string, data: string) => writeFileSync(path, data, { flag: 'w
 // ignores Omega's stdin; only the private, bounded prompt is fed to Tirion.
 const stdinBroker = `const fs=require('node:fs');const {spawn}=require('node:child_process');const [file,prompt,...args]=process.argv.slice(1);const fd=fs.openSync(prompt,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);const p=spawn(file,args,{shell:false,stdio:[fd,'inherit','inherit']});fs.closeSync(fd);p.on('error',()=>{process.exitCode=1});p.on('exit',code=>{process.exitCode=code??1});`;
 
-function capture(raw: string, profile: string, model: string, resumed?: string): StageReceipt {
+function attemptEvidence(value: unknown, reported: number): ProviderAttemptEvidence[] | undefined {
+  if (!Array.isArray(value) || value.length !== reported || reported > 32) return;
+  const attempts: ProviderAttemptEvidence[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') return;
+    const { logical_request_sequence: logicalRequest, attempt, response_accepted, failure_kind, failure_http_status } = item;
+    if (!count(logicalRequest) || logicalRequest === 0 || !count(attempt) || attempt === 0) return;
+    attempts.push({ logicalRequest, attempt, accepted: response_accepted === true,
+      failureStatus: count(failure_http_status, 599) && failure_http_status >= 100 ? failure_http_status : null,
+      failureKind: failure_kind === 'transport' || failure_kind === 'server' ? failure_kind :
+        typeof failure_kind === 'string' ? 'other' : null });
+  }
+  return attempts;
+}
+
+function capture(raw: string, profile: string, model: string, usageScope: 'session' | 'turn', resumed?: string): StageReceipt {
   const outer = readSonarWireObject(raw), result = obj(outer.result);
   const stdout = completeOmegaStdout(result);
   if (outer.status !== 'succeeded' || !matches(obj(outer.subagentSession).id, outerId) || result.status !== 'succeeded' ||
@@ -41,14 +64,21 @@ function capture(raw: string, profile: string, model: string, resumed?: string):
       tools.calls !== 0 || tools.successes !== 0 || tools.errors !== 0 || tools.denials !== 0 ||
       restrictions.max_model_requests !== 1 || restrictions.no_subagents !== true || restrictions.no_memory_auto_save !== true ||
       !Array.isArray(restrictions.deny_patterns) || restrictions.deny_patterns.length !== 1 || restrictions.deny_patterns[0] !== '*') invalid();
-  const u = obj(obj(r.usage).turn);
+  // A production launch starts a private session. A schema repair can replace
+  // the final turn's usage, so count the full session once.
+  const usage = obj(r.usage);
+  const u = obj(usage[usageScope]);
   const { provider_request_attempts: providerAttempts, input_tokens: inputTokens, cached_input_tokens: cachedInputTokens,
     output_tokens: outputTokens } = u;
   if (!count(providerAttempts, Number.MAX_SAFE_INTEGER) || !providerAttempts || !count(inputTokens, Number.MAX_SAFE_INTEGER) ||
       !count(cachedInputTokens, inputTokens) || !count(outputTokens, Number.MAX_SAFE_INTEGER)) invalid();
   // Do not lose a known receipt just because the model payload was malformed.
+  const providerRequests = attemptEvidence(u.provider_requests, providerAttempts) ??
+    attemptEvidence(obj(usage.turn).provider_requests, providerAttempts);
   return { session: r.session_id, text: typeof r.final_text === 'string' ? r.final_text : '', evidenceSha256: hash(raw),
-    usage: { providerAttempts, inputTokens, cachedInputTokens, outputTokens } };
+    usage: { providerAttempts, inputTokens, cachedInputTokens, outputTokens },
+    ...(count(r.model_steps) ? { modelSteps: r.model_steps } : {}),
+    ...(providerRequests === undefined ? {} : { providerRequests }) };
 }
 
 export interface M2ModelInstallation extends TirionInstallation {
@@ -58,7 +88,7 @@ export interface M2ModelInstallation extends TirionInstallation {
 
 export class M2RoleAuthUnavailable extends Error {
   constructor(readonly reason: 'google-role-auth-unavailable' | 'provider-role-auth-unavailable' |
-    'model-auth-root-invalid' | 'model-auth-provisioning-unverified') {
+    'model-auth-root-invalid' | 'model-auth-provisioning-unverified' | 'model-request-policy-unverified') {
     super(reason);
   }
 }
@@ -82,13 +112,18 @@ export function requireM2ModelAuth(installation: M2ModelInstallation, profile: s
   try {
     const settings = readTirionCapture(join(root, 'config', 'user-settings.toml'), 4096);
     const lines = settings.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
-    const binding = lines[7];
+    const bindingIndex = 7 + zeroRetrySettings.length;
+    const binding = lines[bindingIndex];
     const expected = [
       'schema_version = 1', '[provider_profiles]', '[provider_profiles.google]',
+      ...zeroRetrySettings,
       '[provider_profiles.google.authentication]', '[provider_profiles.google.authentication.primary]',
       'source = "stored"', 'scope = "user"', binding,
       '[config_sets.arima_m2.roles]', 'ask = "google/gemini-3.5-flash-lite"',
     ];
+    if (zeroRetrySettings.some((line, i) => lines[3 + i] !== line)) {
+      throw new M2RoleAuthUnavailable('model-request-policy-unverified');
+    }
     if (!/^key = "TIRION_CREDENTIAL_[A-F0-9]{32}"$/u.test(binding ?? '') ||
         lines.length !== expected.length || expected.some((line, index) => line !== lines[index])) invalid();
     withDirectory(join(root, 'auth'), fd => {
@@ -96,7 +131,8 @@ export function requireM2ModelAuth(installation: M2ModelInstallation, profile: s
       if (!privateDirectory(fstatSync(fd)) || !credential.isFile() || credential.uid !== process.getuid?.() ||
           (credential.mode & 0o7777) !== 0o600 || credential.nlink !== 1) invalid();
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof M2RoleAuthUnavailable) throw error;
     throw new M2RoleAuthUnavailable('model-auth-provisioning-unverified');
   }
   return root;
@@ -180,13 +216,26 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
       put(schemaPath, JSON.stringify(outputSchema));
       // Tirion initializes its Build provider even in Ask mode. Pin both routes
       // to the same approved model so startup needs no default or fallback.
-      const plan = structuredInferencePlan(inference, schemaPath, 1, 'build-flags');
+      const plan = structuredInferencePlan(inference, schemaPath, 1, 'build-flags', modelRoot ? 'tool-free' : 'tool-bearing');
       async function verifyEffectiveRole() {
         if (!modelRoot) return;
+        const inspectRaw = (name: string, args: string[]) => runTirionChild(tirion, args, {
+          cwd, env, output: join(scope, name), timeout: 5000, limit: 64 * 1024, signal,
+        });
+        try {
+          const version = await inspectRaw('version.txt', ['--version']);
+          if (version.trimEnd() !== pinnedTirionVersion) invalid();
+          // This release exposes the effective profile through the redacted TOML dump.
+          const dump = await inspectRaw('effective.toml', ['--config-set', 'arima_m2', 'config', 'dump']);
+          const profile = dump.split(/^\[provider_profiles\.google\]\s*$/mu);
+          const fields = profile[1]?.split(/^\[/mu, 1)[0].split('\n').map(line => line.trim());
+          if (profile.length !== 2 || !zeroRetrySettings.every(line => fields?.includes(line))) invalid();
+        } catch {
+          signal.throwIfAborted();
+          throw new M2RoleAuthUnavailable('model-request-policy-unverified');
+        }
         const inspect = async (command: string, args: string[]) => {
-          const raw = await runTirionChild(tirion, ['--config-set', 'arima_m2', ...args, '--json'], {
-            cwd, env, output: join(scope, `${command}.json`), timeout: 5000, limit: 64 * 1024, signal,
-          });
+          const raw = await inspectRaw(`${command}.json`, ['--config-set', 'arima_m2', ...args, '--json']);
           const result = readSonarWireObject(raw);
           if (result.schema !== 1 || result.command !== command || Object.hasOwn(result, 'error')) invalid();
           return result.data;
@@ -224,6 +273,7 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
           const argv = ['-e', stdinBroker, '--', tirion, promptPath, '--config-set', 'arima_m2', '--in-process', '--mode', 'ask',
             '--access', 'workspace', '--shell-sandbox', 'required', '--prompt-permission-mode', 'fail-on-ask',
             '--no-subagents', '--no-memory-auto-save', ...(session ? [] : ['--deny-tool', '*']), ...args,
+            ...(modelRoot ? ['--max-output-tokens', String(m2ModelLimits.outputTokens)] : []),
             '--session-storage-dir', sessions, '--timeout', String(Math.max(1, Math.floor(timeout / 1000) - 2)),
             '--format', 'result-json', '--prompt', '-'];
           const outer = await runOmegaChild(omega, ['subagent', 'run', '--store', join(scope, `${name}.omega`),
@@ -231,7 +281,7 @@ function modelRoles(installation: M2ModelInstallation, config: MissionConfig, sc
             ...Object.keys(env).flatMap(key => ['--pass-env', key]), '--task', 'Execute isolated M2 turn.',
             '--cwd', cwd, '--timeout-ms', String(timeout - 25), '--json'],
           { cwd, env, output: join(scope, `${name}.capture`), timeout, limit: 1024 * 1024, signal });
-          return capture(outer, profile, model, session);
+          return capture(outer, profile, model, modelRoot ? 'session' : 'turn', session);
         });
       }
       const first = await stage('initial', prompt, plan.stageOneArgs);

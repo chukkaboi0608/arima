@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, ftruncateSync, openSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { ProviderAttemptBudgetExceeded } from '../adapters/inference.js';
 import { assertM1WorkerMission } from '../adapters/omega.js';
 import { runtimeInferenceConfig, type MissionConfig } from '../contracts/mission.js';
 import { acquireBaselineBrokerLease, intentDescriptorSha256, LedgerStore, type MissionPins } from '../ledger/store.js';
@@ -166,6 +167,9 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
     }
     return finish(judge(local, gate));
   } catch (error) {
+    if (error instanceof ProviderAttemptBudgetExceeded) {
+      return finish(verdict('blocked', simulated, 'provider-attempt-budget-exceeded', headSha));
+    }
     if (error instanceof M2RoleAuthUnavailable) return finish(verdict('blocked', simulated, error.reason, headSha));
     return finish(verdict(integrityFailure(error) ? 'rejected' : 'blocked', simulated,
       integrityFailure(error) ? 'protected-manifest' : 'invalid-or-unavailable-evidence', headSha));
