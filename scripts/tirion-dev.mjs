@@ -2,7 +2,7 @@
 // Development-time Tirion lane. Not part of the ARIMA runtime.
 //
 //   node scripts/tirion-dev.mjs --provider google|chatgpt --label <slug> --task <task.md>
-//        --worktree <dir> --max-requests <1..20> [--timeout <s>] [--dry-run]
+//        --worktree <dir> --max-requests <1..8> [--complex] [--timeout <s>] [--dry-run]
 //
 // One fresh, headless Tirion build session per call, in a dedicated git worktree that is not the
 // main checkout. The wrapper never resumes or replays a session.
@@ -33,14 +33,17 @@ const MAIN_CHECKOUT = resolve(fileURLToPath(import.meta.url), '..', '..');
 const LEDGER = join(DEV_HOME, 'dev-ledger.jsonl');
 const LOCK = join(DEV_HOME, 'dev-lane.lock');
 const EVIDENCE = join(DEV_HOME, 'evidence');
-// Operator decisions (2026-12-19): ChatGPT OAuth is the development provider, with an initial
-// validation allocation of 10 requests (raised to 60/day only after validation is accepted). Gemini
-// is reserved for ARIMA runtime missions: its development cap is 0.
+// Operator decisions (2026-12-19): ChatGPT OAuth on the current Go account with gpt-6-luna is the
+// development provider: at most 60 requests per UTC day, 8 per task, 12 for a task marked --complex,
+// zero retries, one session at a time, no provider/model/account switching, stop at provider limits.
+// Gemini is reserved for ARIMA runtime missions: its development cap is 0.
+const TASK_CAP = 8;
+const COMPLEX_TASK_CAP = 12;
 const PROVIDERS = {
   // receiptProvider: what Tirion's result JSON reports as `provider` (the service, not the profile name).
   google: { profile: 'google', receiptProvider: 'google', model: 'gemini-3.5-flash-lite', configSet: 'arima_dev', dailyCap: 0,
     sharedWithRuntime: true, authSource: 'stored (User)' },
-  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6.2-sol', configSet: 'arima_dev_chatgpt', dailyCap: 10,
+  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6-luna', configSet: 'arima_dev_chatgpt', dailyCap: 60,
     sharedWithRuntime: false, authSource: 'oauth' },
 };
 const DEV_ENV = { HOME: DEV_HOME, TIRION_HOME: DEV_HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', PATH: '/usr/local/bin:/usr/bin:/bin' };
@@ -75,7 +78,7 @@ function parseArgs(argv) {
   const known = ['--provider', '--label', '--task', '--worktree', '--max-requests', '--timeout'];
   const out = new Map();
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--dry-run') { out.set('--dry-run', true); continue; }
+    if (argv[i] === '--dry-run' || argv[i] === '--complex') { out.set(argv[i], true); continue; }
     if (!known.includes(argv[i]) || argv[i + 1] === undefined || out.has(argv[i])) fail(`invalid argument ${argv[i]}`);
     out.set(argv[i], argv[++i]);
   }
@@ -143,15 +146,23 @@ export function readReceipt(text, provider, max) {
   const restrictions = r.effective_restrictions ?? {};
   const problems = [];
   if (r.schema_version !== 1) problems.push('schema');
-  if (r.provider !== provider.receiptProvider || r.configured_model !== provider.model || r.effective_model !== provider.model) {
+  // A receipt without an effective model (Tirion omits it on incomplete runs) leaves the model
+  // unverified; that is recorded as such, never as a verified match.
+  if (r.provider !== provider.receiptProvider || r.configured_model !== provider.model ||
+      (r.effective_model !== undefined && r.effective_model !== null && r.effective_model !== provider.model)) {
     problems.push('model');
+  } else if (r.effective_model !== provider.model) {
+    problems.push('model-unverified');
   }
   if (r.permissions?.mode !== 'fail-on-ask' || r.permissions?.auto_approved !== 0) problems.push('permissions');
   if (r.sandbox_degraded !== false) problems.push('sandbox-degraded');
   if (r.approval_bypass !== false) problems.push('approval-bypass');
   if (restrictions.max_model_requests !== max || restrictions.no_subagents !== true) problems.push('restrictions');
   if (attempts > max) problems.push('overrun');
-  return { valid: true, attempts, problems, sessionId: r.session_id ?? null, outcome: r.outcome?.status ?? null,
+  // A provider usage or rate limit stops the lane for the day; it is never retried or worked around.
+  const failureText = `${r.error ?? ''} ${(usage.provider_requests ?? []).map(x => `${x.failure_kind ?? ''} ${x.failure_http_status ?? ''}`).join(' ')}`;
+  const providerLimit = /usage[ _-]?limit|rate[ _-]?limit|quota|\b429\b/iu.test(failureText);
+  return { valid: true, attempts, problems, providerLimit, sessionId: r.session_id ?? null, outcome: r.outcome?.status ?? null,
     exitClassification: r.exit_classification ?? null, inputTokens: usage.input_tokens ?? null, outputTokens: usage.output_tokens ?? null };
 }
 
@@ -161,7 +172,8 @@ function run(a) {
   const label = a.get('--label');
   if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(label)) fail('invalid label');
   const max = Number(a.get('--max-requests'));
-  if (!Number.isInteger(max) || max < 1 || max > 20) fail('max-requests must be 1..20');
+  const cap = a.has('--complex') ? COMPLEX_TASK_CAP : TASK_CAP;
+  if (!Number.isInteger(max) || max < 1 || max > cap) fail(`max-requests must be 1..${cap}${a.has('--complex') ? '' : ' (use --complex for up to 12)'}`);
   const timeout = Number(a.get('--timeout') ?? 1800);
   if (!Number.isInteger(timeout) || timeout < 60 || timeout > 3600) fail('timeout must be 60..3600 seconds');
   const worktree = resolve(a.get('--worktree'));
@@ -175,7 +187,11 @@ function run(a) {
   try {
     const started = new Date();
     const day = started.toISOString().slice(0, 10);
-    const dev = devUsage(devLedger(), day, providerName);
+    const records = devLedger();
+    if (records.some(e => e.event === 'provider-limit' && e.day === day && e.provider === providerName)) {
+      fail(`${providerName} reported a usage limit today (${day} UTC); the lane stays stopped until the next UTC day`);
+    }
+    const dev = devUsage(records, day, providerName);
     const runtime = provider.sharedWithRuntime ? runtimeUsage(day) : 0;
     const summary = { provider: providerName, day, devUsed: dev, runtimeUsed: runtime, cap: provider.dailyCap, requested: max };
     if (dev + runtime + max > provider.dailyCap) fail(`daily cap: ${JSON.stringify(summary)}`);
@@ -189,7 +205,8 @@ function run(a) {
     writeFileSync(taskPath, task, { mode: 0o600 });
     writeSync(lock, id);
     fsyncSync(lock);
-    appendDurable({ event: 'reserved', id, day, provider: providerName, model: provider.model, reserved: max, label, worktree,
+    appendDurable({ event: 'reserved', id, day, provider: providerName, model: provider.model, reserved: max,
+      complex: a.has('--complex'), label, worktree,
       head, checks, taskSha256: createHash('sha256').update(task).digest('hex'), utc: started.toISOString() });
     release = false; // from here a crash leaves the lock for an operator to reconcile
 
@@ -211,6 +228,7 @@ function run(a) {
           inputTokens: receipt.inputTokens, outputTokens: receipt.outputTokens }
       : { event: 'settled', id, day, provider: providerName, reportedRequests: null, uncertain: receipt.why };
     appendDurable({ ...settled, exit: child.status, signal: child.signal, utc: new Date().toISOString() });
+    if (receipt.valid && receipt.providerLimit) appendDurable({ event: 'provider-limit', id, day, provider: providerName, utc: new Date().toISOString() });
     release = true;
     const diff = spawnSync('git', ['-C', worktree, 'diff', '--stat'], { encoding: 'utf8' }).stdout;
     writeFileSync(join(dir, 'diffstat.txt'), diff, { mode: 0o600 });
