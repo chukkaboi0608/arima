@@ -154,3 +154,54 @@ test('P0-C: 100,000-event ledger reads by kind and renders a bounded Morning Ver
   assert.ok(reportMs < 20_000, `report ${reportMs} ms`);
   console.log(`P0-C scale: ${total} events, m2 kind read ${kindMs.toFixed(1)} ms, report read+render ${reportMs.toFixed(0)} ms, html ${Buffer.byteLength(html)} bytes`);
 });
+
+test('Morning Verdict reports Red rounds, stops and the budget allocation', t => {
+  const { path, store, append } = ledger(t);
+  append('mission.budget-allocation', { requestLimit: 10, repairReserve: 6, redRoundsRequested: 3, redRoundsPerRole: 2, origin: 'live' });
+  append('m3.hypotheses-submitted', { role: 'black-red', round: 1, sessionId: 's1', accepted: [{}, {}], rejected: 1,
+    rejectedReasons: { invalid: 0, trivial: 1, duplicate: 0 } });
+  append('m3.hypotheses-submitted', { role: 'white-red', sessionId: 's2', accepted: [], rejected: 0 });
+  append('m3.red-round-stopped', { role: 'white-red', round: 2, reason: 'previous-round-saturated', origin: 'live' });
+  append('m3.red-dispatch-failed', { role: 'black-red', round: 2, reason: 'red-role-dispatch-failed', errorClass: 'Error', origin: 'live' });
+  store.close();
+  const snapshot = readMorningVerdict(path, pins.id);
+  assert.deepEqual(snapshot.red, {
+    allocation: { requestLimit: 10, repairReserve: 6, roundsRequested: 3, roundsPerRole: 2, skippedReason: null },
+    rounds: [
+      { role: 'black-red', round: 1, outcome: 'submitted', accepted: 2, rejectedInvalid: 0, rejectedTrivial: 1,
+        rejectedDuplicate: 0, reason: null },
+      { role: 'white-red', round: 1, outcome: 'submitted', accepted: 0, rejectedInvalid: null, rejectedTrivial: null,
+        rejectedDuplicate: null, reason: null },
+      { role: 'white-red', round: 2, outcome: 'stopped', accepted: 0, rejectedInvalid: null, rejectedTrivial: null,
+        rejectedDuplicate: null, reason: 'previous-round-saturated' },
+      { role: 'black-red', round: 2, outcome: 'dispatch-failed', accepted: 0, rejectedInvalid: null, rejectedTrivial: null,
+        rejectedDuplicate: null, reason: 'red-role-dispatch-failed' },
+    ],
+  });
+  const { markdown } = renderMorningVerdict(snapshot);
+  assert.ok(markdown.includes('- Autonomous Red rounds: 2 White Red and 2 Black Red rounds recorded ' +
+    '(2 submitted, 1 stopped, 1 failed or blocked); 2 hypotheses accepted. Budget: 2 rounds per role of 3 requested, ' +
+    'request limit 10 with 6 reserved for repair.'));
+  assert.ok(markdown.includes('- white-red round 2: stopped, accepted 0 (previous-round-saturated)'));
+  assert.ok(markdown.includes('- black-red round 1: submitted, accepted 2, rejected invalid/trivial/duplicate 0/1/0'));
+  assert.ok(markdown.includes('- white-red round 1: submitted, accepted 0'));
+  assert.ok(markdown.includes('- black-red round 2: dispatch-failed, accepted 0 (red-role-dispatch-failed)'));
+});
+
+test('Morning Verdict refuses malformed Red round records', t => {
+  for (const payload of [
+    { role: 'grey-red', round: 1, reason: 'x' },
+    { role: 'white-red', round: 21, reason: 'x' },
+    { role: 'white-red', round: 0, reason: 'x' },
+  ]) {
+    const { path, store, append } = ledger(t);
+    append('m3.red-round-stopped', payload);
+    store.close();
+    assert.throws(() => readMorningVerdict(path, pins.id), /Invalid Morning Verdict evidence/);
+  }
+  const { path, store, append } = ledger(t);
+  append('m3.hypotheses-submitted', { role: 'white-red', accepted: [], rejected: 0,
+    rejectedReasons: { invalid: -1, trivial: 0, duplicate: 0 } });
+  store.close();
+  assert.throws(() => readMorningVerdict(path, pins.id), /Invalid Morning Verdict evidence/);
+});

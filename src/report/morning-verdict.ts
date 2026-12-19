@@ -288,6 +288,15 @@ export interface MorningVerdictSnapshot {
     /** Adjudications recorded before outcomes were written; rejected ones cannot be split further. */
     readonly legacyRejected: number;
   };
+  /** Autonomous Red rounds as recorded in the ledger. */
+  readonly red: {
+    readonly allocation: { readonly requestLimit: number; readonly repairReserve: number; readonly roundsRequested: number;
+      readonly roundsPerRole: number; readonly skippedReason: string | null } | null;
+    readonly rounds: readonly { readonly role: 'white-red' | 'black-red'; readonly round: number;
+      readonly outcome: 'submitted' | 'stopped' | 'dispatch-failed' | 'blocked'; readonly accepted: number;
+      readonly rejectedInvalid: number | null; readonly rejectedTrivial: number | null; readonly rejectedDuplicate: number | null;
+      readonly reason: string | null }[];
+  };
   /** Projection of the latest mission.finalized event, if the mission finished. */
   readonly finish: {
     readonly event: number;
@@ -536,6 +545,44 @@ export function readMorningVerdict(
       else if (p.classification === 'rejected' && p.outcome === undefined) legacyRejected++;
       else return invalid();
     }
+    let allocation: MorningVerdictSnapshot['red']['allocation'] = null;
+    const rounds: MorningVerdictSnapshot['red']['rounds'][number][] = [];
+    const outcomesByKind = {
+      'm3.hypotheses-submitted': 'submitted', 'm3.red-round-stopped': 'stopped',
+      'm3.red-dispatch-failed': 'dispatch-failed', 'm3.red-blocked': 'blocked',
+    } as const;
+    for (const event of events) {
+      if (event.kind === 'mission.budget-allocation') {
+        const p = object(event.payload);
+        if (!count(p.requestLimit, Number.MAX_SAFE_INTEGER) || !count(p.repairReserve, Number.MAX_SAFE_INTEGER) ||
+          !count(p.redRoundsRequested, 20) || !count(p.redRoundsPerRole, 20) ||
+          (p.redSkippedReason !== undefined && !matches(p.redSkippedReason, eventName))) return invalid();
+        allocation = { requestLimit: p.requestLimit, repairReserve: p.repairReserve, roundsRequested: p.redRoundsRequested,
+          roundsPerRole: p.redRoundsPerRole, skippedReason: p.redSkippedReason ?? null };
+        continue;
+      }
+      const outcome = outcomesByKind[event.kind as keyof typeof outcomesByKind];
+      if (!outcome) continue;
+      const p = object(event.payload);
+      const round = p.round === undefined ? 1 : p.round;
+      if ((p.role !== 'white-red' && p.role !== 'black-red') || !count(round, 20) || round < 1) return invalid();
+      if (outcome === 'submitted') {
+        if (!Array.isArray(p.accepted) || !count(p.rejected, Number.MAX_SAFE_INTEGER)) return invalid();
+        const reasons = p.rejectedReasons === undefined ? null : object(JSON.stringify(p.rejectedReasons));
+        const reason = (key: 'invalid' | 'trivial' | 'duplicate'): number | null => {
+          if (reasons === null) return null;
+          const value = reasons[key];
+          return count(value, Number.MAX_SAFE_INTEGER) ? value : invalid();
+        };
+        rounds.push({ role: p.role, round, outcome, accepted: p.accepted.length,
+          rejectedInvalid: reason('invalid'), rejectedTrivial: reason('trivial'), rejectedDuplicate: reason('duplicate'), reason: null });
+      } else {
+        if (!matches(p.reason, eventName)) return invalid();
+        rounds.push({ role: p.role, round, outcome, accepted: 0, rejectedInvalid: null, rejectedTrivial: null,
+          rejectedDuplicate: null, reason: p.reason });
+      }
+    }
+    const red = { allocation, rounds };
     const finalizedEvent = latestFirst.find(event => event.kind === 'mission.finalized');
     let finish: MorningVerdictSnapshot['finish'] = null;
     if (finalizedEvent) {
@@ -826,6 +873,7 @@ export function readMorningVerdict(
       timelineOmitted,
       eventKindCounts,
       discovery: { adjudicated, outcomes, legacyRejected },
+      red,
       finish,
       ...(diagnostic ? { providerDiagnostic: diagnostic } : {}),
     };
@@ -915,13 +963,24 @@ export function renderMorningVerdict(
   const repoLabel = redactReportText(options?.repository ?? 'not-recorded-in-ledger', 160);
   const topAction = humanReviewQueue[0]?.nextAction ?? recovery.instructions;
   const durationLabel = formatDuration(timing.wallElapsedMs);
-  const { discovery, finish } = snapshot;
+  const { discovery, red, finish } = snapshot;
   const o = discovery.outcomes;
   const discoveryLine = `Discovery adjudications: ${discovery.adjudicated}. Confirmed defects: ${o.confirmed}. ` +
     `Suspected (unstable across runs): ${o.suspected}. Rejected hypotheses (approved invariant held): ${o['hypothesis-rejected']}. ` +
     `Ambiguous (no authoritative oracle): ${o.ambiguity}. Infrastructure failures (prove nothing): ${o.infrastructure}. ` +
     `Duplicates: ${o.duplicate}.` +
     (discovery.legacyRejected ? ` Rejected before outcomes were recorded (hypothesis or infrastructure, not separable): ${discovery.legacyRejected}.` : '');
+  const submitted = red.rounds.filter(round => round.outcome === 'submitted');
+  const stopped = red.rounds.filter(round => round.outcome === 'stopped');
+  const failedOrBlocked = red.rounds.filter(round => round.outcome === 'dispatch-failed' || round.outcome === 'blocked');
+  const redLine = red.allocation === null && red.rounds.length === 0 ? 'Autonomous Red rounds: none recorded.' :
+    `Autonomous Red rounds: ${red.rounds.filter(round => round.role === 'white-red').length} White Red and ` +
+    `${red.rounds.filter(round => round.role === 'black-red').length} Black Red rounds recorded ` +
+    `(${submitted.length} submitted, ${stopped.length} stopped, ${failedOrBlocked.length} failed or blocked); ` +
+    `${submitted.reduce((total, round) => total + round.accepted, 0)} hypotheses accepted.` +
+    (red.allocation ? ` Budget: ${red.allocation.roundsPerRole} rounds per role of ${red.allocation.roundsRequested} requested, ` +
+      `request limit ${red.allocation.requestLimit} with ${red.allocation.repairReserve} reserved for repair.` : '') +
+    (red.allocation?.skippedReason ? ` Red skipped: ${red.allocation.skippedReason}.` : '');
   const unattended = finish?.unattended ?? null;
   const unattendedLine = unattended
     ? `Unattended interval (longest continuous, measured from heartbeats and useful activity): ${formatDuration(unattended.longestContinuousMs)}` +
@@ -943,6 +1002,7 @@ export function renderMorningVerdict(
     `Repository: ${repoLabel}. Baseline SHA: ${snapshot.baselineSha}.`,
     `Repair candidates (latest verdict): accepted=${counts.accepted}, rejected=${counts.rejected}, blocked=${counts.blocked}. Verified repairs: ${counts.verifiedFindings}. Historical attempts (separate): ${counts.historicalAttempts}.`,
     discoveryLine,
+    redLine,
     'Accepted for human review does not mean merged. Auto-merge is prohibited.',
     `Timing (UTC): start=${timing.startUtc ?? 'unknown'}, end=${timing.endUtc ?? 'unknown'}, wall elapsed=${durationLabel} (active time not separately measured; planned max 7h).`,
     unattendedLine,
@@ -992,6 +1052,11 @@ export function renderMorningVerdict(
   const queueMarkdown = humanReviewQueue.map(item =>
     `${item.rank}. [P${item.priority} ${item.category}] ${escapeHtml(item.title)} — ${escapeHtml(item.reason)} | Next: ${escapeHtml(item.nextAction)}`);
 
+  const redRoundLines = red.rounds.length ? red.rounds.map(round =>
+    `- ${escapeHtml(round.role)} round ${round.round}: ${escapeHtml(round.outcome)}, accepted ${round.accepted}` +
+    (round.rejectedInvalid === null ? ''
+      : `, rejected invalid/trivial/duplicate ${round.rejectedInvalid}/${round.rejectedTrivial}/${round.rejectedDuplicate}`) +
+    (round.reason ? ` (${escapeHtml(round.reason)})` : '')) : ['- None recorded.'];
   const markdown = [
     '# The Morning Verdict',
     ...(options?.reportMode === 'fixture' ? ['', '> **FIXTURE REPORT** — Deterministic test fixture, not live mission evidence.'] : []),
@@ -1006,6 +1071,10 @@ export function renderMorningVerdict(
     '## Human review queue',
     '',
     ...(queueMarkdown.length ? queueMarkdown : ['- Queue empty.']),
+    '',
+    '## Red rounds',
+    '',
+    ...redRoundLines,
     '',
     '## Degraded periods',
     '',
