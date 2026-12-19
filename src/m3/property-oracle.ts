@@ -1,0 +1,103 @@
+import { createHash } from 'node:crypto';
+import type { ExperimentSpec } from './contracts.js';
+import { PROPERTY_BASELINE_SHA, PROPERTY_CATALOGUE, PROPERTY_RUNNER_VERSION, UNIVERSAL_PRECONDITIONS, type PropertyDefinition } from './property-catalogue.js';
+import type { InstanceCheck } from './property-generator.js';
+
+/** JSON with object keys sorted at every depth; arrays keep their order. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).filter(key => record[key] !== undefined).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+    return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  throw new Error('Unsupported value in canonical JSON.');
+}
+
+const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
+export function propertyDefinitionDigest(definition: PropertyDefinition): string {
+  return sha256(canonicalJson(definition));
+}
+export function catalogueDigest(catalogue: readonly PropertyDefinition[] = PROPERTY_CATALOGUE): string {
+  return sha256(canonicalJson({
+    baselineSha: PROPERTY_BASELINE_SHA,
+    runnerVersion: PROPERTY_RUNNER_VERSION,
+    universal: UNIVERSAL_PRECONDITIONS,
+    properties: [...catalogue].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      .map(d => ({ id: d.id, digest: propertyDefinitionDigest(d) })),
+  }));
+}
+export function findProperty(id: string, catalogue: readonly PropertyDefinition[] = PROPERTY_CATALOGUE): PropertyDefinition | undefined {
+  return catalogue.find(definition => definition.id === id);
+}
+
+export function deriveExpectedObservations(propertyId: string, spec: ExperimentSpec, opIndex: number): readonly InstanceCheck[] | null {
+  const def = findProperty(propertyId);
+  if (def === undefined || !def.executable || def.authority !== 'authoritative-candidate') return null;
+  if (spec.transitions.some(rule => rule.guard !== undefined && rule.guard !== 'allow' && rule.guard !== 'deny')) return null;
+  const triggers = [...spec.transitions.map(rule => rule.trigger), ...spec.operations.flatMap(op => op.op === 'trigger' ? [op.trigger] : [])];
+  if (triggers.some(trigger => trigger.startsWith('to_') || trigger.startsWith('is_') || trigger.startsWith('may_') ||
+    trigger === 'trigger' || trigger === 'may_trigger' || trigger === 'state')) return null;
+  if (!Number.isInteger(opIndex) || opIndex < 0 || opIndex >= spec.operations.length) return null;
+  const target = spec.operations[opIndex];
+  if (target?.op !== 'trigger' || !spec.modelIds.includes(target.model) || target.enqueueTrigger !== undefined) return null;
+  let state = spec.initialState;
+  for (let i = 0; i < opIndex; i++) {
+    const op = spec.operations[i];
+    if (op === undefined || op.op === 'add_model' || op.op === 'remove_model' || (op.op === 'trigger' && op.enqueueTrigger !== undefined)) return null;
+    if (op.op !== 'trigger') continue;
+    if (op.model !== target.model) return null;
+    const matches = spec.transitions.filter(rule => rule.trigger === op.trigger && rule.source === state);
+    if (matches.length !== 1) return null;
+    const rule = matches[0];
+    if (rule === undefined || (rule.guard !== undefined && rule.guard !== 'allow') ||
+      (rule.callback !== undefined && rule.callback !== 'record') || rule.dest === null) return null;
+    state = rule.dest;
+  }
+  const rules = spec.transitions.filter(rule => rule.trigger === target.trigger && rule.source === state);
+  const ok = (rule: (typeof rules)[number]): boolean =>
+    (rule.guard === undefined || rule.guard === 'allow') && (rule.callback === undefined || rule.callback === 'record');
+  const check = (field: InstanceCheck['field'], expectedValue: string | boolean): InstanceCheck => Object.freeze({ field, expectedValue });
+  const T = target.trigger;
+  const one = rules.length === 1 ? rules[0] : undefined;
+  const enter = one !== undefined && one.dest !== null && one.dest !== state && ok(one);
+  let result: InstanceCheck[] | null = null;
+  switch (propertyId) {
+    case 'P-I1-unconditional-enters-dest':
+      if (!spec.queued && enter && one !== undefined) result = [check('returned', true), check('state', one.dest as string)];
+      break;
+    case 'P-I2-false-condition-halts':
+      if (!spec.queued && rules.length >= 1 && rules.every(rule => rule.guard === 'deny' && (rule.callback === undefined || rule.callback === 'record')))
+        result = [check('returned', false), check('state', state)];
+      break;
+    case 'P-I3-queued-returns-true':
+      if (spec.queued && !spec.operations.some(op => op.op === 'trigger' && op.enqueueTrigger !== undefined) && rules.length >= 1 &&
+        rules.every(rule => rule.guard === 'deny' && (rule.callback === undefined || rule.callback === 'record')))
+        result = [check('returned', true), check('state', state)];
+      break;
+    case 'P-I4-internal-keeps-state':
+      if (!spec.queued && one !== undefined && one.dest === null && ok(one))
+        result = [check('state', state), check('traceIncludes', `before:${T}`), check('traceIncludes', `after:${T}`)];
+      break;
+    case 'P-I5-reflexive-same-state':
+      if (!spec.queued && one !== undefined && one.dest === state && ok(one))
+        result = [check('state', state), check('traceIncludes', `after:${T}`)];
+      break;
+    case 'P-I6-after-runs-on-success':
+      if (!spec.queued && enter && one !== undefined)
+        result = [check('state', one.dest as string), check('traceIncludes', `after:${T}`)];
+      break;
+    case 'P-I7-before-exception-halts':
+      if (!spec.queued && one !== undefined && one.dest !== null && (one.guard === undefined || one.guard === 'allow') && one.callback === 'throw_before_change')
+        result = [check('state', state), check('exceptionCategory', 'controlled_before_change')];
+      break;
+    case 'P-I8-after-exception-keeps-change':
+      if (!spec.queued && one !== undefined && one.dest !== null && one.dest !== state &&
+        (one.guard === undefined || one.guard === 'allow') && one.callback === 'throw_after_change')
+        result = [check('state', one.dest), check('exceptionCategory', 'controlled_after_change')];
+      break;
+  }
+  return result === null ? null : Object.freeze(result);
+}

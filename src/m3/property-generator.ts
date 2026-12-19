@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { parseBlackBoxExperimentJson, type ExperimentSpec, type Hypothesis } from './contracts.js';
 import { experimentSignature } from './interaction.js';
+import { deriveExpectedObservations } from './property-oracle.js';
 
 export const INSTANCE_PROPERTIES = {
   'P-I1-unconditional-enters-dest': 'inv-unconditional-trigger-enters-dest',
@@ -134,48 +135,9 @@ export function* enumerateInstances(propertyId: InstancePropertyId, seed: number
   }
 }
 
+/** Preconditions are checked by the independent oracle: an instance qualifies only if the oracle derives the same checks. */
 export function instancePreconditionsHold(instance: PropertyInstance): boolean {
-  const { spec, propertyId, opIndex } = instance;
-  if (spec.queued !== (propertyId === 'P-I3-queued-returns-true')) return false;
-  const target = spec.operations[opIndex];
-  if (target?.op !== 'trigger' || !spec.modelIds.includes(target.model) || target.enqueueTrigger !== undefined) return false;
-  let state = spec.initialState;
-  for (let i = 0; i < opIndex; i++) {
-    const op = spec.operations[i];
-    if (op === undefined) return false;
-    if (op.op === 'trigger' && op.model !== target.model) return false;
-    if (op.op === 'add_model' || op.op === 'remove_model') return false;
-    if (op.op !== 'trigger') continue;
-    const matches = spec.transitions.filter(rule => rule.trigger === op.trigger && rule.source === state);
-    if (matches.length !== 1) return false;
-    const rule = matches[0];
-    if (rule === undefined || (rule.guard !== undefined && rule.guard !== 'allow') ||
-      (rule.callback !== undefined && rule.callback !== 'record') || rule.dest === null) return false;
-    state = rule.dest;
-  }
-  const rules = spec.transitions.filter(rule => rule.trigger === target.trigger && rule.source === state);
-  const simple = (rule: (typeof rules)[number]): boolean =>
-    (rule.guard === undefined || rule.guard === 'allow') && (rule.callback === undefined || rule.callback === 'record');
-  switch (propertyId) {
-    case 'P-I1-unconditional-enters-dest':
-    case 'P-I6-after-runs-on-success':
-      return rules.length === 1 && rules[0]?.dest !== null && rules[0]?.dest !== state && simple(rules[0]);
-    case 'P-I2-false-condition-halts':
-    case 'P-I3-queued-returns-true': return rules.length > 0 && rules.every(rule => rule.guard === 'deny' &&
-      (rule.callback === undefined || rule.callback === 'record'));
-    case 'P-I4-internal-keeps-state': return rules.length === 1 && rules[0]?.dest === null && simple(rules[0]);
-    case 'P-I5-reflexive-same-state': return rules.length === 1 && rules[0]?.dest === state && simple(rules[0]);
-    case 'P-I7-before-exception-halts':
-      return rules.length === 1 && rules[0]?.dest !== null &&
-        simpleCallback(rules[0], 'throw_before_change') &&
-        (rules[0]?.guard === undefined || rules[0]?.guard === 'allow');
-    case 'P-I8-after-exception-keeps-change':
-      return rules.length === 1 && rules[0]?.dest !== null && rules[0]?.dest !== state &&
-        simpleCallback(rules[0], 'throw_after_change') &&
-        (rules[0]?.guard === undefined || rules[0]?.guard === 'allow');
-  }
-}
-
-function simpleCallback(rule: { readonly callback?: string }, expected: string): boolean {
-  return rule.callback === expected;
+  const derived = deriveExpectedObservations(instance.propertyId, instance.spec, instance.opIndex);
+  return derived !== null && derived.length === instance.checks.length &&
+    derived.every((check, i) => check.field === instance.checks[i]?.field && check.expectedValue === instance.checks[i]?.expectedValue);
 }
