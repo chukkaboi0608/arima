@@ -168,24 +168,62 @@ export interface RedModels {
   blackRed(input: Readonly<RedRoleInput & { publicContract: string }>, run: RunStage, signal: AbortSignal): Promise<RedRoleReply>;
 }
 
+/** Requests reserved for the repair path when Red rounds are allocated: Scout (two stages plus one
+ * resume), investigation, blue and challenge, each one request. */
+export const REPAIR_REQUEST_RESERVE = 6;
+export const MAX_RED_ROUNDS = 20;
+
+/** Red rounds per role that fit the mission request limit without touching the repair reserve.
+ * One round per role is always allowed; that is the behavior before rounds existed. */
+export function redRoundsPerRole(requested: number, requestLimit: number): number {
+  if (!Number.isSafeInteger(requested) || requested < 1 || requested > MAX_RED_ROUNDS ||
+      !Number.isSafeInteger(requestLimit) || requestLimit < 1) throw new Error('Invalid Red round allocation.');
+  return Math.max(1, Math.min(requested, Math.floor((requestLimit - REPAIR_REQUEST_RESERVE) / 2)));
+}
+
+const redTaskId = (role: RedRole, missionId: string, round: number) =>
+  (round === 1 ? `red-${role}-${missionId}` : `red-${role}-r${String(round).padStart(2, '0')}-${missionId}`).slice(0, 64);
+
+/** Why round `round` of a role should not ask the model, from the ledger; null when it may.
+ * A round runs only after the previous round of the same role submitted at least one new experiment. */
+function redRoundStop(store: LedgerStore, missionId: string, role: RedRole, round: number): string | null {
+  if (round === 1) return null;
+  let previous: { accepted: unknown[] } | undefined;
+  for (const event of eventsOfKinds(store, missionId, [RED_SUBMISSION_EVENT])) {
+    const payload = JSON.parse(event.payload ?? 'null') as { role?: string; round?: number; accepted?: unknown[] } | null;
+    if (payload?.role === role && (payload.round ?? 1) === round - 1 && Array.isArray(payload.accepted)) previous = { accepted: payload.accepted };
+  }
+  if (!previous) return 'previous-round-incomplete';
+  return previous.accepted.length === 0 ? 'previous-round-saturated' : null;
+}
+
 /** One budgeted, journaled Red role turn as a scheduler task. Its validated hypotheses are
- * persisted with the receipt hash before being returned as deterministic discovery follow-ups. */
+ * persisted with the receipt hash before being returned as deterministic discovery follow-ups.
+ * Later rounds rank below earlier ones and stop, without a model call, once a role saturates. */
 export function redRoleTask(role: RedRole, options: Readonly<{
   store: LedgerStore; pins: MissionPins; config: MissionConfig; origin: 'live' | 'simulated';
   snapshot: () => CapturedSnapshot; models: () => RedModels; invariants: readonly Invariant[];
   submissions: IndependentSubmissionStore;
   /** Mission-wide coverage shared by both Red roles; defaults to a fresh one. */
   coverage?: ExplorationCoverage;
+  round?: number;
 }>): ScheduledMissionTask {
   const { store, pins, config, origin, invariants, submissions } = options;
   const coverage = options.coverage ?? new ExplorationCoverage();
-  const id = `red-${role}-${pins.id}`.slice(0, 64);
+  const round = options.round ?? 1;
+  if (!Number.isSafeInteger(round) || round < 1 || round > MAX_RED_ROUNDS) throw new Error('Invalid Red round.');
+  const id = redTaskId(role, pins.id, round);
   const task: ScheduledMissionTask = { id, operationId: id, kind: 'discovery', role, requiresAi: true, estimatedRequests: 1,
     estimatedDurationMs: 5 * 60_000, novel: true,
-    priority: { impact: 2, evidenceConfidence: 1, novelty: 3, riskRelevance: 2, estimatedEffort: 1, repeatPenalty: 0,
-      rationale: `${role} autonomous hypothesis generation` },
+    priority: { impact: 2, evidenceConfidence: 1, novelty: 3, riskRelevance: 2, estimatedEffort: 1,
+      repeatPenalty: Math.min(3, round - 1) as 0 | 1 | 2 | 3, rationale: `${role} autonomous hypothesis generation, round ${round}` },
     execute: async ({ signal }): Promise<ScheduledTaskOutcome> => {
       const abort = signal ?? new AbortController().signal;
+      const stop = redRoundStop(store, pins.id, role, round);
+      if (stop) {
+        append(store, pins.id, 'm3.red-round-stopped', { role, round, reason: stop, origin });
+        return { status: 'completed' };
+      }
       const base: RedRoleInput = { baselineSha: pins.baselineSha, runnerInterface: RUNNER_INTERFACE,
         approvedInvariants: invariants.filter(i => i.status === 'approved' && i.applicableSha === pins.baselineSha)
           .map(i => ({ id: i.id, statement: i.statement, component: i.component })),
@@ -193,19 +231,19 @@ export function redRoleTask(role: RedRole, options: Readonly<{
       let reply: RedRoleReply;
       try {
         const models = options.models();
-        const journal = m2StageJournal(store, pins, config, role, abort);
+        const journal = m2StageJournal(store, pins, config, role, abort, round);
         const snapshot = options.snapshot();
         reply = role === 'white-red'
           ? await models.whiteRed({ ...base, ...whiteRedContext(snapshot, config) }, journal, abort)
           : await models.blackRed({ ...base, ...blackRedContext(snapshot, config) }, journal, abort);
       } catch (error) {
         if (error instanceof M2RoleAuthUnavailable) {
-          append(store, pins.id, 'm3.red-blocked', { role, reason: error.reason, origin });
+          append(store, pins.id, 'm3.red-blocked', { role, round, reason: error.reason, origin });
           return { status: 'completed' };
         }
         const reason = error instanceof ProviderAttemptBudgetExceeded ? 'provider-attempt-budget-exceeded' : 'red-role-dispatch-failed';
         // Error class only: messages may carry untrusted provider or target text.
-        append(store, pins.id, 'm3.red-dispatch-failed', { role, reason, errorClass: error instanceof Error ? error.name : 'unknown', origin });
+        append(store, pins.id, 'm3.red-dispatch-failed', { role, round, reason, errorClass: error instanceof Error ? error.name : 'unknown', origin });
         return { status: 'uncertain', reason };
       }
       let result: ReturnType<typeof normalizeRedHypotheses>;
@@ -214,7 +252,7 @@ export function redRoleTask(role: RedRole, options: Readonly<{
         result = Object.freeze({ accepted: Object.freeze([]), rejected: 1,
           rejectedReasons: Object.freeze({ invalid: 1, trivial: 0, duplicate: 0 }), novelty: Object.freeze([]) });
       }
-      append(store, pins.id, RED_SUBMISSION_EVENT, { role, sessionId: reply.session, receiptSha256: reply.evidenceSha256,
+      append(store, pins.id, RED_SUBMISSION_EVENT, { role, round, sessionId: reply.session, receiptSha256: reply.evidenceSha256,
         accepted: result.accepted, rejected: result.rejected, rejectedReasons: result.rejectedReasons, origin, utcMs: Date.now() });
       return { status: 'completed',
         followUp: result.accepted.map((h, i) => discoveryTask(h, invariants, `${role} hypothesis`, result.novelty[i])) };

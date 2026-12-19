@@ -26,7 +26,9 @@ The interrupt command uses the durable pytest intent and independent Docker insp
 arima run-mission --config "$CONFIG" --approval "$APPROVAL" --ledger "$LEDGER" --mission-id "$MISSION" \
   --baseline-workspace "$ARIMA" --report-dir "$REPORT" \
   --role-root "$SONAR_ROLE" --omega "$OMEGA" --tirion "$TIRION" --model-auth-root "$MODEL_ROLE" --scratch "$SCRATCH" \
-  [--hypotheses "$GUIDED" --black-red-root "$BLACK_RED"] [--readiness "$READINESS"]
+  [--red-rounds N] [--hypotheses "$GUIDED" --black-red-root "$BLACK_RED"] [--readiness "$READINESS"]
 ```
+
+`--red-rounds N` (1–20, default 1) asks White Red and Black Red for up to N rounds each. Rounds per role are capped at `floor((requestLimit - 6) / 2)`, so the six requests the repair path needs (Scout three, investigation, blue, challenge) are always kept; one round is always allowed. A later round runs only if the previous round of the same role produced at least one new experiment, so a saturated or failing role stops without further model calls. Each Red hypothesis must combine at least two interaction features and must not repeat an experiment structure already explored in the mission.
 
 `--hypotheses` is an optional operator-guided investigation file (`schemaVersion`, approved `invariants`, `hypotheses` whose session IDs start with `operator-`); it does not replace autonomous discovery. `--readiness` supplies the operator-verified launch prerequisites and makes the overnight readiness gate mandatory.

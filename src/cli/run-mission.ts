@@ -22,7 +22,9 @@ import { productionM2Models, simulatedM2ModelLaunch } from '../local/production-
 import { captureApprovedSnapshot, type CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { IndependentSubmissionStore } from '../m3/adjudication.js';
 import { ExplorationCoverage } from '../m3/interaction.js';
-import { discoveryTask, hydrateRedSubmissions, redRoleTask } from '../m3/red-roles.js';
+import {
+  discoveryTask, hydrateRedSubmissions, MAX_RED_ROUNDS, REPAIR_REQUEST_RESERVE, redRoleTask, redRoundsPerRole,
+} from '../m3/red-roles.js';
 import { identifier, matches } from '../m2/contracts.js';
 import type { Verdict } from '../m2/judge.js';
 import { validateHypothesis, validateInvariant, type Hypothesis, type Invariant } from '../m3/contracts.js';
@@ -32,7 +34,7 @@ import { writeMorningVerdictBundle } from './report.js';
 
 const requiredFlags = ['--config', '--approval', '--ledger', '--mission-id', '--baseline-workspace', '--report-dir'] as const;
 const m2Flags = ['--role-root', '--omega', '--tirion', '--model-auth-root', '--scratch'] as const;
-const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness'] as const;
+const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds'] as const;
 const allFlags: readonly string[] = [...requiredFlags, ...m2Flags, ...optionalFlags];
 const TERMINAL: ReadonlySet<MissionState> = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
 const READINESS_KEYS = ['scoutMcpVerified', 'providerAvailable', 'roleIsolationVerified', 'judgeGateVerified',
@@ -91,13 +93,16 @@ function parseArgs(args: readonly string[]) {
   for (let i = 0; i < args.length; i += 2) {
     const [flag, value] = [args[i], args[i + 1]];
     if (!allFlags.includes(flag) || values.has(flag) ||
-        !(flag === '--mission-id' ? matches(value, identifier) : absoluteLocalPath(value))) invalidArgs();
+        !(flag === '--mission-id' ? matches(value, identifier)
+          : flag === '--red-rounds' ? /^[1-9]\d?$/u.test(value) && Number(value) <= MAX_RED_ROUNDS
+            : absoluteLocalPath(value))) invalidArgs();
     values.set(flag, value);
   }
   if (requiredFlags.some(flag => !values.has(flag))) invalidArgs();
   const m2Count = m2Flags.filter(flag => values.has(flag)).length;
   if (m2Count !== 0 && m2Count !== m2Flags.length) invalidArgs();
   if (values.has('--hypotheses') && !values.has('--black-red-root')) invalidArgs();
+  if (values.has('--red-rounds') && m2Count === 0) invalidArgs();
   return values;
 }
 
@@ -222,7 +227,16 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         models: () => origin === 'live'
           ? productionM2Models({ ...install, modelAuthRoot: get('--model-auth-root') }, config, get('--scratch'))
           : simulatedM2ModelLaunch(install, config, get('--scratch')) };
-      tasks.push(redRoleTask('white-red', red), redRoleTask('black-red', red));
+      // Budget allocation (P0-G): Red rounds take only what the repair path's reserve leaves.
+      const requested = Number(values.get('--red-rounds') ?? '1');
+      const rounds = redRoundsPerRole(requested, config.requestLimit);
+      const m = store.getMission(missionId)!;
+      store.appendEvent(missionId, m.seq, 'mission.budget-allocation', JSON.stringify({ requestLimit: config.requestLimit,
+        repairReserve: REPAIR_REQUEST_RESERVE, redRoundsRequested: requested, redRoundsPerRole: rounds, origin }),
+      { state: m.state, checkpoint: m.checkpoint });
+      for (let round = 1; round <= rounds; round++) {
+        tasks.push(redRoleTask('white-red', { ...red, round }), redRoleTask('black-red', { ...red, round }));
+      }
     }
     const scout: M2ScoutInstallation | undefined = values.has('--role-root') ? {
       ledgerPath, missionId,

@@ -12,8 +12,8 @@ import { IndependentSubmissionStore } from '../src/m3/adjudication.js';
 import { ExplorationCoverage } from '../src/m3/interaction.js';
 import type { Invariant } from '../src/m3/contracts.js';
 import {
-  blackRedContext, hydrateRedSubmissions, normalizeRedHypotheses, RED_SUBMISSION_EVENT, redRoleTask, whiteRedContext,
-  type RedModels,
+  blackRedContext, hydrateRedSubmissions, MAX_RED_ROUNDS, normalizeRedHypotheses, RED_SUBMISSION_EVENT, redRoleTask,
+  redRoundsPerRole, REPAIR_REQUEST_RESERVE, whiteRedContext, type RedModels,
 } from '../src/m3/red-roles.js';
 import { DEFAULT_RESOURCE_LIMITS } from '../src/m4/scheduler.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
@@ -153,7 +153,7 @@ test('unavailable model-role auth is recorded as blocked without any reservation
   assert.deepEqual(outcome, { status: 'completed' });
   assert.equal(store.listInferenceAttempts(pins.id).length, 0);
   const blocked = store.listEvents(pins.id, 0, 100).filter(e => e.kind === 'm3.red-blocked');
-  assert.deepEqual(JSON.parse(blocked[0].payload!), { role: 'black-red', reason: 'google-role-auth-unavailable', origin: 'live' });
+  assert.deepEqual(JSON.parse(blocked[0].payload!), { role: 'black-red', round: 1, reason: 'google-role-auth-unavailable', origin: 'live' });
 });
 
 test('the scheduled workflow adjudicates Red follow-ups and refuses non-deterministic follow-ups', async t => {
@@ -222,5 +222,53 @@ test('a caller-held open discovery image lifetime is not uncertain work; other h
   for (const held of [['repair-op'], ['missing-op']]) {
     await assert.rejects(runScheduledMissionWorkflow(other.store, other.pins, other.missionConfig,
       { origin: 'simulated', resources, tasks: [], heldImageOperationIds: held }), /not an open baseline image lifetime/);
+  }
+});
+
+test('Red rounds get their own request identity, rank below earlier rounds and stop once a role saturates', async t => {
+  const { store, pins, missionConfig } = await baselined(t, 'red-rounds');
+  const sessions = ['sess_r1r1r1r1r1r1r1r1', 'sess_r2r2r2r2r2r2r2r2', 'sess_r3r3r3r3r3r3r3r3'];
+  let calls = 0;
+  // Round 1 proposes a new experiment; round 2 only repeats it, so round 3 must not ask the model.
+  const models: RedModels = {
+    whiteRed: async (_input, run) => {
+      const session = sessions[calls++];
+      const r = await run('initial', async () => ({ session, evidenceSha256: 'f'.repeat(64), modelSteps: 1,
+        text: JSON.stringify({ hypotheses: [flat()] }), usage: { providerAttempts: 1, inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 } }));
+      return { text: r.text, session: r.session, evidenceSha256: r.evidenceSha256 };
+    },
+    blackRed: async () => assert.fail('not used'),
+  };
+  const shared = { store, pins, config: missionConfig, origin: 'simulated' as const, invariants: [oracle],
+    submissions: new IndependentSubmissionStore(), coverage: new ExplorationCoverage(), snapshot: () => snapshot, models: () => models };
+  const rounds = [1, 2, 3].map(round => redRoleTask('white-red', { ...shared, round }));
+  assert.deepEqual(rounds.map(r => r.id), ['red-white-red-red-rounds', 'red-white-red-r02-red-rounds', 'red-white-red-r03-red-rounds']);
+  assert.deepEqual(rounds.map(r => r.priority.repeatPenalty), [0, 1, 2]);
+  const ctx = { mode: 'normal' as const, origin: 'simulated' as const, omegaRunId: 'run', activeInvariants: [] };
+
+  // A later round before its predecessor has submitted does not ask the model.
+  assert.equal((await rounds[1].execute!(ctx)).status, 'completed');
+  for (const task of rounds) assert.equal((await task.execute!(ctx)).status, 'completed');
+  assert.equal(calls, 2);
+  assert.equal(store.listInferenceAttempts(pins.id).length, 2);
+  const events = store.listEvents(pins.id, 0, 100);
+  assert.deepEqual(events.filter(e => e.kind === RED_SUBMISSION_EVENT).map(e => {
+    const p = JSON.parse(e.payload!);
+    return [p.round, p.accepted.length, p.rejectedReasons.duplicate];
+  }), [[1, 1, 0], [2, 0, 1]]);
+  assert.deepEqual(events.filter(e => e.kind === 'm3.red-round-stopped').map(e => JSON.parse(e.payload!).reason),
+    ['previous-round-incomplete', 'previous-round-saturated']);
+  assert.throws(() => redRoleTask('white-red', { ...shared, round: MAX_RED_ROUNDS + 1 }), /Invalid Red round/);
+});
+
+test('Red round allocation keeps the repair reserve and always allows one round', () => {
+  assert.equal(REPAIR_REQUEST_RESERVE, 6);
+  assert.equal(redRoundsPerRole(1, 10), 1);
+  assert.equal(redRoundsPerRole(5, 10), 2);
+  assert.equal(redRoundsPerRole(20, 46), 20);
+  assert.equal(redRoundsPerRole(20, 30), 12);
+  assert.equal(redRoundsPerRole(3, 4), 1);
+  for (const [requested, limit] of [[0, 10], [21, 100], [1.5, 10], [1, 0]]) {
+    assert.throws(() => redRoundsPerRole(requested, limit), /Invalid Red round allocation/);
   }
 });

@@ -24,7 +24,8 @@ export function hasProviderAttemptOverrun(store: LedgerStore, missionId: string)
 
 /** Production only. Reserve each possible provider effect separately and never replay a stage. */
 export function m2StageJournal(store: LedgerStore, pins: MissionPins, config: MissionConfig, role: M2Role,
-  signal: AbortSignal): RunStage {
+  signal: AbortSignal, round = 1): RunStage {
+  if (!Number.isSafeInteger(round) || round < 1) invalid();
   const { inputTokens, outputTokens } = m2ModelLimits;
   return async (stage, dispatch) => {
     const guard = () => {
@@ -36,7 +37,8 @@ export function m2StageJournal(store: LedgerStore, pins: MissionPins, config: Mi
     };
     guard();
     if (hasProviderAttemptOverrun(store, pins.id)) throw new ProviderAttemptBudgetExceeded();
-    const id = digest(['m2-production-turn-v1', pins.id, role, stage]);
+    // Round 1 keeps the original identity, so ledgers written before Red rounds existed still reconcile.
+    const id = digest(round === 1 ? ['m2-production-turn-v1', pins.id, role, stage] : ['m2-production-turn-v1', pins.id, role, stage, round]);
     let observed: StageReceipt | undefined;
     const reply = await runBudgetedTirionAttempt(store, pins.id, id, `M2 ${role} ${stage}`, outputTokens, 1,
       inferenceBudgetLimits(config), async () => {

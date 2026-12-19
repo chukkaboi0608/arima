@@ -137,6 +137,9 @@ test('run-mission rejects missing, partial, duplicate, relative and mismatched a
     f.args.map(value => value === f.ledger ? 'relative/ledger.sqlite' : value),
     f.args.map(value => value === 'run-mission-args' ? '../escape' : value),
     [...f.args, '--unknown', '/tmp/x'],
+    [...f.args, '--red-rounds', '2'], // rounds need the model roles
+    ...['0', '21', '02', '1.5', '/tmp/x'].map(n => [...f.args, '--role-root', f.dirs.roles, '--omega', '/o', '--tirion', '/t',
+      '--model-auth-root', '/m', '--scratch', f.dirs.scratch, '--red-rounds', n]),
   ]) await assert.rejects(runMissionCli(args), /Invalid run-mission arguments/);
   await assert.rejects(runMissionCli(f.args.map(value => value === f.dirs.report ? join(f.dirs.target, 'r') : value)),
     /overlap protected mission paths/);
@@ -301,9 +304,12 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   const queuedPair = { ...flat, queued: true, modelIds: ['m1'],
     operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'get_state', model: 'm1', trigger: '', enqueueTrigger: '' },
       { op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }] };
-  const turn = (role: string, session: string) => async (input: Record<string, unknown>,
+  const turns = new Map<string, number>();
+  const turn = (role: string, base: string) => async (input: Record<string, unknown>,
     run: (stage: 'initial', dispatch: () => Promise<unknown>) => Promise<{ text: string; session: string; evidenceSha256: string }>) => {
     order.push(role);
+    turns.set(role, (turns.get(role) ?? 0) + 1);
+    const session = `${base.slice(0, -1)}${turns.get(role)}`; // a fresh session per round
     if (role === 'black-red') assert.ok(!('sourceOutline' in input) && !('testNames' in input));
     const r = await run('initial', async () => ({ session, text: JSON.stringify({ hypotheses: role === 'white-red' ? [flat] : [flat, queuedPair] }),
       evidenceSha256: 'a'.repeat(64), modelSteps: 1, usage: { providerAttempts: 1, inputTokens: 50, cachedInputTokens: 0, outputTokens: 10 } }));
@@ -331,19 +337,29 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
     const file = (path: string, text: string) => ({ path, mode: 0o644, size: text.length, readBytes: () => Buffer.from(text) });
     return { treeDigest: 'x', files: [file('README.md', '# States\npublic contract\n'), file('transitions/core.py', 'class Machine:\n')] };
   };
-  const result = await runMissionCli([...f.args, ...roleArgs, '--hypotheses', investigation, '--black-red-root', f.dirs['black-red']]);
+  const result = await runMissionCli([...f.args, ...roleArgs, '--hypotheses', investigation, '--black-red-root', f.dirs['black-red'],
+    '--red-rounds', '3']);
   assert.equal(result.state, 'COMPLETED');
   assert.deepEqual(order.slice(0, 2).sort(), ['black-red', 'white-red']);
+  // requestLimit 10 minus the repair reserve of 6 leaves two rounds per role, not the three requested.
+  // Black Red runs first (task id order) and claims both structures, so White Red's round 1 adds
+  // nothing new and its round 2 stops without asking the model.
+  assert.deepEqual(order, ['black-red', 'white-red', 'black-red', 'repair']);
   assert.equal(order.at(-1), 'repair');
   const all = events(f.ledger, f.pins.id);
   const submitted = all.filter(e => e.kind === 'm3.hypotheses-submitted').map(e => JSON.parse(e.payload!));
   const counts = submitted.map(x => x.accepted.length + x.rejectedReasons.duplicate * 10 + x.rejectedReasons.trivial * 100);
-  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 10); // two accepted in total, one discarded repeat
-  assert.deepEqual(submitted.map(x => x.rejected).reduce((a, b) => a + b, 0), 1);
+  // Round 1: two accepted, one repeat. Black Red's round 2 only repeats explored structures (two).
+  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 30);
+  assert.deepEqual(submitted.map(x => [x.round, x.role]), [[1, 'black-red'], [1, 'white-red'], [2, 'black-red']]);
+  assert.deepEqual(all.filter(e => e.kind === 'm3.red-round-stopped').map(e => JSON.parse(e.payload!)),
+    [{ role: 'white-red', round: 2, reason: 'previous-round-saturated', origin: 'simulated' }]);
+  assert.deepEqual(all.filter(e => e.kind === 'mission.budget-allocation').map(e => JSON.parse(e.payload!)),
+    [{ requestLimit: 10, repairReserve: 6, redRoundsRequested: 3, redRoundsPerRole: 2, origin: 'simulated' }]);
   assert.equal(all.filter(e => e.kind === 'mission.discovery-adjudicated').length, 2);
   assert.equal(result.scheduled!.adjudications, 2);
   assert.deepEqual(result.scheduled!.discoveryOutcomes, outcomes({ 'hypothesis-rejected': 2 }));
   assert.equal(captures, 1);
   const store = new LedgerStore(f.ledger);
-  try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 2); } finally { store.close(); }
+  try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 3); } finally { store.close(); }
 });
