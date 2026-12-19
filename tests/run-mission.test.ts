@@ -308,6 +308,7 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   const turn = (role: string, base: string) => async (input: Record<string, unknown>,
     run: (stage: 'initial', dispatch: () => Promise<unknown>) => Promise<{ text: string; session: string; evidenceSha256: string }>) => {
     order.push(role);
+    if (role === 'white-red' && turns.get(role) === undefined) assert.equal((input.exploration as { experiments: number }).experiments, 0); // White Red never sees Black Red's experiments
     turns.set(role, (turns.get(role) ?? 0) + 1);
     const session = `${base.slice(0, -1)}${turns.get(role)}`; // a fresh session per round
     if (role === 'black-red') assert.ok(!('sourceOutline' in input) && !('testNames' in input));
@@ -341,24 +342,22 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
     '--red-rounds', '3']);
   assert.equal(result.state, 'COMPLETED');
   assert.deepEqual(order.slice(0, 2).sort(), ['black-red', 'white-red']);
-  // requestLimit 10 minus the repair reserve of 6 leaves two rounds per role, not the three requested.
-  // Black Red runs first (task id order) and claims both structures, so White Red's round 1 adds
-  // nothing new and its round 2 stops without asking the model.
-  assert.deepEqual(order, ['black-red', 'white-red', 'black-red', 'repair']);
+  // Black Red's two structures are independently accepted; White Red corroborates one and therefore
+  // gets another round. Both roles' later repeats are duplicates before repair.
+  assert.deepEqual(order, ['black-red', 'white-red', 'black-red', 'white-red', 'repair']);
   assert.equal(order.at(-1), 'repair');
   const all = events(f.ledger, f.pins.id);
   const submitted = all.filter(e => e.kind === 'm3.hypotheses-submitted').map(e => JSON.parse(e.payload!));
   const counts = submitted.map(x => x.accepted.length + x.rejectedReasons.duplicate * 10 + x.rejectedReasons.trivial * 100);
-  // Round 1: Black Red's two accepted; White Red's repeat of Black Red's structure is a corroboration, not a
-  // duplicate. Black Red's round 2 only repeats its own explored structures (two duplicates).
-  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 20);
-  assert.deepEqual(submitted.map(x => x.corroborated), [0, 1, 0]);
+  // Two accepted structures; duplicates are Black Red round 2 (two) and White Red round 2 (one).
+  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 30);
+  assert.deepEqual(submitted.map(x => x.corroborated), [0, 1, 0, 0]);
   const corroborations = all.filter(e => e.kind === 'm3.corroboration').map(e => JSON.parse(e.payload!));
   assert.deepEqual(corroborations.map(c => [c.role, c.round, c.corroborates.source]), [['white-red', 1, 'black-red']]);
   assert.ok(submitted[0].accepted.some((h: { id: string }) => h.id === corroborations[0].corroborates.hypothesisId));
-  assert.deepEqual(submitted.map(x => [x.round, x.role]), [[1, 'black-red'], [1, 'white-red'], [2, 'black-red']]);
-  assert.deepEqual(all.filter(e => e.kind === 'm3.red-round-stopped').map(e => JSON.parse(e.payload!)),
-    [{ role: 'white-red', round: 2, reason: 'previous-round-saturated', origin: 'simulated' }]);
+  assert.equal(corroborations[0].hypothesis.role, 'white-red');
+  assert.deepEqual(submitted.map(x => [x.round, x.role]), [[1, 'black-red'], [1, 'white-red'], [2, 'black-red'], [2, 'white-red']]);
+  assert.deepEqual(all.filter(e => e.kind === 'm3.red-round-stopped').map(e => JSON.parse(e.payload!)), []);
   assert.deepEqual(all.filter(e => e.kind === 'mission.budget-allocation').map(e => JSON.parse(e.payload!)),
     [{ requestLimit: 10, repairReserve: 6, redRoundsRequested: 3, redRoundsPerRole: 2, origin: 'simulated' }]);
   assert.equal(all.filter(e => e.kind === 'mission.discovery-adjudicated').length, 2);
@@ -366,5 +365,5 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   assert.deepEqual(result.scheduled!.discoveryOutcomes, outcomes({ 'hypothesis-rejected': 2 }));
   assert.equal(captures, 1);
   const store = new LedgerStore(f.ledger);
-  try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 3); } finally { store.close(); }
+  try { assert.equal(store.listInferenceAttempts(f.pins.id).length, 4); } finally { store.close(); }
 });

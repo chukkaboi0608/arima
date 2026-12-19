@@ -74,7 +74,7 @@ function record(value: unknown): Record<string, unknown> {
 
 export interface RejectedReasons { readonly invalid: number; readonly trivial: number; readonly duplicate: number }
 /** An independently proposed repeat of an experiment another source already proposed: recorded, not re-run. */
-export interface RedCorroboration { readonly hypothesisId: string; readonly signature: string; readonly corroborates: CoverageOrigin }
+export interface RedCorroboration { readonly hypothesisId: string; readonly hypothesis: Hypothesis; readonly signature: string; readonly corroborates: CoverageOrigin }
 
 /** Convert the flat provider shape into the M3 contract. Every entry is fully validated; invalid
  * entries are dropped and counted, never repaired. A valid entry that combines fewer than
@@ -122,7 +122,8 @@ export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submi
     const verdict = coverage.assess(candidate, role);
     if (!verdict.accepted) {
       if (verdict.reason === 'corroboration') {
-        corroborations.push(Object.freeze({ hypothesisId: candidate.id, signature: verdict.signature, corroborates: verdict.corroborates }));
+        corroborations.push(Object.freeze({ hypothesisId: candidate.id, hypothesis: candidate, signature: verdict.signature, corroborates: verdict.corroborates }));
+        coverage.noteCorroboration(verdict.signature, role);
       } else {
         reasons[verdict.reason === 'trivial-restatement' ? 'trivial' : 'duplicate']++;
       }
@@ -195,13 +196,15 @@ const redTaskId = (role: RedRole, missionId: string, round: number) =>
  * A round runs only after the previous round of the same role submitted at least one new experiment. */
 function redRoundStop(store: LedgerStore, missionId: string, role: RedRole, round: number): string | null {
   if (round === 1) return null;
-  let previous: { accepted: unknown[] } | undefined;
+  let previous: { accepted: unknown[]; corroborated: number } | undefined;
   for (const event of eventsOfKinds(store, missionId, [RED_SUBMISSION_EVENT])) {
-    const payload = JSON.parse(event.payload ?? 'null') as { role?: string; round?: number; accepted?: unknown[] } | null;
-    if (payload?.role === role && (payload.round ?? 1) === round - 1 && Array.isArray(payload.accepted)) previous = { accepted: payload.accepted };
+    const payload = JSON.parse(event.payload ?? 'null') as { role?: string; round?: number; accepted?: unknown[]; corroborated?: number } | null;
+    if (payload?.role === role && (payload.round ?? 1) === round - 1 && Array.isArray(payload.accepted)) {
+      previous = { accepted: payload.accepted, corroborated: typeof payload.corroborated === 'number' ? payload.corroborated : 0 };
+    }
   }
   if (!previous) return 'previous-round-incomplete';
-  return previous.accepted.length === 0 ? 'previous-round-saturated' : null;
+  return previous.accepted.length === 0 && previous.corroborated === 0 ? 'previous-round-saturated' : null;
 }
 
 /** One budgeted, journaled Red role turn as a scheduler task. Its validated hypotheses are
@@ -234,7 +237,7 @@ export function redRoleTask(role: RedRole, options: Readonly<{
       const base: RedRoleInput = { baselineSha: pins.baselineSha, runnerInterface: RUNNER_INTERFACE,
         approvedInvariants: invariants.filter(i => i.status === 'approved' && i.applicableSha === pins.baselineSha)
           .map(i => ({ id: i.id, statement: i.statement, component: i.component })),
-        exploration: { minimumFeatures: MIN_INTERACTION_FEATURES, featureCatalogue: featureCatalogue(), ...coverage.summary() } };
+        exploration: { minimumFeatures: MIN_INTERACTION_FEATURES, featureCatalogue: featureCatalogue(), ...coverage.summary(role) } };
       let reply: RedRoleReply;
       try {
         const models = options.models();
@@ -265,7 +268,7 @@ export function redRoleTask(role: RedRole, options: Readonly<{
         corroborated: result.corroborations.length, origin, utcMs: Date.now() });
       for (const item of result.corroborations) {
         append(store, pins.id, 'm3.corroboration', { role, round, sessionId: reply.session, hypothesisId: item.hypothesisId,
-          signature: item.signature, corroborates: item.corroborates, origin });
+          signature: item.signature, hypothesis: item.hypothesis, corroborates: item.corroborates, origin });
       }
       return { status: 'completed',
         followUp: result.accepted.map((h, i) => discoveryTask(h, invariants, `${role} hypothesis`, result.novelty[i])) };

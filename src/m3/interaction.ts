@@ -125,6 +125,17 @@ export class ExplorationCoverage {
   readonly #signatures = new Map<string, CoverageOrigin | null>();
   readonly #pairs = new Set<string>();
   readonly #features = new Map<InteractionFeature, number>();
+  readonly #bySource = new Map<CoverageSource, { readonly signatures: Set<string>; readonly pairs: Set<string>;
+    readonly features: Map<InteractionFeature, number> }>();
+
+  #own(source: CoverageSource) {
+    let own = this.#bySource.get(source);
+    if (!own) {
+      own = { signatures: new Set(), pairs: new Set(), features: new Map() };
+      this.#bySource.set(source, own);
+    }
+    return own;
+  }
 
   /** A structural repeat is never run again. A repeat proposed independently by a different source is a corroboration
    * of the first proposal (recorded, not executed); a repeat from the same source is a duplicate. */
@@ -133,6 +144,9 @@ export class ExplorationCoverage {
     if (features.length < MIN_INTERACTION_FEATURES) return { accepted: false, reason: 'trivial-restatement', features };
     const signature = experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate);
     if (this.#signatures.has(signature)) {
+      if (source !== undefined && this.#bySource.get(source)?.signatures.has(signature)) {
+        return { accepted: false, reason: 'duplicate-experiment', features };
+      }
       const first = this.#signatures.get(signature) ?? null;
       return first !== null && source !== undefined && first.source !== source
         ? { accepted: false, reason: 'corroboration', features, signature, corroborates: first }
@@ -148,14 +162,28 @@ export class ExplorationCoverage {
     if (!this.#signatures.has(signature)) this.#signatures.set(signature, origin === null ? null : Object.freeze({ ...origin }));
     for (const pair of pairsOf(features)) this.#pairs.add(pair);
     for (const feature of features) this.#features.set(feature, (this.#features.get(feature) ?? 0) + 1);
+    if (origin !== null) {
+      const own = this.#own(origin.source);
+      own.signatures.add(signature);
+      for (const pair of pairsOf(features)) own.pairs.add(pair);
+      for (const feature of features) own.features.set(feature, (own.features.get(feature) ?? 0) + 1);
+    }
   }
 
-  /** Prompt-safe summary: deterministic, derived only from validated experiment structure. */
-  summary(): { readonly experiments: number; readonly coveredFeaturePairs: readonly string[]; readonly uncoveredFeatures: readonly string[] } {
+  /** A source independently proposed an explored structure: remembered as its own, so its repeat is a duplicate. */
+  noteCorroboration(signature: string, source: CoverageSource): void {
+    this.#own(source).signatures.add(signature);
+  }
+
+  /** Prompt-safe deterministic summary; the per-source form is what a Red role may see. */
+  summary(source?: CoverageSource): { readonly experiments: number; readonly coveredFeaturePairs: readonly string[]; readonly uncoveredFeatures: readonly string[] } {
+    const signatures = source === undefined ? this.#signatures : this.#own(source).signatures;
+    const pairs = source === undefined ? this.#pairs : this.#own(source).pairs;
+    const features = source === undefined ? this.#features : this.#own(source).features;
     return {
-      experiments: this.#signatures.size,
-      coveredFeaturePairs: [...this.#pairs].sort(byCodePoint).slice(0, 40),
-      uncoveredFeatures: INTERACTION_FEATURES.filter(feature => !this.#features.has(feature)),
+      experiments: signatures.size,
+      coveredFeaturePairs: [...pairs].sort(byCodePoint).slice(0, 40),
+      uncoveredFeatures: INTERACTION_FEATURES.filter(feature => !features.has(feature)),
     };
   }
 }

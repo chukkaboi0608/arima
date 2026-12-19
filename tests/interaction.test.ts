@@ -90,4 +90,16 @@ test('structural duplicates are rejected even when states, triggers and models a
   assert.equal(summary.experiments, 1);
   assert.deepEqual(summary.coveredFeaturePairs, ['queued+callback-raise-after']);
   assert.ok(!summary.uncoveredFeatures.includes('queued') && summary.uncoveredFeatures.includes('guard-toggle'));
+  // Per-source history: a role sees only its own structures, and repeating its own corroboration is a duplicate.
+  const independent = new ExplorationCoverage();
+  independent.record(interaction('S', 'go', 'm1'), { source: 'white-red', hypothesisId: 'wr-1' });
+  assert.equal(independent.summary('black-red').experiments, 0);
+  assert.deepEqual(independent.summary('black-red').coveredFeaturePairs, []);
+  assert.equal(independent.summary('white-red').experiments, 1);
+  assert.equal(independent.summary().experiments, 1);
+  const corroborating = independent.assess(interaction('Q', 'run', 'x9'), 'black-red');
+  assert.equal(corroborating.accepted ? null : corroborating.reason, 'corroboration');
+  if (!corroborating.accepted && corroborating.reason === 'corroboration') independent.noteCorroboration(corroborating.signature, 'black-red');
+  const again = independent.assess(interaction('Z', 'jump', 'k2'), 'black-red');
+  assert.equal(again.accepted ? null : again.reason, 'duplicate-experiment');
 });
