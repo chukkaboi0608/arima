@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { scannerBaselineSha } from '../src/contracts/baseline-pins.js';
+import type { MissionConfig } from '../src/contracts/mission.js';
+import { LedgerStore } from '../src/ledger/store.js';
 import { loadMemoryForBaseline } from '../src/m4/memory.js';
+import { hydrateSchedulerFromLedger } from '../src/m4/production-gate.js';
 import {
   ADAPTIVE_ALLOCATION_MINUTES,
   canTransitionMissionState,
@@ -219,4 +226,96 @@ test('cross-run memory invalidates stale invariants and exposes prior fingerprin
   assert.equal(loaded.knownFindingFingerprints.has('fp-known'), true);
   assert.equal(loaded.rejectedPathFingerprints.has('fp-new-reject'), true);
   assert.equal(loaded.rejectedPathFingerprints.has('fp-old-reject'), false);
+});
+
+test('scheduler retries keep provider retries disabled and never replay blocked, uncertain, or overrun operations', t => {
+  // classifyProviderFailure enforces all safety guards
+  const overrun = classifyProviderFailure({
+    role: 'scout', providerStatus: 'UNAVAILABLE', transientAttemptsUsed: 0,
+    remainingBudgetMs: 3_600_000, providerBudgetOverrun: true,
+  });
+  assert.equal(overrun.retryable, false);
+  assert.equal(overrun.providerRetriesDisabled, true);
+  assert.equal(overrun.reason, 'provider-budget-overrun');
+
+  const exhausted = classifyProviderFailure({
+    role: 'scout', providerStatus: 'UNAVAILABLE', transientAttemptsUsed: 0,
+    remainingBudgetMs: 3_600_000, remainingRequests: 0,
+  });
+  assert.equal(exhausted.retryable, false);
+  assert.equal(exhausted.reason, 'mission-request-budget-exhausted');
+
+  const uncertain = classifyProviderFailure({
+    role: 'scout', providerStatus: 'UNAVAILABLE', transientAttemptsUsed: 0,
+    remainingBudgetMs: 3_600_000, operationOutcome: 'uncertain',
+  });
+  assert.equal(uncertain.retryable, false);
+  assert.equal(uncertain.reason, 'uncertain-operation-requires-reconciliation');
+
+  const completed = classifyProviderFailure({
+    role: 'scout', providerStatus: 'UNAVAILABLE', transientAttemptsUsed: 0,
+    remainingBudgetMs: 3_600_000, operationOutcome: 'completed',
+  });
+  assert.equal(completed.retryable, false);
+  assert.equal(completed.reason, 'completed-operation-not-replayable');
+
+  const blockedRole = classifyProviderFailure({
+    role: 'scout', providerStatus: 'UNAVAILABLE', transientAttemptsUsed: 0,
+    remainingBudgetMs: 3_600_000, roleBlocked: true,
+  });
+  assert.equal(blockedRole.retryable, false);
+  assert.equal(blockedRole.reason, 'role-already-blocked');
+
+  // Hydrate scheduler from a real ledger with 1 unresolved op and 2/2 requests consumed
+  const root = mkdtempSync(join(tmpdir(), 'arima-m4-gate-'));
+  chmodSync(root, 0o700);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledgerPath = join(root, 'mission.sqlite');
+  const missionId = 'm4-gate-fixture';
+  const nowMs = Date.parse('2026-12-19T10:00:00Z');
+  const config: MissionConfig = {
+    schemaVersion: 1,
+    repository: 'chukkaboi0608/transitions',
+    baselineSha: scannerBaselineSha,
+    targetRoot: root,
+    publicContractPaths: ['README.md'],
+    allowedPaths: ['transitions/extensions/states.py'],
+    testProfile: 'pytest',
+    deadlineUtc: '2026-12-19T16:00:00Z',
+    requestLimit: 2,
+    concurrency: 1,
+    paidInr: 0,
+    publish: false,
+    sonarRegion: 'US',
+    sonarProjectKey: 'fixture_proj',
+    sonarOrganization: 'fixture-org',
+    dataClassification: 'public',
+  };
+  const store = new LedgerStore(ledgerPath);
+  try {
+    store.createMission({
+      id: missionId, configSha256: 'c'.repeat(64),
+      baselineSha: config.baselineSha, deadlineUtc: config.deadlineUtc,
+    });
+    store.recordIntent(missionId, 0, { id: 'op-unresolved', kind: 'baseline.pytest', requestSha256: '1'.repeat(64) });
+    store.reserveInferenceAttempt(missionId, 'att-1', 1000,
+      { requestsPerMinute: 10, tokensPerMinute: 10000, requestsPerDay: 10 }, nowMs, 2);
+    store.settleInferenceAttempt(missionId, 'att-1', 'unknown');
+
+    const scheduler = hydrateSchedulerFromLedger(store, missionId, config);
+    assert.equal(scheduler.remainingRequests, 0);
+    // Cannot enqueue unresolved operation ID
+    assert.throws(() => scheduler.enqueue({
+      id: 't-replay', kind: 'discovery', requiresAi: false, estimatedDurationMs: 1000,
+      novel: false, priority: basePriority, operationId: 'op-unresolved',
+    }));
+    // AI task is deferred due to exhausted budget
+    scheduler.enqueue({
+      id: 't-ai', kind: 'discovery', requiresAi: true, estimatedDurationMs: 1000,
+      novel: false, priority: basePriority, role: 'scout',
+    });
+    assert.deepEqual(scheduler.nextDispatch(nowMs, healthyResources), {
+      action: 'defer', reason: 'request-budget-exhausted',
+    });
+  } finally { store.close(); }
 });

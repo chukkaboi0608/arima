@@ -968,7 +968,7 @@ h1{margin:.25rem 0;color:var(--sunrise);font-size:1.75rem}
 h2{margin:0 0 .75rem;color:var(--sunrise);font-size:1.2rem}
 h3{margin:.75rem 0 .4rem;font-size:1rem}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr));gap:.65rem;margin:1rem 0}
-.kpi{background:rgba(11,18,32,.72);border:1px solid var(--border);border-radius:.5rem;padding:.65rem}
+.kpi{min-width:0;background:rgba(11,18,32,.72);border:1px solid var(--border);border-radius:.5rem;padding:.65rem}
 .kpi .label{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
 .kpi .val{font-size:1.15rem;font-weight:700;margin-top:.15rem}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:.75rem;padding:1rem;margin-bottom:1rem}
@@ -990,7 +990,7 @@ ol.chain,ol.queue,ol.timeline{padding-left:1.25rem;margin:.4rem 0}
 ol.timeline li{padding:.15rem 0;border-bottom:1px solid rgba(42,57,80,.5)}
 button{background:var(--surface);color:var(--sunrise);border:1px solid var(--sunrise);border-radius:.4rem;padding:.45rem .8rem;font:inherit;font-size:.9rem;cursor:pointer;margin-bottom:.5rem}
 textarea{width:100%;min-height:11rem;background:#0B1220;color:var(--text);border:1px solid var(--border);border-radius:.4rem;padding:.6rem;font:0.85rem/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
-@media (max-width:480px){.case-body dl{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}}
+@media (max-width:480px){.case-body dl{grid-template-columns:1fr}.kpis{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media print{
   :root{color-scheme:light;background:#fff;color:#000}
@@ -1087,7 +1087,7 @@ ${linksHtml}
 </section>
 </main>
 <script>
-(function(){var b=document.getElementById('copy-digest'),t=document.getElementById('digest-text'),s=document.getElementById('copy-status');if(!b||!t||!s)return;b.addEventListener('click',function(){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t.value).then(function(){s.textContent='Copied to clipboard.';},function(){t.focus();t.select();s.textContent='Clipboard unavailable; text selected for manual copy.';});}else{t.focus();t.select();s.textContent='Clipboard unavailable; text selected for manual copy.';}});})();
+(function(){var b=document.getElementById('copy-digest'),t=document.getElementById('digest-text'),s=document.getElementById('copy-status'),closed=[];if(b&&t&&s){b.addEventListener('click',function(){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t.value).then(function(){s.textContent='Copied to clipboard.';},function(){t.focus();t.select();s.textContent='Clipboard unavailable; text selected for manual copy.';});}else{t.focus();t.select();s.textContent='Clipboard unavailable; text selected for manual copy.';}});}window.addEventListener('beforeprint',function(){closed=[];var ds=document.querySelectorAll('details');for(var i=0;i<ds.length;i++){if(!ds[i].open){closed.push(ds[i]);ds[i].open=true;}}});window.addEventListener('afterprint',function(){for(var i=0;i<closed.length;i++){closed[i].open=false;}closed=[];});})();
 </script>
 </body>
 </html>

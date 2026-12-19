@@ -100,6 +100,11 @@ export interface ProviderFailureInput {
   readonly transientAttemptsUsed: number;
   readonly remainingBudgetMs: number;
   readonly jitterMs?: number;
+  /** Optional mission-level guards; defaults fail closed when provided. */
+  readonly remainingRequests?: number;
+  readonly providerBudgetOverrun?: boolean;
+  readonly roleBlocked?: boolean;
+  readonly operationOutcome?: 'definite-transient-failure' | 'uncertain' | 'auth-failure' | 'completed';
 }
 
 export interface ProviderFailureDecision {
@@ -109,14 +114,21 @@ export interface ProviderFailureDecision {
   readonly enterDegraded: boolean;
   readonly nextRetryDelayMs: number | null;
   readonly unapprovedFallbackPermitted: false;
+  readonly providerRetriesDisabled: true;
   readonly reason: string;
 }
 
-/** Classify provider/MCP failures per F04/F05 v2.3 without weakening retry or provider controls. */
+/** Classify provider/MCP failures per F04/F05 v2.3 without weakening retry or provider controls.
+ * Provider-level retries stay disabled; scheduler never replays blocked, overrun, exhausted,
+ * completed, or uncertain operations. */
 export function classifyProviderFailure(input: ProviderFailureInput): ProviderFailureDecision {
-  const { httpStatus, providerStatus, timedOut, retryAfterMs, transientAttemptsUsed, remainingBudgetMs, jitterMs = 0 } = input;
+  const {
+    httpStatus, providerStatus, timedOut, retryAfterMs, transientAttemptsUsed,
+    remainingBudgetMs, jitterMs = 0, remainingRequests, providerBudgetOverrun,
+    roleBlocked, operationOutcome,
+  } = input;
   const usableBudget = remainingBudgetMs - FINALIZATION_RESERVE_MS;
-  if (httpStatus === 401 || httpStatus === 403) {
+  if (roleBlocked === true) {
     return Object.freeze({
       classification: 'auth-blocked',
       retryable: false,
@@ -124,7 +136,70 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
       enterDegraded: true,
       nextRetryDelayMs: null,
       unapprovedFallbackPermitted: false,
-      reason: `http-${httpStatus}-credential-correction-required`,
+      providerRetriesDisabled: true,
+      reason: 'role-already-blocked',
+    });
+  }
+  if (providerBudgetOverrun === true) {
+    return Object.freeze({
+      classification: 'unknown-fail-closed',
+      retryable: false,
+      blockRole: true,
+      enterDegraded: true,
+      nextRetryDelayMs: null,
+      unapprovedFallbackPermitted: false,
+      providerRetriesDisabled: true,
+      reason: 'provider-budget-overrun',
+    });
+  }
+  if (remainingRequests !== undefined && (!Number.isSafeInteger(remainingRequests) || remainingRequests <= 0)) {
+    return Object.freeze({
+      classification: 'transient-unavailable',
+      retryable: false,
+      blockRole: true,
+      enterDegraded: true,
+      nextRetryDelayMs: null,
+      unapprovedFallbackPermitted: false,
+      providerRetriesDisabled: true,
+      reason: 'mission-request-budget-exhausted',
+    });
+  }
+  if (operationOutcome === 'uncertain') {
+    return Object.freeze({
+      classification: 'unknown-fail-closed',
+      retryable: false,
+      blockRole: true,
+      enterDegraded: true,
+      nextRetryDelayMs: null,
+      unapprovedFallbackPermitted: false,
+      providerRetriesDisabled: true,
+      reason: 'uncertain-operation-requires-reconciliation',
+    });
+  }
+  if (operationOutcome === 'completed') {
+    return Object.freeze({
+      classification: 'unknown-fail-closed',
+      retryable: false,
+      blockRole: false,
+      enterDegraded: false,
+      nextRetryDelayMs: null,
+      unapprovedFallbackPermitted: false,
+      providerRetriesDisabled: true,
+      reason: 'completed-operation-not-replayable',
+    });
+  }
+  if (httpStatus === 401 || httpStatus === 403 || operationOutcome === 'auth-failure') {
+    return Object.freeze({
+      classification: 'auth-blocked',
+      retryable: false,
+      blockRole: true,
+      enterDegraded: true,
+      nextRetryDelayMs: null,
+      unapprovedFallbackPermitted: false,
+      providerRetriesDisabled: true,
+      reason: httpStatus === 401 || httpStatus === 403
+        ? `http-${httpStatus}-credential-correction-required`
+        : 'auth-failure-credential-correction-required',
     });
   }
   const isTransient = httpStatus === 429 ||
@@ -142,6 +217,7 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
         enterDegraded: true,
         nextRetryDelayMs: null,
         unapprovedFallbackPermitted: false,
+        providerRetriesDisabled: true,
         reason: transientAttemptsUsed >= MAX_TRANSIENT_RETRIES ? 'transient-retry-limit-reached' : 'insufficient-deadline-for-retry',
       });
     }
@@ -158,6 +234,7 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
         enterDegraded: true,
         nextRetryDelayMs: null,
         unapprovedFallbackPermitted: false,
+        providerRetriesDisabled: true,
         reason: 'retry-exceeds-finalization-reserve',
       });
     }
@@ -168,6 +245,7 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
       enterDegraded: true,
       nextRetryDelayMs: requestedDelay,
       unapprovedFallbackPermitted: false,
+      providerRetriesDisabled: true,
       reason: providerStatus ? `provider-${providerStatus.toLowerCase()}` : (timedOut ? 'provider-timeout' : `http-${httpStatus}`),
     });
   }
@@ -178,6 +256,7 @@ export function classifyProviderFailure(input: ProviderFailureInput): ProviderFa
     enterDegraded: true,
     nextRetryDelayMs: null,
     unapprovedFallbackPermitted: false,
+    providerRetriesDisabled: true,
     reason: 'unknown-provider-error-fail-closed',
   });
 }
@@ -199,6 +278,10 @@ export interface SchedulableTask {
   readonly novel: boolean;
   readonly priority: PriorityFactors;
   readonly findingId?: string;
+  readonly role?: string;
+  readonly operationId?: string;
+  readonly operationState?: 'fresh' | 'uncertain' | 'completed';
+  readonly estimatedRequests?: number;
 }
 
 export interface DegradedInterval {
@@ -210,15 +293,29 @@ export interface DegradedInterval {
 
 export type DispatchDecision =
   | { readonly action: 'dispatch'; readonly task: SchedulableTask; readonly mode: 'normal' | 'degraded-deterministic' }
-  | { readonly action: 'defer'; readonly reason: 'provider-unavailable' | 'paid-budget-blocked' | 'resource-limit' | 'queue-empty' | 'repair-serialized' }
+  | {
+    readonly action: 'defer';
+    readonly reason:
+      | 'provider-unavailable'
+      | 'paid-budget-blocked'
+      | 'request-budget-exhausted'
+      | 'role-blocked'
+      | 'uncertain-operation'
+      | 'resource-limit'
+      | 'queue-empty'
+      | 'repair-serialized';
+  }
   | { readonly action: 'finalize'; readonly reason: 'finalization-reserve' | 'human-stop' | 'disk-limit' };
 
 /** Deterministic M4 mission scheduler enforcing priority, novel reserve, resource admission,
- * 15-minute finalization reserve, serialized repairs, and degraded mode for provider unavailability. */
+ * 15-minute finalization reserve, serialized repairs, non-replay of blocked/uncertain operations,
+ * mission request budget, and degraded mode for provider unavailability. */
 export class MissionScheduler {
   readonly #queue = new Map<string, SchedulableTask>();
   readonly #repairAttempts = new Map<string, number>();
   readonly #blockedRoles = new Set<string>();
+  readonly #uncertainOperations = new Set<string>();
+  readonly #completedOperations = new Set<string>();
   readonly #degradedIntervals: DegradedInterval[] = [];
   readonly #novelReserveRatio: number;
   readonly #limits: ResourceLimits;
@@ -226,6 +323,8 @@ export class MissionScheduler {
   #state: MissionState = 'BASELINED';
   #degraded = false;
   #paidBudgetBlocked = false;
+  #providerBudgetOverrun = false;
+  #remainingRequests: number | null = null;
   #stopRequested = false;
   #dispatchedCount = 0;
   #novelDispatchedCount = 0;
@@ -234,23 +333,39 @@ export class MissionScheduler {
     readonly deadlineMs: number;
     readonly novelReserveRatio?: number;
     readonly limits?: ResourceLimits;
+    readonly remainingRequests?: number;
   }) {
     const ratio = options.novelReserveRatio ?? 0.25;
     if (!Number.isFinite(options.deadlineMs) || ratio < 0 || ratio > 1) {
       throw new Error('Invalid scheduler options.');
     }
+    if (options.remainingRequests !== undefined && (!Number.isSafeInteger(options.remainingRequests) || options.remainingRequests < 0)) {
+      throw new Error('Invalid remaining request budget.');
+    }
     this.#deadlineMs = options.deadlineMs;
     this.#novelReserveRatio = ratio;
     this.#limits = options.limits ?? DEFAULT_RESOURCE_LIMITS;
+    this.#remainingRequests = options.remainingRequests ?? null;
   }
 
   get state(): MissionState { return this.#state; }
   get degraded(): boolean { return this.#degraded; }
   get degradedIntervals(): readonly DegradedInterval[] { return Object.freeze([...this.#degradedIntervals]); }
   get queueSize(): number { return this.#queue.size; }
+  get remainingRequests(): number | null { return this.#remainingRequests; }
+  get providerBudgetOverrun(): boolean { return this.#providerBudgetOverrun; }
 
   enqueue(task: SchedulableTask): void {
     if (this.#queue.has(task.id)) throw new Error(`Duplicate task ID: ${task.id}`);
+    if (task.operationState === 'completed' || (task.operationId && this.#completedOperations.has(task.operationId))) {
+      throw new Error(`Completed operation ${task.operationId ?? task.id} cannot be replayed.`);
+    }
+    if (task.operationState === 'uncertain' || (task.operationId && this.#uncertainOperations.has(task.operationId))) {
+      throw new Error(`Uncertain operation ${task.operationId ?? task.id} requires reconciliation before retry.`);
+    }
+    if (task.estimatedRequests !== undefined && (!Number.isSafeInteger(task.estimatedRequests) || task.estimatedRequests < 0)) {
+      throw new Error('Invalid task request estimate.');
+    }
     scorePriority(task.priority);
     if (task.kind === 'repair' && task.findingId) {
       const used = this.#repairAttempts.get(task.findingId) ?? 0;
@@ -286,6 +401,24 @@ export class MissionScheduler {
     this.#paidBudgetBlocked = blocked;
   }
 
+  recordProviderOverrun(): void {
+    this.#providerBudgetOverrun = true;
+  }
+
+  setRemainingRequests(count: number): void {
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid remaining request budget.');
+    this.#remainingRequests = count;
+  }
+
+  markOperationUncertain(operationId: string): void {
+    this.#uncertainOperations.add(operationId);
+  }
+
+  markOperationCompleted(operationId: string): void {
+    this.#uncertainOperations.delete(operationId);
+    this.#completedOperations.add(operationId);
+  }
+
   requestHumanStop(): void {
     this.#stopRequested = true;
     if (canTransitionMissionState(this.#state, 'STOPPING')) this.#state = 'STOPPING';
@@ -308,9 +441,17 @@ export class MissionScheduler {
       return { action: 'defer', reason: 'queue-empty' };
     }
 
-    const aiBlocked = this.#degraded || this.#paidBudgetBlocked;
+    const requestBudgetExhausted = this.#remainingRequests !== null && this.#remainingRequests <= 0;
+    const aiBlocked = this.#degraded || this.#paidBudgetBlocked || this.#providerBudgetOverrun || requestBudgetExhausted;
     const eligible = all.filter(task => {
+      if (task.operationState === 'uncertain' || task.operationState === 'completed') return false;
+      if (task.operationId && (this.#uncertainOperations.has(task.operationId) || this.#completedOperations.has(task.operationId))) return false;
+      if (task.role && this.#blockedRoles.has(task.role)) return false;
       if (aiBlocked && task.requiresAi) return false;
+      if (task.requiresAi && this.#remainingRequests !== null) {
+        const needed = task.estimatedRequests ?? 1;
+        if (needed > this.#remainingRequests) return false;
+      }
       if (task.estimatedDurationMs > usableMs) return false;
       if (task.kind === 'repair') {
         if (resources.activeRepairWorkers >= this.#limits.maxRepairWorkers) return false;
@@ -323,8 +464,20 @@ export class MissionScheduler {
     });
 
     if (eligible.length === 0) {
+      if (all.some(t => t.operationState === 'uncertain' || (t.operationId && this.#uncertainOperations.has(t.operationId)))) {
+        return { action: 'defer', reason: 'uncertain-operation' };
+      }
+      if (all.some(t => t.role && this.#blockedRoles.has(t.role))) {
+        return { action: 'defer', reason: 'role-blocked' };
+      }
+      if ((this.#providerBudgetOverrun || requestBudgetExhausted) && all.some(t => t.requiresAi)) {
+        return { action: 'defer', reason: 'request-budget-exhausted' };
+      }
       if (aiBlocked && all.some(t => t.requiresAi)) {
         return { action: 'defer', reason: this.#paidBudgetBlocked ? 'paid-budget-blocked' : 'provider-unavailable' };
+      }
+      if (all.some(t => t.requiresAi) && this.#remainingRequests !== null) {
+        return { action: 'defer', reason: 'request-budget-exhausted' };
       }
       if (all.every(t => t.estimatedDurationMs > usableMs)) {
         return { action: 'finalize', reason: 'finalization-reserve' };
@@ -347,6 +500,9 @@ export class MissionScheduler {
     this.#queue.delete(chosen.id);
     this.#dispatchedCount++;
     if (chosen.novel) this.#novelDispatchedCount++;
+    if (chosen.requiresAi && this.#remainingRequests !== null) {
+      this.#remainingRequests = Math.max(0, this.#remainingRequests - (chosen.estimatedRequests ?? 1));
+    }
     if (chosen.kind === 'repair' && chosen.findingId) {
       this.#repairAttempts.set(chosen.findingId, (this.#repairAttempts.get(chosen.findingId) ?? 0) + 1);
     }
