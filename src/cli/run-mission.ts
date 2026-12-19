@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, statfsSync, statSync, constants } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, openSync, readFileSync, statfsSync, statSync, constants } from 'node:fs';
 import { dirname } from 'node:path';
 import { buildBaselineImage, type BaselineImage } from '../adapters/baseline-image.js';
+import { discoveryImageDecision, imageContentIdentity } from '../adapters/discovery-image-identity.js';
+import { openMissionTaskJournal } from '../adapters/omega-durable.js';
 import { baselineLifetimeOperation, type BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
 import { cleanupBaselineOwnership, validateBaselineOwnershipDescriptor } from '../adapters/baseline-ownership.js';
 import {
@@ -126,6 +128,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
   const values = parseArgs(args);
   const get = (flag: string) => values.get(flag)!;
   const configPath = get('--config'), approvalPath = get('--approval'), ledgerPath = get('--ledger');
+  const journalPath = `${ledgerPath.replace(/\.sqlite$/u, '')}.omega-journal.sqlite`;
   const missionId = get('--mission-id'), workspace = get('--baseline-workspace'), reportDir = get('--report-dir');
   const { config, configSha256, checkout } = preflightWithPins(configPath, approvalPath, Date.now());
   verifyPinnedCommit(config.targetRoot, checkout, config.baselineSha);
@@ -136,7 +139,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
   const pins: MissionPins = { id: missionId, configSha256: identity.configSha256, baselineSha: config.baselineSha,
     deadlineUtc: config.deadlineUtc };
   const scratch = values.get('--scratch'), blackRedRoot = values.get('--black-red-root');
-  const protectedPaths = [config.targetRoot, ledgerPath, configPath, approvalPath, workspace, reportDir,
+  const protectedPaths = [config.targetRoot, ledgerPath, journalPath, configPath, approvalPath, workspace, reportDir,
     ...m2Flags.flatMap(flag => values.has(flag) ? [get(flag)] : [])];
   if ([ledgerPath, reportDir, workspace, ...(scratch ? [scratch] : [])].some(path => overlaps(path, config.targetRoot)) ||
       overlaps(reportDir, workspace) || (scratch && overlaps(scratch, reportDir)) ||
@@ -181,6 +184,15 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
   // Phase 2: integrated Omega scheduled mission workflow.
   let release: (() => void) | undefined = acquireBaselineBrokerLease(ledgerPath);
   const store = new LedgerStore(ledgerPath);
+  let taskJournal: Awaited<ReturnType<typeof openMissionTaskJournal>>;
+  try {
+    taskJournal = await openMissionTaskJournal(journalPath);
+    chmodSync(journalPath, 0o600);
+  } catch (error) {
+    store.close();
+    release?.();
+    throw error;
+  }
   let image: BaselineImage | undefined;
   let repairVerdict: Verdict | null = null;
   try {
@@ -220,6 +232,18 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       const before = store.listUnresolved(missionId, '', 100);
       if (before.length) throw new Error('Mission has unresolved operations before discovery image staging.');
       image = await buildBaselineImage(workspace, signal, journal, pinnedSha);
+      const recorded = [...eventsOfKinds(store, missionId, ['mission.discovery-image'])].flatMap(event => {
+        const payload = event.payload ? JSON.parse(event.payload) as { imageId: string; contentIdentity: string } : null;
+        return payload ? [{ imageId: payload.imageId, contentIdentity: payload.contentIdentity }] : [];
+      });
+      const contentIdentity = imageContentIdentity(image);
+      const { rebuiltFrom } = discoveryImageDecision(recorded, image.imageId, contentIdentity);
+      const current = store.getMission(missionId)!;
+      store.appendEvent(missionId, current.seq, 'mission.discovery-image', JSON.stringify({
+        imageId: image.imageId, contentIdentity, baseImageId: image.baseImageId, sourceTreeDigest: image.sourceTreeDigest,
+        sourceArchiveSha256: image.sourceArchiveSha256, wheelManifestDigest: image.wheelManifestDigest,
+        wheelArchiveSha256: image.wheelArchiveSha256, installed: image.installed, rebuiltFrom, origin,
+      }), { state: current.state, checkpoint: current.checkpoint });
       heldImageOperationIds = store.listUnresolved(missionId, '', 100).filter(op => op.kind === 'baseline.image').map(op => op.id);
     }
     if (redEnabled) {
@@ -269,6 +293,8 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
 
     const ledgerBytes = () => ['', '-wal', '-shm'].reduce((sum, suffix) => {
       try { return sum + statSync(ledgerPath + suffix).size; } catch { return sum; }
+    }, 0) + ['', '-wal', '-shm'].reduce((sum, suffix) => {
+      try { return sum + statSync(journalPath + suffix).size; } catch { return sum; }
     }, 0);
     const freeDisk = () => { const s = statfsSync(dirname(ledgerPath)); return Number(s.bavail) * Number(s.bsize); };
     let readiness: OvernightReadinessInput | undefined;
@@ -281,7 +307,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         unapprovedFallbackEnabled: false };
     }
     const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
-      origin, tasks, signal: signal ?? new AbortController().signal,
+      origin, tasks, taskJournal, signal: signal ?? new AbortController().signal,
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
@@ -297,7 +323,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       repairVerdict, report: report() };
   } finally {
     try { await image?.cleanup(); } finally {
-      store.close();
+      try { taskJournal.close(); } finally { store.close(); }
       release?.();
     }
   }

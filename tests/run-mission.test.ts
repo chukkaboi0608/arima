@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -176,6 +176,9 @@ test('fresh mission: baseline, guided discovery, repair/Judge dispatch in REPAIR
   assert.equal(first.phase, 'scheduled');
   assert.equal(first.origin, 'simulated');
   assert.equal(first.state, 'COMPLETED');
+  const journalFile = f.ledger.replace(/\.sqlite$/u, '') + '.omega-journal.sqlite';
+  assert.equal(statSync(journalFile).mode & 0o777, 0o600);
+  assert.ok(events(f.ledger, f.pins.id).some(e => e.kind === 'mission.task-attempt'));
   assert.deepEqual(first.repairVerdict, verdict('blocked', true, 'synthetic-config-not-dispatched'));
   assert.deepEqual([...first.scheduled!.completedOperationIds].sort(),
     ['discovery-hyp-start-dest', 'm2-repair-run-mission-fresh']);
