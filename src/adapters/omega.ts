@@ -324,8 +324,10 @@ export interface ScheduledMissionOptions {
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
   readonly memory?: MemorySnapshot;
-  /** Open baseline.image lifetimes the caller holds for discovery and releases itself. */
+  /** Open baseline.image lifetimes the caller holds for discovery. The workflow releases them
+   * through releaseHeldImages before any terminal decision; one still open becomes uncertain. */
   readonly heldImageOperationIds?: readonly string[];
+  readonly releaseHeldImages?: () => Promise<void>;
   readonly blackRedIsolation?: Readonly<{
     readonly blackRedRoot: string;
     readonly protectedPaths: readonly string[];
@@ -487,6 +489,9 @@ export async function runScheduledMissionWorkflow(
   const held = options.heldImageOperationIds ?? [];
   const openImages = new Set(store.listUnresolved(id, '', 100).filter(op => op.kind === 'baseline.image').map(op => op.id));
   if (held.some(opId => !openImages.has(opId))) throw new Error('Held operation is not an open baseline image lifetime.');
+  if (held.length > 0 && typeof options.releaseHeldImages !== 'function') {
+    throw new Error('Held image lifetimes require a release callback.');
+  }
   const scheduler = hydrateSchedulerFromLedger(store, id, config, {
     ...(options.novelReserveRatio !== undefined ? { novelReserveRatio: options.novelReserveRatio } : {}),
     ...(options.limits ? { limits: options.limits } : {}),
@@ -622,9 +627,20 @@ export async function runScheduledMissionWorkflow(
               return finalized;
             };
 
+            // Release held image lifetimes before any terminal decision; never hide one that stays open.
+            const releaseHeld = async () => {
+              if (held.length === 0) return;
+              try { await options.releaseHeldImages!(); } catch { /* still-open lifetimes are recorded below */ }
+              const open = new Set(store.listUnresolved(id, '', 100).map(op => op.id));
+              const unreleased = held.filter(opId => open.has(opId));
+              for (const opId of unreleased) scheduler.markOperationUncertain(opId);
+              if (unreleased.length) appendEvent('mission.held-resource-unreleased', { operationIds: unreleased, origin });
+            };
+
             emitHeartbeat();
 
             if (options.requireOvernightReadiness === true && readinessReport && !readinessReport.ready) {
+              await releaseHeld();
               outcome = finalizeSafely('FAILED', 'overnight-readiness-blocked', null);
               return { ok: true };
             }
@@ -834,6 +850,7 @@ export async function runScheduledMissionWorkflow(
               emitHeartbeat();
             }
 
+            await releaseHeld();
             const cleanCompletion = finalizeReason === null &&
               (deferReason === null || deferReason === 'queue-empty') &&
               !scheduler.degraded &&

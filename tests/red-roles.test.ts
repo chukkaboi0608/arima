@@ -176,10 +176,29 @@ test('a caller-held open discovery image lifetime is not uncertain work; other h
     store.recordIntent(id, store.getMission(id)!.seq, { id: opId, kind, requestSha256: 'a'.repeat(64) });
   const ok = await baselined(t, 'red-held-image');
   intent(ok.store, 'red-held-image', 'baseline-image-held', 'baseline.image');
+  let released = 0;
   const result = await runScheduledMissionWorkflow(ok.store, ok.pins, ok.missionConfig, { origin: 'simulated', resources,
-    tasks: [], heldImageOperationIds: ['baseline-image-held'] });
+    tasks: [], heldImageOperationIds: ['baseline-image-held'], releaseHeldImages: async () => {
+      released++;
+      ok.store.recordResult('red-held-image', ok.store.getMission('red-held-image')!.seq, 'baseline-image-held', 'released');
+    } });
+  assert.equal(released, 1);
   assert.equal(result.terminalState, 'COMPLETED');
   assert.deepEqual(result.uncertainOperationIds, []);
+  assert.equal(ok.store.listUnresolved('red-held-image', '', 10).length, 0);
+
+  // A release that fails can never be hidden behind a clean terminal state.
+  const stuck = await baselined(t, 'red-held-stuck');
+  intent(stuck.store, 'red-held-stuck', 'baseline-image-stuck', 'baseline.image');
+  const stuckResult = await runScheduledMissionWorkflow(stuck.store, stuck.pins, stuck.missionConfig, { origin: 'simulated', resources,
+    tasks: [], heldImageOperationIds: ['baseline-image-stuck'], releaseHeldImages: async () => { throw new Error('docker down'); } });
+  assert.equal(stuckResult.terminalState, 'PARTIAL');
+  assert.deepEqual(stuckResult.uncertainOperationIds, ['baseline-image-stuck']);
+  assert.ok(stuck.store.listEvents('red-held-stuck', 0, 100).some(e => e.kind === 'mission.held-resource-unreleased'));
+  const noCallback = await baselined(t, 'red-held-nocb');
+  intent(noCallback.store, 'red-held-nocb', 'baseline-image-nocb', 'baseline.image');
+  await assert.rejects(runScheduledMissionWorkflow(noCallback.store, noCallback.pins, noCallback.missionConfig,
+    { origin: 'simulated', resources, tasks: [], heldImageOperationIds: ['baseline-image-nocb'] }), /require a release callback/);
 
   const unheld = await baselined(t, 'red-unheld-image');
   intent(unheld.store, 'red-unheld-image', 'baseline-image-open', 'baseline.image');

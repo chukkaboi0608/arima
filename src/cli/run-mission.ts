@@ -257,7 +257,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
       ...(guided ? { memory: { schemaVersion: 1, invariants: guided.invariants, knownFindingFingerprints: [], rejectedPaths: [] } } : {}),
-      ...(image && heldImageOperationIds.length ? { heldImageOperationIds } : {}),
+      ...(image && heldImageOperationIds.length ? { heldImageOperationIds, releaseHeldImages: releaseImage } : {}),
       ...(blackRedRoot && image ? { blackRedIsolation: { blackRedRoot, protectedPaths, imageId: image.imageId } } : {}),
     });
     await releaseImage();
