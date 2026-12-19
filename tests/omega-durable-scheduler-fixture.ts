@@ -8,6 +8,10 @@ import type { MissionConfig } from '../src/contracts/mission.js';
 import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { DEFAULT_RESOURCE_LIMITS } from '../src/m4/scheduler.js';
+import { runSimulatedBlackBoxExperiment } from '../src/m3/black-box-runner.js';
+import { explorationSource } from '../src/m3/exploration-tasks.js';
+import { semanticKey, type PlannerOptions } from '../src/m3/exploration-planner.js';
+import type { PropertyInstance } from '../src/m3/property-generator.js';
 
 export const BLACK_BOX_OP = 'discovery-hyp-start-dest';
 export const EXTERNAL_OP = 'external-effect-1';
@@ -111,3 +115,47 @@ export function ledgerEvents(dir: string): { kind: string; payload: Record<strin
 
 export const effects = (dir: string) => existsSync(join(dir, 'effects.log')) ?
   readFileSync(join(dir, 'effects.log'), 'utf8').split('\n').filter(Boolean).length : 0;
+
+export type ExploreKill = 'none' | 'after-plan' | 'during-run' | 'after-adjudication' | 'after-step';
+export const EXPLORE_PLANNER: PlannerOptions = { propertyIds: ['P-I4-internal-keeps-state', 'P-I5-reflexive-same-state'], seed: 7, exhaustAfter: 30 };
+
+export async function runExplorationMission(dir: string, kill: ExploreKill) {
+  const { config, pins } = JSON.parse(readFileSync(join(dir, 'mission.json'), 'utf8')) as MissionFile;
+  const store = new LedgerStore(join(dir, 'mission.sqlite'));
+  const journal = await openMissionTaskJournal(join(dir, 'task.omega-journal.sqlite'));
+  let killed = false;
+  const die = (): void => {
+    if (!killed) { killed = true; process.kill(process.pid, 'SIGKILL'); }
+  };
+  const source = explorationSource({ store, missionId: pins.id, baselineSha: scannerBaselineSha, origin: 'simulated',
+    planner: EXPLORE_PLANNER, approval: null, oracles: [], evidenceMode: 'fixture',
+    onAdjudicated: () => { if (kill === 'after-adjudication') die(); },
+    runPair: async (instance: PropertyInstance, seeds) => {
+      const key = semanticKey(instance)!;
+      appendFileSync(join(dir, 'pairs.log'), `start ${key}\n`);
+      const first = runSimulatedBlackBoxExperiment(instance.spec, { targetSha: scannerBaselineSha, seed: seeds[0], runIndex: 0 });
+      if (kill === 'during-run') die();
+      const second = runSimulatedBlackBoxExperiment(instance.spec, { targetSha: scannerBaselineSha, seed: seeds[1], runIndex: 1 });
+      appendFileSync(join(dir, 'pairs.log'), `done ${key}\n`);
+      return [first, second] as const;
+    } });
+  const result = await runScheduledMissionWorkflow(store, pins, config, { origin: 'simulated', tasks: [],
+    resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024,
+      freeDiskBytes: DEFAULT_RESOURCE_LIMITS.minFreeDiskBytes + 1024 }), taskJournal: journal,
+    exploration: { refill: n => {
+      const tasks = source.refill(n);
+      if (kill === 'after-plan' && tasks.length > 0) die();
+      return tasks;
+    } }, boundaryProbe: (boundary, operationId) => {
+      if (kill === 'after-step' && boundary === 'after-step' && operationId.startsWith('explore-')) die();
+    } });
+  journal.close();
+  store.close();
+  return result;
+}
+
+export function pairLog(dir: string): { started: string[]; done: string[] } {
+  const lines = existsSync(join(dir, 'pairs.log')) ? readFileSync(join(dir, 'pairs.log'), 'utf8').split('\n').filter(Boolean) : [];
+  return { started: lines.filter(line => line.startsWith('start ')).map(line => line.slice(6)),
+    done: lines.filter(line => line.startsWith('done ')).map(line => line.slice(5)) };
+}

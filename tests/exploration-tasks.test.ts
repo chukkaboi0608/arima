@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LedgerStore, eventsOfKinds } from '../src/ledger/store.js';
 import { scannerBaselineSha } from '../src/contracts/baseline-pins.js';
-import { explorationSource, EXPLORATION_PLANNED_EVENT } from '../src/m3/exploration-tasks.js';
+import { EXPLORATION_ADJUDICATED_EVENT, explorationSource, EXPLORATION_PLANNED_EVENT } from '../src/m3/exploration-tasks.js';
 import { runSimulatedBlackBoxExperiment } from '../src/m3/black-box-runner.js';
 import type { PlannerOptions } from '../src/m3/exploration-planner.js';
 import type { PropertyInstance } from '../src/m3/property-generator.js';
@@ -58,14 +58,28 @@ test('executing a task adjudicates once; re-executing is idempotent', async () =
   } finally { f.close(); }
 });
 
-test('restart recovers planned-but-unexecuted instances first and never re-plans them', async () => {
+test('restart re-offers unsettled instances first, never re-executes adjudicated ones and never re-plans', async () => {
   const f = fixture();
   try {
     const a = f.source(); const first = a.refill(3); await first[0]!.execute!({} as never);
+    assert.equal(f.calls(), 1);
+    // Without a scheduler nothing is settled: the adjudicated instance is offered again for recovery (and settlement),
+    // but executing it never re-runs its experiments.
     const b = f.source();
-    assert.equal(b.summary().recovered, 2);
-    assert.deepEqual(b.refill(2).map(task => task.id), first.slice(1).map(task => task.id));
-    assert.ok(!first.map(task => task.id).includes(b.refill(1)[0]!.id));
+    assert.equal(b.summary().recovered, 3);
+    const again = b.refill(3);
+    assert.deepEqual(again.map(task => task.id), first.map(task => task.id));
+    await again[0]!.execute!({} as never);
+    assert.equal(f.calls(), 1);
+    assert.equal([...eventsOfKinds(f.store, 'x-001', [EXPLORATION_ADJUDICATED_EVENT])].length, 1);
+    // Once settled by the scheduler, it is no longer offered.
+    const m = f.store.getMission('x-001')!;
+    f.store.appendEvent('x-001', m.seq, 'mission.task-completed', JSON.stringify({ taskId: first[0]!.id, operationId: first[0]!.id }),
+      { state: m.state, checkpoint: m.checkpoint });
+    const c = f.source();
+    assert.equal(c.summary().recovered, 2);
+    assert.deepEqual(c.refill(2).map(task => task.id), first.slice(1).map(task => task.id));
+    assert.ok(!first.map(task => task.id).includes(c.refill(1)[0]!.id));
   } finally { f.close(); }
 });
 

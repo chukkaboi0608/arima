@@ -16,12 +16,16 @@ export interface ExplorationSourceOptions {
   readonly planner: PlannerOptions; readonly runPair: RunPair; readonly approval: PropertyApproval | null;
   readonly oracles: readonly Invariant[]; readonly evidenceMode: EvidenceMode; readonly component?: string;
   readonly nowMs?: () => number;
+  /** Test probe, called right after the adjudication event is persisted. */
+  readonly onAdjudicated?: (semanticKey: string) => void;
 }
 export interface ExplorationSource {
   refill(limit: number): readonly ScheduledMissionTask[];
   summary(): { readonly planned: number; readonly adjudicated: number; readonly recovered: number; readonly plannerDigest: string;
     readonly turns: number; readonly byProperty: Readonly<Record<string, { readonly planned: number; readonly attempts: number; readonly exhausted: boolean }>> };
 }
+
+export const operationIdFor = (semanticKey: string): string => `explore-${semanticKey.slice(0, 32)}`;
 
 export function explorationSource(options: ExplorationSourceOptions): ExplorationSource {
   const planner = new ExplorationPlanner(options.planner);
@@ -52,10 +56,18 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
     }
     adjudicated.add(key);
   }
-  const pending = replayed.filter(item => !adjudicated.has(item.semanticKey));
+  // Settled operations are finished. An adjudicated but unsettled instance (interrupted between its adjudication and its
+  // settlement) is offered again so it passes through scheduler recovery and is settled; its execute never re-runs it.
+  const settled = new Set<string>();
+  for (const event of eventsOfKinds(options.store, options.missionId, ['mission.task-completed'])) {
+    let operationId: unknown;
+    try { operationId = (JSON.parse(event.payload ?? 'null') as Record<string, unknown> | null)?.operationId; } catch { operationId = undefined; }
+    if (typeof operationId === 'string') settled.add(operationId);
+  }
+  const pending = replayed.filter(item => !settled.has(operationIdFor(item.semanticKey)));
   const recovered = pending.length;
   const task = (p: PlannedInstance): ScheduledMissionTask => {
-    const op = `explore-${p.semanticKey.slice(0, 32)}`;
+    const op = operationIdFor(p.semanticKey);
     const execute: NonNullable<ScheduledMissionTask['execute']> = async ({ signal }) => {
       // The mission's ledger lease makes this source its only writer, so the set hydrated from the ledger stays exact:
       // an instance adjudicated before an interruption is never executed or recorded twice.
@@ -72,6 +84,7 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
       append(EXPLORATION_ADJUDICATED_EVENT, { semanticKey: p.semanticKey, propertyId: p.propertyId, turn: p.record.turn,
         attempt: p.attempt, findingId: finding.id, classification: finding.classification, exploratory, observed: finding.observed,
         runIds: [runs[0].id, runs[1].id], origin: options.origin, utcMs: (options.nowMs ?? Date.now)() });
+      options.onAdjudicated?.(p.semanticKey);
       adjudicated.add(p.semanticKey);
       return { status: 'completed' };
     };
