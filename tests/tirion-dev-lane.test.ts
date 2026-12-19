@@ -96,18 +96,20 @@ test('per-task caps: 8 standard, 16 for a complex task', t => {
   assert.match(l.run(['--max-requests', '17', '--complex', '--dry-run']).stderr, /max-requests must be 1\.\.16/);
 });
 
-test('the 240-request daily ceiling counts every earlier record of the day', t => {
+test('the 500-request daily ceiling counts every earlier record of the day', t => {
   const l = lane(t);
-  // 115 requests were charged before the raise to 240; they keep counting.
-  l.seed([...used('earlier-115', 115), ...used('yesterday', 200).map(r => ({ ...r, day: '2000-01-01' }))]);
+  // 237 requests were charged on 2026-12-19 before the raise to 500; they keep counting.
+  l.seed([...used('earlier-237', 237), ...used('yesterday', 400).map(r => ({ ...r, day: '2000-01-01' }))]);
   const dry = JSON.parse(l.run(['--max-requests', '16', '--complex', '--dry-run']).stdout) as Record<string, unknown>;
-  assert.deepEqual([dry.devUsed, dry.cap], [115, 240]);
-  l.seed([...used('earlier-115', 115), ...used('more', 120)]);
+  assert.deepEqual([dry.devUsed, dry.cap], [237, 500]);
+  l.seed([...used('earlier-237', 237), ...used('more', 258)]);
   assert.match(l.run(['--max-requests', '6', '--dry-run']).stderr, /daily cap/);
   assert.equal(l.run(['--max-requests', '5', '--dry-run']).status, 0);
   // An uncertain run keeps its whole reservation.
-  l.seed([...used('earlier-115', 115), { event: 'reserved', id: 'lost', day: today(), provider: 'chatgpt', reserved: 123 }]);
+  l.seed([...used('earlier-237', 237), { event: 'reserved', id: 'lost', day: today(), provider: 'chatgpt', reserved: 261 }]);
   assert.match(l.run(['--max-requests', '3', '--dry-run']).stderr, /daily cap/);
+  // Per-task caps are unchanged by the raise.
+  assert.match(l.run(['--max-requests', '9', '--dry-run']).stderr, /max-requests must be 1\.\.8/);
 });
 
 test('a provider usage limit stops the lane for the rest of the UTC day', t => {
@@ -176,7 +178,7 @@ test('accounting separates settled, uncertain and outstanding runs and reports a
   assert.equal(clean.status, 0);
   assert.deepEqual([clean.report.settled, clean.report.uncertain, clean.report.outstanding],
     [{ runs: 1, requests: 5 }, { runs: 1, chargedReservations: 8 }, { runs: 1, chargedReservations: 6 }]);
-  assert.deepEqual([clean.report.charged, clean.report.cap, clean.report.remaining], [19, 240, 221]);
+  assert.deepEqual([clean.report.charged, clean.report.cap, clean.report.remaining], [19, 500, 481]);
   assert.deepEqual(clean.report.anomalies, []);
   // The cap check charges exactly what the accounting reports.
   assert.equal((JSON.parse(l.run(['--max-requests', '4', '--dry-run']).stdout) as Record<string, unknown>).devUsed, 19);
