@@ -2,8 +2,8 @@ import { eventsOfKinds, type LedgerStore } from '../ledger/store.js';
 import type { ScheduledMissionTask, ScheduledTaskOutcome } from '../adapters/omega.js';
 import { ExplorationPlanner, type PlannedInstance, type PlannerOptions, type PlannerRecord } from './exploration-planner.js';
 import { adjudicatePropertyInstance, evaluateDerivedChecks, type EvidenceMode, type PropertyApproval } from './property-adjudication.js';
-import { deriveExpectedObservations } from './property-oracle.js';
-import type { ExperimentResult, Invariant } from './contracts.js';
+import { canonicalJson, deriveExpectedObservations } from './property-oracle.js';
+import type { ExperimentResult, Finding, Invariant } from './contracts.js';
 import { INSTANCE_PROPERTY_IDS, type InstancePropertyId, type PropertyInstance } from './property-generator.js';
 
 export const EXPLORATION_PLANNED_EVENT = 'm3.exploration-planned';
@@ -18,8 +18,11 @@ export interface ExplorationSourceOptions {
   readonly nowMs?: () => number;
   /** Test probe, called right after the adjudication event is persisted. */
   readonly onAdjudicated?: (semanticKey: string) => void;
+  /** Image IDs recorded by mission.discovery-image; persisted authoritative live evidence must name one of them. */
+  readonly missionImageIds?: ReadonlySet<string>;
 }
 export interface ExplorationSource {
+  authoritativeFindings(): readonly { readonly propertyId: string; readonly semanticKey: string; readonly finding: Finding }[];
   refill(limit: number): readonly ScheduledMissionTask[];
   summary(): { readonly planned: number; readonly adjudicated: number; readonly recovered: number; readonly plannerDigest: string;
     readonly turns: number; readonly byProperty: Readonly<Record<string, { readonly planned: number; readonly attempts: number; readonly exhausted: boolean }>> };
@@ -48,11 +51,40 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
   });
   const replayed = planner.hydrate(records);
   const adjudicated = new Set<string>();
+  const authoritative: { readonly propertyId: string; readonly semanticKey: string; readonly finding: Finding }[] = [];
   for (const event of eventsOfKinds(options.store, options.missionId, [EXPLORATION_ADJUDICATED_EVENT])) {
-    let key: unknown;
-    try { key = (JSON.parse(event.payload ?? 'null') as Record<string, unknown> | null)?.semanticKey; } catch { key = undefined; }
+    let payload: Record<string, unknown> | null;
+    try {
+      const value: unknown = JSON.parse(event.payload ?? 'null');
+      payload = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+    } catch { payload = null; }
+    const key = payload?.semanticKey;
     if (typeof key !== 'string' || !/^[0-9a-f]{64}$/u.test(key) || adjudicated.has(key)) {
       throw new Error('Invalid persisted exploration adjudication.');
+    }
+    if (payload?.classification === 'verified' || payload?.classification === 'suspected') {
+      const instance = replayed.find(item => item.semanticKey === key);
+      const runs = payload.runs;
+      const finding = payload.finding;
+      if (!instance || !Array.isArray(runs) || runs.length !== 2 || !finding || typeof finding !== 'object' || Array.isArray(finding)) {
+        throw new Error('Invalid persisted exploration adjudication.');
+      }
+      try {
+        // Persisted evidence must come from this mission's origin and, when live, from its recorded pinned image.
+        for (const run of runs as readonly Partial<ExperimentResult>[]) {
+          if (!run || run.origin !== options.origin) throw new Error('invalid');
+          if (run.origin === 'live' && !(typeof run.imageDigest === 'string' && options.missionImageIds?.has(run.imageDigest))) {
+            throw new Error('invalid');
+          }
+        }
+        const recomputed = adjudicatePropertyInstance({ instance: instance.instance, component: options.component ?? 'transitions.core',
+          oracle: options.oracles.find(o => o.id === instance.instance.oracleInvariantId), approval: options.approval,
+          baselineSha: options.baselineSha, evidenceMode: options.evidenceMode, runs: runs as unknown as readonly [ExperimentResult, ExperimentResult] });
+        if (canonicalJson(recomputed) !== canonicalJson(finding) || payload.classification !== (finding as Finding).classification) {
+          throw new Error('invalid');
+        }
+        authoritative.push(Object.freeze({ propertyId: instance.propertyId, semanticKey: key, finding: recomputed }));
+      } catch { throw new Error('Invalid persisted exploration adjudication.'); }
     }
     adjudicated.add(key);
   }
@@ -83,7 +115,10 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
         `${evaluateDerivedChecks(derived, p.instance.opIndex, model, runs[0]).status},${evaluateDerivedChecks(derived, p.instance.opIndex, model, runs[1]).status}`;
       append(EXPLORATION_ADJUDICATED_EVENT, { semanticKey: p.semanticKey, propertyId: p.propertyId, turn: p.record.turn,
         attempt: p.attempt, findingId: finding.id, classification: finding.classification, exploratory, observed: finding.observed,
-        runIds: [runs[0].id, runs[1].id], origin: options.origin, utcMs: (options.nowMs ?? Date.now)() });
+        finding, runs, runIds: [runs[0].id, runs[1].id], origin: options.origin, utcMs: (options.nowMs ?? Date.now)() });
+      if (finding.classification === 'verified' || finding.classification === 'suspected') {
+        authoritative.push(Object.freeze({ propertyId: p.propertyId, semanticKey: p.semanticKey, finding }));
+      }
       options.onAdjudicated?.(p.semanticKey);
       adjudicated.add(p.semanticKey);
       return { status: 'completed' };
@@ -93,6 +128,7 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
         estimatedEffort: 1, repeatPenalty: 0, rationale: `deterministic exploration ${p.propertyId}` }, execute };
   };
   return {
+    authoritativeFindings() { return Object.freeze([...authoritative]); },
     refill(limit) {
       const taken = pending.splice(0, limit);
       const fresh = taken.length < limit ? planner.next(limit - taken.length) : [];

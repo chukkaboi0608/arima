@@ -15,6 +15,7 @@ import { openMissionTaskJournal } from '../src/adapters/omega-durable.js';
 import { verdict } from '../src/m2/judge.js';
 import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
 import { INSTANCE_PROPERTY_IDS } from '../src/m3/property-generator.js';
+import { catalogueDigest, findProperty, propertyDefinitionDigest } from '../src/m3/property-oracle.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
 
@@ -520,5 +521,86 @@ test('mission recovery rejects changed, omitted or newly added exploration confi
       await assert.rejects(run, /Exploration configuration differs from the mission's recorded exploration/u);
       assert.equal(events(f.ledger, f.pins.id).some(e => e.kind === 'm3.exploration-planned'), false);
     }
+  }
+});
+
+test('property approval flag requires exploration', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  const f = fixture(t, 'run-mission-property-approval-args');
+  await assert.rejects(runMissionCli([...f.args, '--property-approval', join(f.dirs.operator, 'property.json')]),
+    /Invalid run-mission arguments/u);
+});
+
+test('property approval is loaded from the operator root, bound to the mission and required on recovery', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  g.__arimaRunMissionM2 = async () => verdict('blocked', true, 'synthetic-config-not-dispatched');
+  const approvalJson = JSON.stringify({ schemaVersion: 2, baselineSha, catalogueSha256: catalogueDigest(), approvedBy: 'operator',
+    approvedUtc: '2026-12-19T20:00:00Z', approvedProperties: [{ id: 'P-I1-unconditional-enters-dest',
+      definitionSha256: propertyDefinitionDigest(findProperty('P-I1-unconditional-enters-dest')!) }] });
+  const setup = (name: string) => {
+    const f = fixture(t, `run-mission-property-approval-${name}`);
+    g.__arimaRunMissionBaseline = async () => { await baseline(f.ledger, f.pins); return { missionId: f.pins.id, state: 'BASELINED' }; };
+    return f;
+  };
+  // A file outside the operator root (the directory of the mission approval) is untrusted, wherever it is.
+  const outside = setup('outside');
+  const stray = join(outside.dirs.scratch, 'property-approval.json');
+  writeFileSync(stray, approvalJson, { mode: 0o600 });
+  await assert.rejects(runMissionCli([...outside.args, '--explore-seed', '3', '--property-approval', stray]),
+    /Untrusted property approval storage/u);
+  // A valid operator approval makes its property authoritative; every other property stays measurement only.
+  const f = setup('valid');
+  const path = join(f.dirs.operator, 'property-approval.json');
+  writeFileSync(path, approvalJson, { mode: 0o600 });
+  const result = await runMissionCli([...f.args, '--explore-seed', '3', '--property-approval', path]);
+  assert.equal(result.state, 'COMPLETED');
+  const all = events(f.ledger, f.pins.id);
+  const bound = all.filter(e => e.kind === 'mission.property-approval').map(e => JSON.parse(e.payload!));
+  assert.equal(bound.length, 1);
+  assert.equal(bound[0].fileSha256, createHash('sha256').update(approvalJson).digest('hex'));
+  assert.equal(all.filter(e => e.kind === 'mission.exploration-configured').map(e => JSON.parse(e.payload!))[0].approval, bound[0].fileSha256);
+  const adjudicated = all.filter(e => e.kind === 'm3.property-adjudicated').map(e => JSON.parse(e.payload!) as
+    { propertyId: string; classification: string });
+  const approved = adjudicated.filter(a => a.propertyId === 'P-I1-unconditional-enters-dest');
+  assert.ok(approved.length > 0);
+  assert.ok(approved.every(a => a.classification === 'rejected'), 'the approved invariant held on every instance');
+  assert.ok(adjudicated.filter(a => a.propertyId !== 'P-I1-unconditional-enters-dest').every(a => a.classification === 'ambiguity'));
+});
+
+test('mission recovery rejects a changed, omitted or newly added property approval', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  g.__arimaRunMissionM2 = async () => verdict('blocked', true, 'synthetic-config-not-dispatched');
+  const approvalFor = (utc: string) => JSON.stringify({ schemaVersion: 2, baselineSha, catalogueSha256: catalogueDigest(),
+    approvedBy: 'operator', approvedUtc: utc, approvedProperties: [{ id: 'P-I1-unconditional-enters-dest',
+      definitionSha256: propertyDefinitionDigest(findProperty('P-I1-unconditional-enters-dest')!) }] });
+  const recorded = approvalFor('2026-12-19T20:00:00Z');
+  const cases = [
+    { name: 'changed', prior: true, file: approvalFor('2026-12-19T21:00:00Z') },
+    { name: 'omitted', prior: true, file: null },
+    { name: 'added', prior: false, file: recorded },
+  ] as const;
+  for (const c of cases) {
+    const f = fixture(t, `run-mission-property-approval-recovery-${c.name}`);
+    g.__arimaRunMissionBaseline = async () => {
+      await baseline(f.ledger, f.pins);
+      const s = new LedgerStore(f.ledger);
+      try { // what an interrupted earlier run of this mission recorded
+        const cur = s.getMission(f.pins.id)!;
+        const [kind, payload] = c.prior
+          ? ['mission.property-approval', { fileSha256: createHash('sha256').update(recorded).digest('hex'), origin: 'simulated' }]
+          : ['mission.task-attempt', { taskId: 't', operationId: 't', attempt: 1, epochId: 't~1', origin: 'simulated' }];
+        s.appendEvent(f.pins.id, cur.seq, kind, JSON.stringify(payload), { state: cur.state, checkpoint: cur.checkpoint });
+      } finally { s.close(); }
+      if (!c.prior) (await openMissionTaskJournal(f.ledger.replace(/\.sqlite$/u, '') + '.omega-journal.sqlite')).close();
+      return { missionId: f.pins.id, state: 'BASELINED' };
+    };
+    const path = join(f.dirs.operator, 'property-approval.json');
+    if (c.file !== null) writeFileSync(path, c.file, { mode: 0o600 });
+    await assert.rejects(runMissionCli([...f.args, '--explore-seed', '3', ...(c.file === null ? [] : ['--property-approval', path])]),
+      /Property approval differs from the mission's recorded approval/u, c.name);
+    assert.equal(events(f.ledger, f.pins.id).some(e => e.kind === 'm3.exploration-planned'), false, c.name);
   }
 });

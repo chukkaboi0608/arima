@@ -8,6 +8,9 @@ import { runBlackBoxInDocker } from '../local/production-m3-runner.js';
 import { runSimulatedBlackBoxExperiment } from '../m3/black-box-runner.js';
 import { explorationSource, type ExplorationSource, type RunPair } from '../m3/exploration-tasks.js';
 import { INSTANCE_PROPERTY_IDS } from '../m3/property-generator.js';
+import { loadPropertyApproval, type PropertyApproval } from '../m3/property-adjudication.js';
+import { approvedPropertyOracles } from '../m3/property-approval.js';
+import { catalogueDigest } from '../m3/property-oracle.js';
 import { baselineLifetimeOperation, type BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
 import { cleanupBaselineOwnership, validateBaselineOwnershipDescriptor } from '../adapters/baseline-ownership.js';
 import {
@@ -40,7 +43,7 @@ import { writeMorningVerdictBundle } from './report.js';
 
 const requiredFlags = ['--config', '--approval', '--ledger', '--mission-id', '--baseline-workspace', '--report-dir'] as const;
 const m2Flags = ['--role-root', '--omega', '--tirion', '--model-auth-root', '--scratch'] as const;
-const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed'] as const;
+const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed', '--property-approval'] as const;
 const allFlags: readonly string[] = [...requiredFlags, ...m2Flags, ...optionalFlags];
 const TERMINAL: ReadonlySet<MissionState> = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
 const READINESS_KEYS = ['scoutMcpVerified', 'providerAvailable', 'roleIsolationVerified', 'judgeGateVerified',
@@ -110,6 +113,7 @@ function parseArgs(args: readonly string[]) {
   if (m2Count !== 0 && m2Count !== m2Flags.length) invalidArgs();
   if (values.has('--hypotheses') && !values.has('--black-red-root')) invalidArgs();
   if (values.has('--red-rounds') && m2Count === 0) invalidArgs();
+  if (values.has('--property-approval') && !values.has('--explore-seed')) invalidArgs();
   return values;
 }
 
@@ -249,6 +253,25 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const requested = Number(values.get('--red-rounds') ?? '1');
     const budget = planMissionBudget(requested, config.requestLimit, redEnabled);
     const exploreSeed = values.has('--explore-seed') ? Number(values.get('--explore-seed')) : null;
+    const approvalPathForProperties = values.get('--property-approval');
+    let propertyApproval: PropertyApproval | null = null;
+    let propertyApprovalFileSha256: string | null = null;
+    let propertyOracles: readonly Invariant[] = [];
+    if (approvalPathForProperties !== undefined) {
+      // The operator root is the directory holding the mission approval, never the property file's own directory.
+      const loaded = loadPropertyApproval(approvalPathForProperties, dirname(approvalPath));
+      propertyApproval = loaded.approval;
+      propertyApprovalFileSha256 = loaded.fileSha256;
+      propertyOracles = approvedPropertyOracles(loaded.approval, loaded.fileSha256);
+      if (loaded.approval.baselineSha !== pinnedSha) throw new Error('Property approval is not pinned to the mission baseline.');
+    }
+    const priorPropertyApproval = [...eventsOfKinds(store, missionId, ['mission.property-approval'])];
+    if ((priorPropertyApproval.length > 0 && (propertyApprovalFileSha256 === null ||
+        (JSON.parse(priorPropertyApproval[0]!.payload ?? 'null') as { fileSha256?: unknown }).fileSha256 !== propertyApprovalFileSha256)) ||
+        (propertyApprovalFileSha256 !== null && priorPropertyApproval.length === 0 &&
+          eventsOfKinds(store, missionId, ['mission.task-attempt']).next().done !== true)) {
+      throw new Error('Property approval differs from the mission\'s recorded approval.');
+    }
     if (origin === 'live' && (redEnabled || tasks.length || exploreSeed !== null)) {
       const before = store.listUnresolved(missionId, '', 100);
       if (before.length) throw new Error('Mission has unresolved operations before discovery image staging.');
@@ -352,13 +375,25 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         return [await run(seeds[0], 0), await run(seeds[1], 1)] as const;
       };
       const planner = { propertyIds: INSTANCE_PROPERTY_IDS, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
-      exploration = explorationSource({ store, missionId, baselineSha: pinnedSha, origin, planner, runPair, approval: null,
-        oracles: invariants, evidenceMode: origin === 'live' ? 'production' : 'fixture' });
+      const missionImageIds = new Set<string>();
+      for (const event of eventsOfKinds(store, missionId, ['mission.discovery-image'])) {
+        const imageId = (JSON.parse(event.payload ?? 'null') as { imageId?: unknown } | null)?.imageId;
+        if (typeof imageId === 'string' && imageId.length > 0) missionImageIds.add(imageId);
+      }
+      exploration = explorationSource({ store, missionId, baselineSha: pinnedSha, origin, planner, runPair, approval: propertyApproval,
+        missionImageIds,
+        oracles: [...invariants, ...propertyOracles], evidenceMode: origin === 'live' ? 'production' : 'fixture' });
+      if (priorPropertyApproval.length === 0 && propertyApproval !== null) {
+        const current = store.getMission(missionId)!;
+        store.appendEvent(missionId, current.seq, 'mission.property-approval', JSON.stringify({ fileSha256: propertyApprovalFileSha256,
+          catalogueSha256: catalogueDigest(), approved: [...propertyApproval.approved.entries()], origin }),
+        { state: current.state, checkpoint: current.checkpoint });
+      }
       const m = store.getMission(missionId)!;
       if (priorExploration.length === 0) store.appendEvent(missionId, m.seq, 'mission.exploration-configured', JSON.stringify({ seed: exploreSeed,
         saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: INSTANCE_PROPERTY_IDS,
         plannerDigest: exploration.summary().plannerDigest, recovered: exploration.summary().recovered,
-        approval: 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
+        approval: propertyApprovalFileSha256 ?? 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
     }
     const source = exploration;
     const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
