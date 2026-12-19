@@ -7,7 +7,7 @@ import { M2RoleAuthUnavailable, type RedRoleInput, type RedRoleReply } from '../
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { m2StageJournal, type RunStage } from '../m2/stage-journal.js';
 import { IndependentSubmissionStore } from './adjudication.js';
-import { ExplorationCoverage, featureCatalogue, MIN_INTERACTION_FEATURES } from './interaction.js';
+import { type CoverageOrigin, ExplorationCoverage, featureCatalogue, MIN_INTERACTION_FEATURES } from './interaction.js';
 import {
   CALLBACK_BEHAVIORS, GUARD_NAMES, MAX_EXPERIMENT_OPS, validateHypothesis, type Hypothesis, type Invariant,
 } from './contracts.js';
@@ -73,6 +73,8 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 export interface RejectedReasons { readonly invalid: number; readonly trivial: number; readonly duplicate: number }
+/** An independently proposed repeat of an experiment another source already proposed: recorded, not re-run. */
+export interface RedCorroboration { readonly hypothesisId: string; readonly signature: string; readonly corroborates: CoverageOrigin }
 
 /** Convert the flat provider shape into the M3 contract. Every entry is fully validated; invalid
  * entries are dropped and counted, never repaired. A valid entry that combines fewer than
@@ -88,6 +90,7 @@ export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submi
   const accepted: Hypothesis[] = [];
   const novelty: Hypothesis['novelty'][] = [];
   const reasons = { invalid: 0, trivial: 0, duplicate: 0 };
+  const corroborations: RedCorroboration[] = [];
   parsed.hypotheses.forEach((raw, index) => {
     let candidate: Hypothesis;
     try {
@@ -116,9 +119,13 @@ export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submi
       reasons.invalid++;
       return;
     }
-    const verdict = coverage.assess(candidate);
+    const verdict = coverage.assess(candidate, role);
     if (!verdict.accepted) {
-      reasons[verdict.reason === 'trivial-restatement' ? 'trivial' : 'duplicate']++;
+      if (verdict.reason === 'corroboration') {
+        corroborations.push(Object.freeze({ hypothesisId: candidate.id, signature: verdict.signature, corroborates: verdict.corroborates }));
+      } else {
+        reasons[verdict.reason === 'trivial-restatement' ? 'trivial' : 'duplicate']++;
+      }
       return;
     }
     try {
@@ -127,12 +134,12 @@ export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submi
       reasons.invalid++;
       return;
     }
-    coverage.record(candidate);
+    coverage.record(candidate, { source: role, hypothesisId: candidate.id });
     novelty.push(Math.min(3, verdict.newPairs) as Hypothesis['novelty']);
   });
   const rejectedReasons: RejectedReasons = Object.freeze(reasons);
   return Object.freeze({ accepted: Object.freeze(accepted), rejected: reasons.invalid + reasons.trivial + reasons.duplicate,
-    rejectedReasons, novelty: Object.freeze(novelty) });
+    rejectedReasons, novelty: Object.freeze(novelty), corroborations: Object.freeze(corroborations) });
 }
 
 /** Deterministic Black Red discovery task for a validated hypothesis. Discovery always
@@ -250,10 +257,16 @@ export function redRoleTask(role: RedRole, options: Readonly<{
       try { result = normalizeRedHypotheses(role, reply, submissions, coverage); }
       catch {
         result = Object.freeze({ accepted: Object.freeze([]), rejected: 1,
-          rejectedReasons: Object.freeze({ invalid: 1, trivial: 0, duplicate: 0 }), novelty: Object.freeze([]) });
+          rejectedReasons: Object.freeze({ invalid: 1, trivial: 0, duplicate: 0 }), novelty: Object.freeze([]),
+          corroborations: Object.freeze([]) });
       }
       append(store, pins.id, RED_SUBMISSION_EVENT, { role, round, sessionId: reply.session, receiptSha256: reply.evidenceSha256,
-        accepted: result.accepted, rejected: result.rejected, rejectedReasons: result.rejectedReasons, origin, utcMs: Date.now() });
+        accepted: result.accepted, rejected: result.rejected, rejectedReasons: result.rejectedReasons,
+        corroborated: result.corroborations.length, origin, utcMs: Date.now() });
+      for (const item of result.corroborations) {
+        append(store, pins.id, 'm3.corroboration', { role, round, sessionId: reply.session, hypothesisId: item.hypothesisId,
+          signature: item.signature, corroborates: item.corroborates, origin });
+      }
       return { status: 'completed',
         followUp: result.accepted.map((h, i) => discoveryTask(h, invariants, `${role} hypothesis`, result.novelty[i])) };
     } };

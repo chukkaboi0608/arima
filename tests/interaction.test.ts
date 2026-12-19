@@ -71,6 +71,16 @@ test('structural duplicates are rejected even when states, triggers and models a
   coverage.record(interaction('S', 'go', 'm1'));
   const renamed = coverage.assess(interaction('Q', 'run', 'x9'));
   assert.deepEqual(renamed.accepted ? null : renamed.reason, 'duplicate-experiment');
+  // Attributed records: a different source corroborates, the same source duplicates, unattributed stays a duplicate.
+  const attributed = new ExplorationCoverage();
+  attributed.record(interaction('S', 'go', 'm1'), { source: 'operator', hypothesisId: 'op-1' });
+  const fromRed = attributed.assess(interaction('Q', 'run', 'x9'), 'black-red');
+  assert.deepEqual(fromRed.accepted ? null : [fromRed.reason, fromRed.reason === 'corroboration' ? fromRed.corroborates : null],
+    ['corroboration', { source: 'operator', hypothesisId: 'op-1' }]);
+  const fromOperator = attributed.assess(interaction('Q', 'run', 'x9'), 'operator');
+  assert.equal(fromOperator.accepted ? null : fromOperator.reason, 'duplicate-experiment');
+  assert.equal((() => { const v = coverage.assess(interaction('Q', 'run', 'x9'), 'black-red'); return v.accepted ? null : v.reason; })(),
+    'duplicate-experiment');
   assert.equal(experimentSignature(interaction('S', 'go', 'm1').experimentSpec, interaction('S', 'go', 'm1').failurePredicate),
     experimentSignature(interaction('Q', 'run', 'x9').experimentSpec, interaction('Q', 'run', 'x9').failurePredicate));
   // A different predicate on the same structure is a different experiment, but covers no new pair.

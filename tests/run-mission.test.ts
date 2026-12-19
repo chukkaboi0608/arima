@@ -299,8 +299,8 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
     queued: false, modelIds: ['m1', 'm2'], transitions: [{ trigger: 'start', source: 'idle', dest: 'active', guard: 'allow', callback: 'none' }],
     operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'trigger', model: 'm2', trigger: 'start', enqueueTrigger: '' }],
     failurePredicate: { opIndex: 0, field: 'state', expectedValue: 'active' } };
-  // Black Red repeats White Red's experiment and adds one of its own: whichever role runs second has
-  // its repeat discarded as an explored structure, so two distinct experiments run.
+  // Black Red repeats White Red's experiment and adds one of its own. Whichever role runs second does not
+  // re-run the repeat: it is recorded as an independent corroboration, so two distinct experiments run.
   const queuedPair = { ...flat, queued: true, modelIds: ['m1'],
     operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'get_state', model: 'm1', trigger: '', enqueueTrigger: '' },
       { op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }] };
@@ -349,8 +349,13 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   const all = events(f.ledger, f.pins.id);
   const submitted = all.filter(e => e.kind === 'm3.hypotheses-submitted').map(e => JSON.parse(e.payload!));
   const counts = submitted.map(x => x.accepted.length + x.rejectedReasons.duplicate * 10 + x.rejectedReasons.trivial * 100);
-  // Round 1: two accepted, one repeat. Black Red's round 2 only repeats explored structures (two).
-  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 30);
+  // Round 1: Black Red's two accepted; White Red's repeat of Black Red's structure is a corroboration, not a
+  // duplicate. Black Red's round 2 only repeats its own explored structures (two duplicates).
+  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 20);
+  assert.deepEqual(submitted.map(x => x.corroborated), [0, 1, 0]);
+  const corroborations = all.filter(e => e.kind === 'm3.corroboration').map(e => JSON.parse(e.payload!));
+  assert.deepEqual(corroborations.map(c => [c.role, c.round, c.corroborates.source]), [['white-red', 1, 'black-red']]);
+  assert.ok(submitted[0].accepted.some((h: { id: string }) => h.id === corroborations[0].corroborates.hypothesisId));
   assert.deepEqual(submitted.map(x => [x.round, x.role]), [[1, 'black-red'], [1, 'white-red'], [2, 'black-red']]);
   assert.deepEqual(all.filter(e => e.kind === 'm3.red-round-stopped').map(e => JSON.parse(e.payload!)),
     [{ role: 'white-red', round: 2, reason: 'previous-round-saturated', origin: 'simulated' }]);

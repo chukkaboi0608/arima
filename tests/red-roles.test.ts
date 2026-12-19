@@ -74,8 +74,14 @@ test('Red replies are converted, fully validated and counted; leaks and malforme
   const first = normalizeRedHypotheses('white-red', reply('sess_dddddddddddddddd', [single, flat()]), submissions, coverage);
   assert.deepEqual([first.accepted.length, first.rejectedReasons], [1, { invalid: 0, trivial: 1, duplicate: 0 }]);
   assert.deepEqual(first.novelty, [1]);
+  // Black Red independently proposing White Red's structure corroborates it: recorded, linked, not re-run.
   const repeat = normalizeRedHypotheses('black-red', reply('sess_eeeeeeeeeeeeeeee', [flat({ rationale: 'other words' })]), submissions, coverage);
-  assert.deepEqual([repeat.accepted.length, repeat.rejectedReasons], [0, { invalid: 0, trivial: 0, duplicate: 1 }]);
+  assert.deepEqual([repeat.accepted.length, repeat.rejectedReasons], [0, { invalid: 0, trivial: 0, duplicate: 0 }]);
+  assert.equal(repeat.corroborations.length, 1);
+  assert.deepEqual(repeat.corroborations[0]?.corroborates, { source: 'white-red', hypothesisId: first.accepted[0]?.id });
+  // The same role repeating its own structure is a plain duplicate.
+  const again = normalizeRedHypotheses('white-red', reply('sess_ffffffffffffffff', [flat({ rationale: 'third words' })]), submissions, coverage);
+  assert.deepEqual([again.rejectedReasons.duplicate, again.corroborations.length], [1, 0]);
   assert.throws(() => normalizeRedHypotheses('white-red', { ...reply('sess_c', []), text: '{"hypotheses":[],"x":1}' }, submissions));
 });
 

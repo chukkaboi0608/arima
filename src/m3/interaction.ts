@@ -105,32 +105,47 @@ export function experimentSignature(spec: ExperimentSpec, predicate: Hypothesis[
     [predicate.opIndex, predicate.field, expected]])).digest('hex');
 }
 
+/** Who proposed an explored experiment: a Red role or the operator's guided-investigation file. */
+export type CoverageSource = 'white-red' | 'black-red' | 'operator';
+export interface CoverageOrigin { readonly source: CoverageSource; readonly hypothesisId: string }
+
 export type CoverageVerdict =
   | { readonly accepted: true; readonly features: readonly InteractionFeature[]; readonly newPairs: number; readonly signature: string }
   | { readonly accepted: false; readonly reason: 'trivial-restatement' | 'duplicate-experiment';
-    readonly features: readonly InteractionFeature[] };
+    readonly features: readonly InteractionFeature[] }
+  | { readonly accepted: false; readonly reason: 'corroboration'; readonly features: readonly InteractionFeature[];
+    readonly signature: string; readonly corroborates: CoverageOrigin };
 
 const pairsOf = (features: readonly InteractionFeature[]) =>
   features.flatMap((a, i) => features.slice(i + 1).map(b => `${a}+${b}`));
 
 /** Mission-wide exploration coverage: structural signatures already run and feature pairs already covered. */
 export class ExplorationCoverage {
-  readonly #signatures = new Set<string>();
+  /** Explored structural signatures, with the first source that proposed each (null when not attributed). */
+  readonly #signatures = new Map<string, CoverageOrigin | null>();
   readonly #pairs = new Set<string>();
   readonly #features = new Map<InteractionFeature, number>();
 
-  assess(hypothesis: Pick<Hypothesis, 'experimentSpec' | 'failurePredicate'>): CoverageVerdict {
+  /** A structural repeat is never run again. A repeat proposed independently by a different source is a corroboration
+   * of the first proposal (recorded, not executed); a repeat from the same source is a duplicate. */
+  assess(hypothesis: Pick<Hypothesis, 'experimentSpec' | 'failurePredicate'>, source?: CoverageSource): CoverageVerdict {
     const features = experimentFeatures(hypothesis.experimentSpec);
     if (features.length < MIN_INTERACTION_FEATURES) return { accepted: false, reason: 'trivial-restatement', features };
     const signature = experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate);
-    if (this.#signatures.has(signature)) return { accepted: false, reason: 'duplicate-experiment', features };
+    if (this.#signatures.has(signature)) {
+      const first = this.#signatures.get(signature) ?? null;
+      return first !== null && source !== undefined && first.source !== source
+        ? { accepted: false, reason: 'corroboration', features, signature, corroborates: first }
+        : { accepted: false, reason: 'duplicate-experiment', features };
+    }
     return { accepted: true, features, signature, newPairs: pairsOf(features).filter(pair => !this.#pairs.has(pair)).length };
   }
 
   /** Record an experiment that will run, whatever its source (Red role, operator guided or hydrated). */
-  record(hypothesis: Pick<Hypothesis, 'experimentSpec' | 'failurePredicate'>): void {
+  record(hypothesis: Pick<Hypothesis, 'experimentSpec' | 'failurePredicate'>, origin: CoverageOrigin | null = null): void {
     const features = experimentFeatures(hypothesis.experimentSpec);
-    this.#signatures.add(experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate));
+    const signature = experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate);
+    if (!this.#signatures.has(signature)) this.#signatures.set(signature, origin === null ? null : Object.freeze({ ...origin }));
     for (const pair of pairsOf(features)) this.#pairs.add(pair);
     for (const feature of features) this.#features.set(feature, (this.#features.get(feature) ?? 0) + 1);
   }

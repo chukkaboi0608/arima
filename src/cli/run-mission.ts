@@ -198,7 +198,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const coverage = new ExplorationCoverage();
     // Accepted Red submissions from an earlier run are rebuilt from the ledger, never regenerated.
     for (const hypothesis of hydrateRedSubmissions(store, missionId, submissions)) {
-      coverage.record(hypothesis);
+      coverage.record(hypothesis, { source: hypothesis.role, hypothesisId: hypothesis.id });
       tasks.push(discoveryTask(hypothesis, invariants, `${hypothesis.role} hypothesis`));
     }
     if (guided) {
@@ -208,7 +208,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       { state: m.state, checkpoint: m.checkpoint });
       for (const hypothesis of guided.hypotheses) {
         submissions.submit(hypothesis);
-        coverage.record(hypothesis);
+        coverage.record(hypothesis, { source: 'operator', hypothesisId: hypothesis.id });
         tasks.push(discoveryTask(hypothesis, guided.invariants, 'operator-guided hypothesis'));
       }
     }
