@@ -47,6 +47,24 @@ export function verdict(decision: Verdict['decision'], simulated: boolean, reaso
     reason: decision === 'verified' && simulated ? 'simulated-evidence' : reason, headSha });
 }
 
+/** The judge's own precedence restricted to rule evidence: a decision when the candidate's
+ * deterministic rule check already rejects or cannot prove remediation, else undefined. */
+export function candidateRuleVerdict(baselineRule: readonly CheckedRun[], candidateRule: readonly CheckedRun[],
+  headSha: string, origin: Origin): Verdict | undefined {
+  if (candidateRule.every(run => run.status === 'pass')) return undefined;
+  const runs = [...baselineRule, ...candidateRule];
+  const simulated = origin === 'simulated' || runs.some(run => run.origin === 'simulated');
+  const decide = (d: Verdict['decision'], reason: string) => verdict(d, simulated, reason, headSha);
+  if (runs.some(run => run.status === 'infra-error' || run.environment !== runs[0].environment) ||
+      candidateRule.some(run => run.revision !== headSha)) return decide('blocked', 'invalid-execution-evidence');
+  if (runs.some(run => run.testHash !== runs[0].testHash || run.suite !== runs[0].suite || run.tests !== 1 || run.skips !== 0)) {
+    return decide('blocked', 'invalid-rule-oracle');
+  }
+  if (baselineRule.some(run => run.status !== 'assertion-failure')) return decide('blocked', 'baseline-not-reproduced');
+  if (candidateRule.some(run => run.status === 'oracle-unproven')) return decide('blocked', 'static-oracle-unproven');
+  return decide('rejected', 'rule-not-remediated');
+}
+
 export function judge(local: LocalChecks, gate?: GateCheck): Verdict {
   const runs = [...local.baselineRule, ...local.candidateRule, local.baselineRegression, local.candidateRegression];
   const simulated = [local.origin, local.challenge.origin, gate?.origin, ...runs.map(r => r.origin)].includes('simulated');

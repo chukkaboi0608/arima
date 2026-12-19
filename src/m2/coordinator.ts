@@ -7,7 +7,7 @@ import { acquireBaselineBrokerLease, intentDescriptorSha256, LedgerStore, type M
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { buildCandidate, freezeFiles, integrityFailure, manifest } from './candidate.js';
 import { digest, exact, hash, hex, identifier, invalid, investigation, isOrigin, matches, scout, sha, type Finding } from './contracts.js';
-import { checkedChallenge, checkedRun, judge, verdict, type ChallengeInput, type LocalChecks, type RunKind, type Verdict } from './judge.js';
+import { candidateRuleVerdict, checkedChallenge, checkedRun, judge, verdict, type ChallengeInput, type LocalChecks, type RunKind, type Verdict } from './judge.js';
 import { fdPath, withDirectory } from '../local/files.js';
 import { M2RoleAuthUnavailable, productionM2Models, type M2ModelInstallation } from '../local/production-m2-models.js';
 import { runM2Model, type ModelReply } from './model-budget.js';
@@ -139,6 +139,15 @@ export async function coordinateM2UnderLease(store: LedgerStore, input: M2Plan, 
       (input.requiredRule === undefined || f.rule === input.requiredRule));
     if (!finding) return finish(verdict('blocked', simulated, 'no-in-scope-issue'));
     const cached = saved('local');
+    const cachedRule = saved('candidate-rule');
+    if (!cached && cachedRule) {
+      // A rule-decided candidate is final: rebuild the same verdict from persisted evidence, never re-run.
+      const prior = JSON.parse(cachedRule) as { headSha: string; candidateRule: LocalChecks['candidateRule'] };
+      const base = JSON.parse(saved('baseline-checks') ?? invalid()) as { baselineRule: LocalChecks['baselineRule'] };
+      const ruled = candidateRuleVerdict(base.baselineRule, prior.candidateRule, prior.headSha, ports.origin) ?? invalid();
+      headSha = prior.headSha;
+      return finish(ruled);
+    }
     let local: LocalChecks;
     if (cached) local = JSON.parse(cached) as LocalChecks; // Commander-owned SQLite, originally validated before append.
     else {
@@ -261,6 +270,13 @@ async function prepareCandidate(plan: M2Plan, ports: M2Ports, ctx: {
   const headSha = seal.headSha;
   store.recordResult(missionId, sequence(), id, headSha);
   const candidateRule = [await run('rule', headSha, snapshot), await run('rule', headSha, snapshot)] as const;
+  // A candidate the deterministic rule oracle already rejects or cannot prove (for example one that
+  // does not parse) is decided here; it needs no regression image and no challenge request.
+  const ruleVerdict = candidateRuleVerdict(baselineRule, candidateRule, headSha, ports.origin);
+  if (ruleVerdict) {
+    save('candidate-rule', { headSha, candidateRule });
+    return ruleVerdict;
+  }
   const candidateRegression = await run('regression', headSha, snapshot);
   const local = { headSha, origin: ports.origin, integrity: candidate.integrity, scope: candidate.scope,
     baselineRule, candidateRule, baselineRegression, candidateRegression,

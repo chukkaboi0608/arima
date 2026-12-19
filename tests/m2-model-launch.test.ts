@@ -112,6 +112,12 @@ if (resume || direct) {
   assert.equal(value('--output-schema-retries'), '0');
   assert.equal(value('--output-schema'), '@' + join(scope, 'schema.json'));
   const schema = JSON.parse(fs.readFileSync(value('--output-schema').slice(1), 'utf8'));
+  // Mirror Tirion 0.4.0, which refuses any other JSON Schema keyword before dispatch.
+  const allowed = ['type','properties','required','additionalProperties','items','enum','anyOf'];
+  const walk = node => { if (Array.isArray(node)) return node.forEach(walk); if (!node || typeof node !== 'object') return;
+    for (const [k, v] of Object.entries(node)) { if (!allowed.includes(k)) { process.stderr.write('unsupported JSON Schema keyword ' + k); process.exit(2); }
+      if (k === 'properties') Object.values(v).forEach(walk); else if (k === 'items' || k === 'anyOf') walk(v); } };
+  walk(schema);
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required.sort(), Object.keys(payload).sort());
 }
@@ -315,4 +321,17 @@ test('White Red and Black Red run as separate tool-denied sessions with strict s
   assert.deepEqual(JSON.parse(black.text), { hypotheses: [] });
   assert.notEqual(white.session, black.session);
   assert.deepEqual(stages.map(x => x.stage), ['initial', 'resume', 'initial', 'resume']);
+});
+
+test('model output schemas use only keywords Tirion accepts; others are refused before any reservation', async t => {
+  const { assertTirionOutputSchema, redRoleOutputSchema } = await import('../src/local/production-m2-models.js');
+  assert.doesNotThrow(() => assertTirionOutputSchema(redRoleOutputSchema()));
+  for (const bad of [{ type: 'array', maxItems: 3, items: { type: 'string' } }, { type: 'integer', minimum: 0 },
+    { type: 'object', properties: { a: { type: 'integer', maximum: 3 } } }]) assert.throws(() => assertTirionOutputSchema(bad));
+  const { models } = fixture(t);
+  let dispatched = 0;
+  const run: RunStage = async (_stage, dispatch) => { dispatched++; return dispatch(); };
+  const base = { baselineSha: 'a'.repeat(40), runnerInterface: 'runner', approvedInvariants: [] };
+  await models.whiteRed({ ...base, sourceOutline: 'class Machine:', testNames: [] }, run, signal);
+  assert.equal(dispatched, 2);
 });

@@ -124,9 +124,14 @@ for (const [candidateRule, decision, reason] of [
     assert.equal(f.challenges(), 0);
     const store = new LedgerStore(f.ledger);
     try {
-      const local = JSON.parse(store.listEvents(f.pins.id).find(event => event.kind === 'm2.local')!.payload!);
-      assert.equal(local.candidateRegression.status, 'pass');
-      assert.deepEqual(local.challenge, { origin, status: 'not-run', reason: 'local-verification-incomplete' });
+      // The rule oracle decides first: no candidate regression image and no challenge request are spent.
+      const events = store.listEvents(f.pins.id);
+      assert.equal(events.filter(event => event.kind === 'm2.local').length, 0);
+      const ruled = events.filter(event => event.kind === 'm2.candidate-rule');
+      assert.equal(ruled.length, 1);
+      const evidence = JSON.parse(ruled[0].payload!);
+      assert.equal(evidence.headSha, headSha);
+      assert.deepEqual(evidence.candidateRule.map((run: { status: string }) => run.status), [candidateRule, candidateRule]);
     } finally { store.close(); }
   });
 }

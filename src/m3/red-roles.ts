@@ -180,6 +180,8 @@ export function redRoleTask(role: RedRole, options: Readonly<{
           return { status: 'completed' };
         }
         const reason = error instanceof ProviderAttemptBudgetExceeded ? 'provider-attempt-budget-exceeded' : 'red-role-dispatch-failed';
+        // Error class only: messages may carry untrusted provider or target text.
+        append(store, pins.id, 'm3.red-dispatch-failed', { role, reason, errorClass: error instanceof Error ? error.name : 'unknown', origin });
         return { status: 'uncertain', reason };
       }
       let result: ReturnType<typeof normalizeRedHypotheses>;
