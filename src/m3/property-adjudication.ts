@@ -101,6 +101,35 @@ export function evaluateDerivedChecks(checks: readonly InstanceCheck[], opIndex:
 }
 
 export type EvidenceMode = 'production' | 'fixture';
+export const LIVE_RUNNER_VERSION = 'docker-p0-v1';
+export const SIMULATED_RUNNER_VERSION = 'simulated-p0-1';
+
+/** The one evidence check for a pair of run receipts of one experiment. It proves:
+ * - both runs target the expected SHA;
+ * - production evidence is never simulated;
+ * - both runs share one origin, runner version and image;
+ * - each receipt's identity is derived from exactly this experiment (and, when given, the requested image and seeds);
+ * - the two runs are independent;
+ * - neither run is an infrastructure failure.
+ * The result is null when the pair is evidence, otherwise the kind of problem and its observed label. */
+export function runPairEvidenceProblem(runs: readonly [ExperimentResult, ExperimentResult], expected: Readonly<{
+  targetSha: string; spec: ExperimentSpec; evidenceMode: EvidenceMode; seeds?: readonly [number, number]; imageId?: string;
+}>): { readonly kind: 'target' | 'receipt' | 'status'; readonly observed: string } | null {
+  const [run1, run2] = runs;
+  if (run1.targetSha !== expected.targetSha || run2.targetSha !== expected.targetSha) return { kind: 'target', observed: 'target-sha-mismatch' };
+  const invalid = (reason: string) => ({ kind: 'receipt' as const, observed: `invalid-evidence=${reason}` });
+  if (expected.evidenceMode === 'production' && (run1.origin === 'simulated' || run2.origin === 'simulated')) return invalid('simulated-run');
+  if (run1.origin !== run2.origin || run1.runnerVersion !== run2.runnerVersion || run1.imageDigest !== run2.imageDigest) return invalid('mixed-runs');
+  if (run1.runnerVersion !== (run1.origin === 'live' ? LIVE_RUNNER_VERSION : SIMULATED_RUNNER_VERSION)) return invalid('runner-version');
+  if (runs.some((run, i) => run.id !== expectedRunId(run, expected.targetSha, expected.spec, i as 0 | 1) ||
+      !run.artifactIds.includes(`exp:${run.id}`))) return invalid('receipt-mismatch');
+  if (run1.id === run2.id || run1.seed === run2.seed) return invalid('non-independent-runs');
+  if (expected.seeds && (run1.seed !== expected.seeds[0] || run2.seed !== expected.seeds[1])) return invalid('seed-mismatch');
+  if (expected.imageId !== undefined && run1.origin === 'live' && run1.imageDigest !== expected.imageId) return invalid('image-mismatch');
+  const failed = ['infra_error', 'timeout', 'rejected'];
+  if (failed.includes(run1.status) || failed.includes(run2.status)) return { kind: 'status', observed: `run-status=${run1.status},${run2.status}` };
+  return null;
+}
 export interface PropertyAdjudicationInput {
   readonly instance: PropertyInstance; readonly component: string; readonly oracle: Invariant | undefined;
   readonly approval: PropertyApproval | null; readonly baselineSha: string; readonly evidenceMode: EvidenceMode;
@@ -128,14 +157,12 @@ export function adjudicatePropertyInstance(input: PropertyAdjudicationInput): Fi
   }
   if (derived === null) return ambiguity('preconditions-not-met', 'Experiment does not satisfy the approved property preconditions.');
   if (!oracle || oracle.id !== instance.oracleInvariantId || !isAuthoritativeOracle(oracle, baselineSha)) return ambiguity(`oracle-status=${oracle?.status ?? 'missing'}`, 'Oracle invariant is missing or not authoritative for the pinned baseline.');
-  if (run1.targetSha !== baselineSha || run2.targetSha !== baselineSha) return rejected('target-sha-mismatch', 'Experiment run SHA does not match pinned baseline SHA.');
-  const invalid = (observed: string) => makeFinding('rejected', observed, 0, 'LOW', 'Execution receipts do not prove two independent runs of this exact experiment; they are not evidence.');
-  if (evidenceMode === 'production' && (run1.origin === 'simulated' || run2.origin === 'simulated')) return invalid('invalid-evidence=simulated-run');
-  if (run1.origin !== run2.origin || run1.runnerVersion !== run2.runnerVersion || run1.imageDigest !== run2.imageDigest) return invalid('invalid-evidence=mixed-runs');
-  if (run1.runnerVersion !== (run1.origin === 'live' ? 'docker-p0-v1' : 'simulated-p0-1')) return invalid('invalid-evidence=runner-version');
-  if (runs.some((run, i) => run.id !== expectedRunId(run, baselineSha, instance.spec, i as 0 | 1) || !run.artifactIds.includes(`exp:${run.id}`))) return invalid('invalid-evidence=receipt-mismatch');
-  if (run1.id === run2.id || run1.seed === run2.seed) return invalid('invalid-evidence=non-independent-runs');
-  if (['infra_error', 'timeout', 'rejected'].includes(run1.status) || ['infra_error', 'timeout', 'rejected'].includes(run2.status)) return rejected(`run-status=${run1.status},${run2.status}`, 'Infrastructure errors, timeouts, and rejected specs never establish a behavioral defect.');
+  const problem = runPairEvidenceProblem(runs, { targetSha: baselineSha, spec: instance.spec, evidenceMode });
+  if (problem?.kind === 'target') return rejected(problem.observed, 'Experiment run SHA does not match pinned baseline SHA.');
+  if (problem?.kind === 'receipt') return makeFinding('rejected', problem.observed, 0, 'LOW',
+    'Execution receipts do not prove two independent runs of this exact experiment; they are not evidence.');
+  if (problem?.kind === 'status') return rejected(problem.observed,
+    'Infrastructure errors, timeouts, and rejected specs never establish a behavioral defect.');
   const operation = instance.spec.operations[instance.opIndex] as { model: string };
   const eval1 = evaluateDerivedChecks(derived, instance.opIndex, operation.model, run1);
   const eval2 = evaluateDerivedChecks(derived, instance.opIndex, operation.model, run2);

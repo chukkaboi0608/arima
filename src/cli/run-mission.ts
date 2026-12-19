@@ -409,7 +409,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const source = exploration;
     const confirmed = (): readonly ConfirmedFinding[] => source?.authoritativeFindings() ?? [];
     const repairs = source ? repairSource({ store, missionId, approval: propertyApproval, oracles: propertyOracles, confirmed,
-      context: behavioralRepairContext }) : null;
+      evidenceMode: origin === 'live' ? 'production' : 'fixture', context: behavioralRepairContext }) : null;
     const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
       origin, tasks, taskJournal, signal: signal ?? new AbortController().signal,
       // Strict stage order: exploration until saturation, then behavioural repair of confirmed findings, then M2 (once).

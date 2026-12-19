@@ -62,15 +62,17 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
     if (payload === null || typeof key !== 'string' || !/^[0-9a-f]{64}$/u.test(key) || adjudicated.has(key)) {
       throw new Error('Invalid persisted exploration adjudication.');
     }
-    // Every adjudication that could carry authority is re-derived: an authoritative outcome, and ANY outcome of an approved
-    // property (a forged "rejected" or "ambiguity" could otherwise hide a real violation). Unapproved, non-authoritative
-    // adjudications are measurement only.
-    const approvedProperty = typeof payload.propertyId === 'string' && options.approval?.approved.has(payload.propertyId) === true;
+    // Every persisted key must name an instance this mission planned; its property (and therefore its approval status) comes
+    // from the planned inventory, never from the payload. Every adjudication that could carry authority is re-derived: an
+    // authoritative outcome, and ANY outcome of an approved property (a forged "rejected" or "ambiguity", even one that also
+    // rewrites the property ID, could otherwise hide a violation). Unapproved, non-authoritative adjudications are measurement.
+    const planned = replayed.find(item => item.semanticKey === key);
+    if (!planned || payload.propertyId !== planned.propertyId) throw new Error('Invalid persisted exploration adjudication.');
+    const approvedProperty = options.approval?.approved.has(planned.propertyId) === true;
     if (payload.classification === 'verified' || payload.classification === 'suspected' || approvedProperty) {
-      const instance = replayed.find(item => item.semanticKey === key);
       const runs = payload.runs;
       const finding = payload.finding;
-      if (!instance || !Array.isArray(runs) || runs.length !== 2 || !finding || typeof finding !== 'object' || Array.isArray(finding)) {
+      if (!Array.isArray(runs) || runs.length !== 2 || !finding || typeof finding !== 'object' || Array.isArray(finding)) {
         throw new Error('Invalid persisted exploration adjudication.');
       }
       try {
@@ -81,14 +83,18 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
             throw new Error('invalid');
           }
         }
-        const recomputed = adjudicatePropertyInstance({ instance: instance.instance, component: options.component ?? 'transitions.core',
-          oracle: options.oracles.find(o => o.id === instance.instance.oracleInvariantId), approval: options.approval,
-          baselineSha: options.baselineSha, evidenceMode: options.evidenceMode, runs: runs as unknown as readonly [ExperimentResult, ExperimentResult] });
+        const recomputed = adjudicatePropertyInstance({ instance: planned.instance, component: options.component ?? 'transitions.core',
+          oracle: options.oracles.find(o => o.id === planned.instance.oracleInvariantId), approval: options.approval,
+          baselineSha: options.baselineSha, evidenceMode: options.evidenceMode,
+          runs: runs as unknown as readonly [ExperimentResult, ExperimentResult] });
         if (canonicalJson(recomputed) !== canonicalJson(finding) || payload.classification !== (finding as Finding).classification ||
-            instance.propertyId !== payload.propertyId) {
+            payload.findingId !== recomputed.id) {
           throw new Error('invalid');
         }
-        if (recomputed.classification === 'verified' || recomputed.classification === 'suspected') authoritative.push(Object.freeze({ propertyId: instance.propertyId, semanticKey: key, finding: recomputed, instance: instance.instance }));
+        if (recomputed.classification === 'verified' || recomputed.classification === 'suspected') {
+          authoritative.push(Object.freeze({ propertyId: planned.propertyId, semanticKey: key, finding: recomputed,
+            instance: planned.instance }));
+        }
       } catch { throw new Error('Invalid persisted exploration adjudication.'); }
     }
     adjudicated.add(key);

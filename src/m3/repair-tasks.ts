@@ -1,7 +1,7 @@
 import { eventsOfKinds, type LedgerStore } from '../ledger/store.js';
 import type { ScheduledMissionTask } from '../adapters/omega.js';
 import type { Finding, Invariant } from './contracts.js';
-import type { PropertyApproval } from './property-adjudication.js';
+import type { EvidenceMode, PropertyApproval } from './property-adjudication.js';
 import type { PropertyInstance } from './property-generator.js';
 import {
   LOCAL_PASS_REASON, MAX_REPAIR_ATTEMPTS, REPAIR_PLANNED_EVENT, REPAIR_VERDICT_EVENT, repairBehavioralFinding,
@@ -15,13 +15,15 @@ export interface ConfirmedFinding {
   readonly finding: Finding;
   readonly instance: PropertyInstance;
 }
-export type RepairContext = Omit<BehavioralRepairInput, 'store' | 'missionId' | 'finding' | 'instance' | 'oracle'> &
+export type RepairContext = Omit<BehavioralRepairInput, 'store' | 'missionId' | 'finding' | 'instance' | 'oracle' | 'evidenceMode'> &
   { readonly ports: BehavioralRepairPorts };
 export interface RepairSourceOptions {
   readonly store: LedgerStore;
   readonly missionId: string;
   readonly approval: PropertyApproval | null;
   readonly oracles: readonly Invariant[];
+  /** The mission's evidence mode, exactly as exploration used it: never chosen by the repair context. */
+  readonly evidenceMode: EvidenceMode;
   readonly confirmed: () => readonly ConfirmedFinding[];
   readonly context: (signal: AbortSignal) => Promise<RepairContext | null>;
 }
@@ -72,8 +74,11 @@ export function repairSource(options: RepairSourceOptions): { refill(limit: numb
           if (!context) { append(finding.id, 'behavioural-blue-not-authorized'); return { status: 'completed' }; }
           const oracle = options.oracles.find(candidate => candidate.id === instance.oracleInvariantId);
           if (!oracle) { append(finding.id, 'oracle-missing'); return { status: 'completed' }; }
-          await repairBehavioralFinding({ ...context, store: options.store, missionId: options.missionId, finding, instance, oracle },
-            context.ports, activeSignal);
+          const result = await repairBehavioralFinding({ ...context, store: options.store, missionId: options.missionId, finding,
+            instance, oracle, evidenceMode: options.evidenceMode }, context.ports, activeSignal);
+          // Refused before any plan (not repairable, unclean baseline suite, insufficient verification): a terminal deferral,
+          // so the finding is not re-offered on every restart.
+          if (result.attempt === 0) append(finding.id, result.reason);
           return { status: 'completed' };
         };
         tasks.push({ id: `repair-${finding.id}`, operationId: `repair-${finding.id}`, kind: 'repair', role: 'blue',

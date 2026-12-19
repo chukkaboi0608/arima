@@ -127,7 +127,12 @@ test('every persisted adjudication of an approved property is re-derived, so a f
     for (const forged of [
       { ...genuine, classification: 'rejected', finding: { ...(genuine.finding as Record<string, unknown>), classification: 'rejected' } },
       { ...genuine, classification: 'ambiguity', finding: { ...(genuine.finding as Record<string, unknown>), classification: 'ambiguity' } },
-    ]) {
+      // Simultaneous property-ID and classification downgrade: the payload claims an unapproved property, so a payload-trusting
+      // recovery would treat the record as unauthoritative measurement and skip re-derivation. The planned property decides.
+      { ...genuine, propertyId: 'P-I2-false-condition-halts', classification: 'rejected',
+        finding: { ...(genuine.finding as Record<string, unknown>), classification: 'rejected' } },
+      { ...genuine, propertyId: 'P-I2-false-condition-halts' },
+    ] as Record<string, unknown>[]) {
       const g = exploration('wrong-destination');
       try {
         // Same deterministic plan; every instance except the genuine violation executes, then the forged downgrade is appended.
@@ -136,7 +141,7 @@ test('every persisted adjudication of an approved property is re-derived, so a f
         }
         g.store.appendEvent(g.id, g.store.getMission(g.id)!.seq, EXPLORATION_ADJUDICATED_EVENT, JSON.stringify(forged),
           { state: 'BASELINED', checkpoint: null });
-        assert.throws(() => g.source(), /Invalid persisted exploration adjudication/u, String(forged.classification));
+        assert.throws(() => g.source(), /Invalid persisted exploration adjudication/u, `${String(forged.propertyId)}/${String(forged.classification)}`);
       } finally { g.close(); }
     }
   } finally { f.close(); }

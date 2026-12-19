@@ -14,11 +14,12 @@ import { closeAll } from '../src/cli/run-mission.js';
 import { openMissionTaskJournal } from '../src/adapters/omega-durable.js';
 import { verdict } from '../src/m2/judge.js';
 import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
-import { INSTANCE_PROPERTY_IDS } from '../src/m3/property-generator.js';
+import { enumerateInstances, INSTANCE_PROPERTY_IDS } from '../src/m3/property-generator.js';
 import { catalogueDigest, findProperty, propertyDefinitionDigest } from '../src/m3/property-oracle.js';
 import { parsePropertyApproval } from '../src/m3/property-adjudication.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
 import { runMissionBaseline } from '../src/mission-baseline.js';
+import { CLEAN_SUITE } from './behavioral-repair-fixture.js';
 
 const outcomes = (counts: Partial<Record<DiscoveryOutcome, number>>) =>
   countDiscoveryOutcomes(Object.entries(counts).flatMap(([k, n]) => Array<DiscoveryOutcome>(n!).fill(k as DiscoveryOutcome)));
@@ -646,8 +647,8 @@ test('confirmed findings enter behavioural repair after exploration and before M
       mkdirSync(scratch, { mode: 0o700 });
       return { approval: parsePropertyApproval(approvalJson), baselineSha, baselineImageId: 'img-BUG', scratch,
         baseline: { treeDigest: 'b'.repeat(64), files: [file('tests/test_core.py', 'T'), file('transitions/core.py', 'BUG')] },
-        baselinePytest: { passed: 1, failed: 0, skipped: 0 }, editable: ['transitions/core.py'], contractPaths: ['README.md'],
-        regression: [], challenge: [], seeds: [5, 6],
+        baselinePytest: CLEAN_SUITE, editable: ['transitions/core.py'], contractPaths: ['README.md'],
+        regression: [...enumerateInstances('P-N2-failed-condition-falls-through', 7, 300)].slice(0, 9), seeds: [5, 6],
         ports: {
           blue: async ({ worktree }: { worktree: string }) => {
             writeFileSync(join(worktree, 'transitions/core.py'), 'FIXED');
@@ -659,7 +660,7 @@ test('confirmed findings enter behavioural repair after exploration and before M
           runPair: async (imageId: string, instance: { spec: Parameters<typeof runSimulatedBlackBoxExperiment>[0] }, seeds: number[]) =>
             [0, 1].map(i => productionTraceView(runSimulatedBlackBoxExperiment(instance.spec, { targetSha: baselineSha, seed: seeds[i]!,
               runIndex: i, ...(imageId.includes('BUG') ? { fault: 'guard-inversion' as const } : {}) }))),
-          pytest: async () => ({ passed: 1, failed: 0, skipped: 0 }),
+          pytest: async () => CLEAN_SUITE,
         } };
     } : undefined;
     const path = join(f.dirs.operator, 'property-approval.json');

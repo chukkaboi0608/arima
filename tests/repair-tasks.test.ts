@@ -11,7 +11,7 @@ test('repair sources offer verified findings once, not suspected findings', asyn
   try {
     const verified = f.input.finding;
     const suspected = { ...verified, id: 'suspected', classification: 'suspected' as const };
-    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, approval: f.input.approval,
+    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, evidenceMode: 'fixture' as const, approval: f.input.approval,
       oracles: [f.input.oracle], confirmed: () => [
         { propertyId: f.input.instance.propertyId, semanticKey: 'a', finding: verified, instance: f.input.instance },
         { propertyId: f.input.instance.propertyId, semanticKey: 'b', finding: suspected, instance: f.input.instance },
@@ -26,7 +26,7 @@ test('null context defers and persists a terminal outcome', async () => {
   try {
     const confirmed: ConfirmedFinding = { propertyId: f.input.instance.propertyId, semanticKey: 'a', finding: f.input.finding,
       instance: f.input.instance };
-    const options = { store: f.input.store, missionId: f.input.missionId, approval: f.input.approval,
+    const options = { store: f.input.store, missionId: f.input.missionId, evidenceMode: 'fixture' as const, approval: f.input.approval,
       oracles: [f.input.oracle], confirmed: () => [confirmed], context: async () => null };
     const task = repairSource(options).refill(1)[0]!;
     await task.execute!({} as never);
@@ -41,7 +41,7 @@ test('fixed Blue candidate persists the local-pass verdict and reconciles comple
   const f = await fixture();
   try {
     const context = { ...f.input, ports: f.ports };
-    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, approval: f.input.approval,
+    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, evidenceMode: 'fixture' as const, approval: f.input.approval,
       oracles: [f.input.oracle], confirmed: () => [{ propertyId: f.input.instance.propertyId, semanticKey: 'a',
         finding: f.input.finding, instance: f.input.instance }], context: async () => context });
     const task = source.refill(1)[0]!;
@@ -55,7 +55,7 @@ test('fixed Blue candidate persists the local-pass verdict and reconciles comple
 test('reconcile distinguishes no plan from an interrupted planned attempt', async () => {
   const f = await fixture();
   try {
-    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, approval: f.input.approval,
+    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, evidenceMode: 'fixture' as const, approval: f.input.approval,
       oracles: [f.input.oracle], confirmed: () => [{ propertyId: f.input.instance.propertyId, semanticKey: 'a',
         finding: f.input.finding, instance: f.input.instance }], context: async () => null });
     const task = source.refill(1)[0]!;
@@ -71,7 +71,7 @@ test('reconcile distinguishes no plan from an interrupted planned attempt', asyn
 test('missing approval offers no repair task', async () => {
   const f = await fixture();
   try {
-    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, approval: null, oracles: [f.input.oracle],
+    const source = repairSource({ store: f.input.store, missionId: f.input.missionId, evidenceMode: 'fixture' as const, approval: null, oracles: [f.input.oracle],
       confirmed: () => [{ propertyId: f.input.instance.propertyId, semanticKey: 'a', finding: f.input.finding,
         instance: f.input.instance }], context: async () => null });
     assert.equal(source.refill(1).length, 0);
