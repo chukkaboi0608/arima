@@ -47,10 +47,19 @@ export interface RedRoleInput {
   readonly baselineSha: string;
   readonly runnerInterface: string;
   readonly approvedInvariants: readonly Readonly<{ id: string; statement: string; component: string }>[];
+  /** Deterministic exploration guidance: required feature count, catalogue and mission coverage so far. */
+  readonly exploration: Readonly<{ minimumFeatures: number; featureCatalogue: readonly string[]; experiments: number;
+    coveredFeaturePairs: readonly string[]; uncoveredFeatures: readonly string[] }>;
 }
 export type RedRoleReply = Readonly<{ text: string; session: string; evidenceSha256: string }>;
 const redInstruction = (context: string) => 'Propose at most 3 structured behavioral hypotheses for the black-box runner using '
-  + `${context}. Each oracleInvariantId must be one of the approved invariant IDs, or "none". `
+  + `${context}. Look for behavior where documented rules interact, not for restatements of a single rule: `
+  + 'each experiment must exercise at least exploration.minimumFeatures features from exploration.featureCatalogue '
+  + '(for example a queued machine whose callback raises, a toggle_once guard across a trigger sequence, two transitions '
+  + 'sharing a trigger and source, or a trigger enqueued from a callback). Prefer exploration.uncoveredFeatures and feature '
+  + 'pairs absent from exploration.coveredFeaturePairs. Single-rule, single-trigger experiments and repeats of explored '
+  + 'structures are discarded. Each oracleInvariantId must be one of the approved invariant IDs whose preconditions the '
+  + 'experiment satisfies at failurePredicate.opIndex, or "none". '
   + 'Use "" for an absent trigger, enqueueTrigger or internal-transition dest. Return only the bound JSON.';
 const enumOf = (values: readonly string[]) => ({ type: 'string', enum: [...values] });
 const level = { type: 'integer', enum: [0, 1, 2, 3] };

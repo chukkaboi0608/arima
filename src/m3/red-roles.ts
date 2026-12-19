@@ -7,6 +7,7 @@ import { M2RoleAuthUnavailable, type RedRoleInput, type RedRoleReply } from '../
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { m2StageJournal, type RunStage } from '../m2/stage-journal.js';
 import { IndependentSubmissionStore } from './adjudication.js';
+import { ExplorationCoverage, featureCatalogue, MIN_INTERACTION_FEATURES } from './interaction.js';
 import {
   CALLBACK_BEHAVIORS, GUARD_NAMES, MAX_EXPERIMENT_OPS, validateHypothesis, type Hypothesis, type Invariant,
 } from './contracts.js';
@@ -71,17 +72,24 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Convert the flat provider shape into the M3 contract. Every entry is then fully validated
- * by IndependentSubmissionStore; invalid entries are dropped and counted, never repaired. */
-export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submissions: IndependentSubmissionStore) {
+export interface RejectedReasons { readonly invalid: number; readonly trivial: number; readonly duplicate: number }
+
+/** Convert the flat provider shape into the M3 contract. Every entry is fully validated; invalid
+ * entries are dropped and counted, never repaired. A valid entry that combines fewer than
+ * MIN_INTERACTION_FEATURES behaviors, or repeats an experiment structure already explored in this
+ * mission, is rejected too, so the queue spends its time on new interactions. */
+export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submissions: IndependentSubmissionStore,
+  coverage: ExplorationCoverage = new ExplorationCoverage()) {
   if (typeof reply.text !== 'string' || Buffer.byteLength(reply.text) > MAX_REPLY_BYTES) throw new Error('Invalid Red role reply.');
   const parsed = record(JSON.parse(reply.text));
   if (Object.keys(parsed).length !== 1 || !Array.isArray(parsed.hypotheses) || parsed.hypotheses.length > 3) {
     throw new Error('Invalid Red role reply.');
   }
   const accepted: Hypothesis[] = [];
-  let rejected = 0;
+  const novelty: Hypothesis['novelty'][] = [];
+  const reasons = { invalid: 0, trivial: 0, duplicate: 0 };
   parsed.hypotheses.forEach((raw, index) => {
+    let candidate: Hypothesis;
     try {
       const h = record(raw);
       const transitions = (h.transitions as unknown[]).map(entry => {
@@ -100,23 +108,40 @@ export function normalizeRedHypotheses(role: RedRole, reply: RedRoleReply, submi
         modelIds: h.modelIds, operations };
       const id = `${role === 'white-red' ? 'wr' : 'br'}-${createHash('sha256')
         .update(JSON.stringify([role, reply.session, index, experimentSpec])).digest('hex').slice(0, 16)}`;
-      accepted.push(submissions.submit({ id, role, sessionId: reply.session, component: h.component, expected: h.expected,
+      candidate = validateHypothesis({ id, role, sessionId: reply.session, component: h.component, expected: h.expected,
         oracleInvariantId: h.oracleInvariantId, experimentSpec,
         failurePredicate: { opIndex: predicate.opIndex, field: predicate.field, expectedValue },
-        estimatedEffort: h.estimatedEffort, novelty: h.novelty, rationale: h.rationale }).hypothesis);
+        estimatedEffort: h.estimatedEffort, novelty: h.novelty, rationale: h.rationale });
     } catch {
-      rejected++;
+      reasons.invalid++;
+      return;
     }
+    const verdict = coverage.assess(candidate);
+    if (!verdict.accepted) {
+      reasons[verdict.reason === 'trivial-restatement' ? 'trivial' : 'duplicate']++;
+      return;
+    }
+    try {
+      accepted.push(submissions.submit(candidate).hypothesis);
+    } catch {
+      reasons.invalid++;
+      return;
+    }
+    coverage.record(candidate);
+    novelty.push(Math.min(3, verdict.newPairs) as Hypothesis['novelty']);
   });
-  return Object.freeze({ accepted: Object.freeze(accepted), rejected });
+  const rejectedReasons: RejectedReasons = Object.freeze(reasons);
+  return Object.freeze({ accepted: Object.freeze(accepted), rejected: reasons.invalid + reasons.trivial + reasons.duplicate,
+    rejectedReasons, novelty: Object.freeze(novelty) });
 }
 
 /** Deterministic Black Red discovery task for a validated hypothesis. Discovery always
  * outranks the repair task, which needs the discovery image released first. */
-export function discoveryTask(hypothesis: Hypothesis, invariants: readonly Invariant[], rationale: string): ScheduledMissionTask {
+export function discoveryTask(hypothesis: Hypothesis, invariants: readonly Invariant[], rationale: string,
+  novelty: Hypothesis['novelty'] = hypothesis.novelty): ScheduledMissionTask {
   const task: ScheduledMissionTask = { id: `discovery-${hypothesis.id}`, operationId: `discovery-${hypothesis.id}`, kind: 'discovery',
     role: hypothesis.role, requiresAi: false, estimatedDurationMs: 120_000, novel: true,
-    priority: { impact: 2, evidenceConfidence: 2, novelty: hypothesis.novelty, riskRelevance: 2,
+    priority: { impact: 2, evidenceConfidence: 2, novelty, riskRelevance: 2,
       estimatedEffort: hypothesis.estimatedEffort, repeatPenalty: 0, rationale },
     blackBox: { hypothesis, oracle: invariants.find(i => i.id === hypothesis.oracleInvariantId) } };
   return Object.freeze(task);
@@ -149,8 +174,11 @@ export function redRoleTask(role: RedRole, options: Readonly<{
   store: LedgerStore; pins: MissionPins; config: MissionConfig; origin: 'live' | 'simulated';
   snapshot: () => CapturedSnapshot; models: () => RedModels; invariants: readonly Invariant[];
   submissions: IndependentSubmissionStore;
+  /** Mission-wide coverage shared by both Red roles; defaults to a fresh one. */
+  coverage?: ExplorationCoverage;
 }>): ScheduledMissionTask {
   const { store, pins, config, origin, invariants, submissions } = options;
+  const coverage = options.coverage ?? new ExplorationCoverage();
   const id = `red-${role}-${pins.id}`.slice(0, 64);
   const task: ScheduledMissionTask = { id, operationId: id, kind: 'discovery', role, requiresAi: true, estimatedRequests: 1,
     estimatedDurationMs: 5 * 60_000, novel: true,
@@ -160,7 +188,8 @@ export function redRoleTask(role: RedRole, options: Readonly<{
       const abort = signal ?? new AbortController().signal;
       const base: RedRoleInput = { baselineSha: pins.baselineSha, runnerInterface: RUNNER_INTERFACE,
         approvedInvariants: invariants.filter(i => i.status === 'approved' && i.applicableSha === pins.baselineSha)
-          .map(i => ({ id: i.id, statement: i.statement, component: i.component })) };
+          .map(i => ({ id: i.id, statement: i.statement, component: i.component })),
+        exploration: { minimumFeatures: MIN_INTERACTION_FEATURES, featureCatalogue: featureCatalogue(), ...coverage.summary() } };
       let reply: RedRoleReply;
       try {
         const models = options.models();
@@ -180,11 +209,15 @@ export function redRoleTask(role: RedRole, options: Readonly<{
         return { status: 'uncertain', reason };
       }
       let result: ReturnType<typeof normalizeRedHypotheses>;
-      try { result = normalizeRedHypotheses(role, reply, submissions); }
-      catch { result = Object.freeze({ accepted: Object.freeze([]), rejected: 1 }); }
+      try { result = normalizeRedHypotheses(role, reply, submissions, coverage); }
+      catch {
+        result = Object.freeze({ accepted: Object.freeze([]), rejected: 1,
+          rejectedReasons: Object.freeze({ invalid: 1, trivial: 0, duplicate: 0 }), novelty: Object.freeze([]) });
+      }
       append(store, pins.id, RED_SUBMISSION_EVENT, { role, sessionId: reply.session, receiptSha256: reply.evidenceSha256,
-        accepted: result.accepted, rejected: result.rejected, origin, utcMs: Date.now() });
-      return { status: 'completed', followUp: result.accepted.map(h => discoveryTask(h, invariants, `${role} hypothesis`)) };
+        accepted: result.accepted, rejected: result.rejected, rejectedReasons: result.rejectedReasons, origin, utcMs: Date.now() });
+      return { status: 'completed',
+        followUp: result.accepted.map((h, i) => discoveryTask(h, invariants, `${role} hypothesis`, result.novelty[i])) };
     } };
   return Object.freeze(task);
 }

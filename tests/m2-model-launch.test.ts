@@ -133,9 +133,9 @@ if (resume) {
     assert.deepEqual(Object.keys(data).sort(), ['baselineSha','finding','oracleId','source','testHash']);
     assert.equal(data.source, 'FIXTURE_SECRET_SOURCE');
   } else if (role === 'white-red') {
-    assert.deepEqual(Object.keys(data).sort(), ['approvedInvariants','baselineSha','runnerInterface','sourceOutline','testNames']);
+    assert.deepEqual(Object.keys(data).sort(), ['approvedInvariants','baselineSha','exploration','runnerInterface','sourceOutline','testNames']);
   } else if (role === 'black-red') {
-    assert.deepEqual(Object.keys(data).sort(), ['approvedInvariants','baselineSha','publicContract','runnerInterface']);
+    assert.deepEqual(Object.keys(data).sort(), ['approvedInvariants','baselineSha','exploration','publicContract','runnerInterface']);
     assert.ok(!prompt.includes('FIXTURE_SECRET_SOURCE'));
   } else if (role === 'challenge') assert.deepEqual(data, {
     contract:{oracleId:'fixture',invariant:'authorized-static-rule'},observation:'contract-holds',
@@ -314,7 +314,9 @@ test('White Red and Black Red run as separate tool-denied sessions with strict s
     stages.push({ stage, session: receipt.session });
     return receipt;
   };
-  const base = { baselineSha: 'a'.repeat(40), runnerInterface: 'runner', approvedInvariants: [{ id: 'inv', statement: 's', component: 'c' }] };
+  const exploration = { minimumFeatures: 2, featureCatalogue: ['queued: q'], experiments: 0, coveredFeaturePairs: [], uncoveredFeatures: ['queued'] };
+  const base = { baselineSha: 'a'.repeat(40), runnerInterface: 'runner', approvedInvariants: [{ id: 'inv', statement: 's', component: 'c' }],
+    exploration };
   const white = await models.whiteRed({ ...base, sourceOutline: 'class Machine:', testNames: ['test_x'] }, run, signal);
   const black = await models.blackRed({ ...base, publicContract: '# Transitions' }, run, signal);
   assert.deepEqual(JSON.parse(white.text), { hypotheses: [] });
@@ -331,7 +333,8 @@ test('model output schemas use only keywords Tirion accepts; others are refused 
   const { models } = fixture(t);
   let dispatched = 0;
   const run: RunStage = async (_stage, dispatch) => { dispatched++; return dispatch(); };
-  const base = { baselineSha: 'a'.repeat(40), runnerInterface: 'runner', approvedInvariants: [] };
+  const base = { baselineSha: 'a'.repeat(40), runnerInterface: 'runner', approvedInvariants: [],
+    exploration: { minimumFeatures: 2, featureCatalogue: [], experiments: 0, coveredFeaturePairs: [], uncoveredFeatures: [] } };
   await models.whiteRed({ ...base, sourceOutline: 'class Machine:', testNames: [] }, run, signal);
   assert.equal(dispatched, 2);
 });

@@ -293,14 +293,19 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   const order: string[] = [];
   const flat = { component: 'transitions.core', expected: 'state becomes active', oracleInvariantId: oracle.id,
     rationale: 'destination contract', estimatedEffort: 1, novelty: 2, states: ['idle', 'active'], initialState: 'idle',
-    queued: false, modelIds: ['m1'], transitions: [{ trigger: 'start', source: 'idle', dest: 'active', guard: 'allow', callback: 'none' }],
-    operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }],
+    queued: false, modelIds: ['m1', 'm2'], transitions: [{ trigger: 'start', source: 'idle', dest: 'active', guard: 'allow', callback: 'none' }],
+    operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'trigger', model: 'm2', trigger: 'start', enqueueTrigger: '' }],
     failurePredicate: { opIndex: 0, field: 'state', expectedValue: 'active' } };
+  // Black Red repeats White Red's experiment and adds one of its own: whichever role runs second has
+  // its repeat discarded as an explored structure, so two distinct experiments run.
+  const queuedPair = { ...flat, queued: true, modelIds: ['m1'],
+    operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'get_state', model: 'm1', trigger: '', enqueueTrigger: '' },
+      { op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }] };
   const turn = (role: string, session: string) => async (input: Record<string, unknown>,
     run: (stage: 'initial', dispatch: () => Promise<unknown>) => Promise<{ text: string; session: string; evidenceSha256: string }>) => {
     order.push(role);
     if (role === 'black-red') assert.ok(!('sourceOutline' in input) && !('testNames' in input));
-    const r = await run('initial', async () => ({ session, text: JSON.stringify({ hypotheses: [flat] }),
+    const r = await run('initial', async () => ({ session, text: JSON.stringify({ hypotheses: role === 'white-red' ? [flat] : [flat, queuedPair] }),
       evidenceSha256: 'a'.repeat(64), modelSteps: 1, usage: { providerAttempts: 1, inputTokens: 50, cachedInputTokens: 0, outputTokens: 10 } }));
     return { text: r.text, session: r.session, evidenceSha256: r.evidenceSha256 };
   };
@@ -332,7 +337,9 @@ test('Red roles run as budgeted scheduler tasks before discovery and repair; the
   assert.equal(order.at(-1), 'repair');
   const all = events(f.ledger, f.pins.id);
   const submitted = all.filter(e => e.kind === 'm3.hypotheses-submitted').map(e => JSON.parse(e.payload!));
-  assert.deepEqual(submitted.map(x => [x.role, x.accepted.length, x.rejected]).sort(), [['black-red', 1, 0], ['white-red', 1, 0]]);
+  const counts = submitted.map(x => x.accepted.length + x.rejectedReasons.duplicate * 10 + x.rejectedReasons.trivial * 100);
+  assert.equal(counts.reduce((a, b) => a + b, 0), 2 + 10); // two accepted in total, one discarded repeat
+  assert.deepEqual(submitted.map(x => x.rejected).reduce((a, b) => a + b, 0), 1);
   assert.equal(all.filter(e => e.kind === 'mission.discovery-adjudicated').length, 2);
   assert.equal(result.scheduled!.adjudications, 2);
   assert.deepEqual(result.scheduled!.discoveryOutcomes, outcomes({ 'hypothesis-rejected': 2 }));

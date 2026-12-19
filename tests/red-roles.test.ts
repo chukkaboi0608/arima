@@ -9,6 +9,7 @@ import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
 import { M2RoleAuthUnavailable } from '../src/local/production-m2-models.js';
 import type { CapturedSnapshot } from '../src/local/snapshot-baseline.js';
 import { IndependentSubmissionStore } from '../src/m3/adjudication.js';
+import { ExplorationCoverage } from '../src/m3/interaction.js';
 import type { Invariant } from '../src/m3/contracts.js';
 import {
   blackRedContext, hydrateRedSubmissions, normalizeRedHypotheses, RED_SUBMISSION_EVENT, redRoleTask, whiteRedContext,
@@ -32,9 +33,11 @@ const oracle: Invariant = { id: 'inv-start-dest', statement: 'start from idle mu
   sourceType: 'contract', sourceRef: 'README.md#states', applicableSha: baselineSha, status: 'approved', rationale: 'contract' };
 const flat = (overrides: Record<string, unknown> = {}) => ({ component: 'transitions.core', expected: 'state becomes active',
   oracleInvariantId: oracle.id, rationale: 'destination contract', estimatedEffort: 1, novelty: 2,
-  states: ['idle', 'active'], initialState: 'idle', queued: false, modelIds: ['m1'],
+  states: ['idle', 'active'], initialState: 'idle', queued: false, modelIds: ['m1', 'm2'],
   transitions: [{ trigger: 'start', source: 'idle', dest: 'active', guard: 'allow', callback: 'none' }],
-  operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'get_state', model: 'm1', trigger: '', enqueueTrigger: '' }],
+  // Two models and a trigger sequence: the minimum interaction a Red hypothesis must exercise.
+  operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }, { op: 'trigger', model: 'm2', trigger: 'start', enqueueTrigger: '' },
+    { op: 'get_state', model: 'm1', trigger: '', enqueueTrigger: '' }],
   failurePredicate: { opIndex: 0, field: 'returned', expectedValue: 'true' }, ...overrides });
 const reply = (session: string, hypotheses: unknown[]) => ({ text: JSON.stringify({ hypotheses }), session, evidenceSha256: 'e'.repeat(64) });
 
@@ -65,6 +68,14 @@ test('Red replies are converted, fully validated and counted; leaks and malforme
   // A Black Red session may not reuse a White Red session.
   assert.equal(normalizeRedHypotheses('black-red', reply('sess_aaaaaaaaaaaaaaaa', [flat({ novelty: 3 })]), submissions).rejected, 1);
   assert.throws(() => normalizeRedHypotheses('white-red', reply('sess_cccccccccccccccc', [flat(), flat(), flat(), flat()]), submissions));
+  // Shared mission coverage: a single-rule restatement and a repeat of an explored structure are discarded.
+  const coverage = new ExplorationCoverage();
+  const single = flat({ modelIds: ['m1'], operations: [{ op: 'trigger', model: 'm1', trigger: 'start', enqueueTrigger: '' }] });
+  const first = normalizeRedHypotheses('white-red', reply('sess_dddddddddddddddd', [single, flat()]), submissions, coverage);
+  assert.deepEqual([first.accepted.length, first.rejectedReasons], [1, { invalid: 0, trivial: 1, duplicate: 0 }]);
+  assert.deepEqual(first.novelty, [1]);
+  const repeat = normalizeRedHypotheses('black-red', reply('sess_eeeeeeeeeeeeeeee', [flat({ rationale: 'other words' })]), submissions, coverage);
+  assert.deepEqual([repeat.accepted.length, repeat.rejectedReasons], [0, { invalid: 0, trivial: 0, duplicate: 1 }]);
   assert.throws(() => normalizeRedHypotheses('white-red', { ...reply('sess_c', []), text: '{"hypotheses":[],"x":1}' }, submissions));
 });
 
@@ -112,7 +123,7 @@ test('a Red role turn is reserved, journaled and persisted once; restart hydrate
   const outcome = await task.execute!(ctx);
   assert.equal(outcome.status, 'completed');
   assert.equal(outcome.status === 'completed' && outcome.followUp?.length, 1);
-  assert.deepEqual(seen, [{ role: 'white-red', keys: ['approvedInvariants', 'baselineSha', 'runnerInterface', 'sourceOutline', 'testNames'] }]);
+  assert.deepEqual(seen, [{ role: 'white-red', keys: ['approvedInvariants', 'baselineSha', 'exploration', 'runnerInterface', 'sourceOutline', 'testNames'] }]);
   assert.equal(store.listInferenceAttempts(pins.id).length, 1);
   const events = store.listEvents(pins.id, 0, 100);
   const submitted = events.filter(e => e.kind === RED_SUBMISSION_EVENT);

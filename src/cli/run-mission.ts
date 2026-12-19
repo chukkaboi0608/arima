@@ -21,6 +21,7 @@ import { runProductionM2, type M2ScoutInstallation } from '../local/production-m
 import { productionM2Models, simulatedM2ModelLaunch } from '../local/production-m2-models.js';
 import { captureApprovedSnapshot, type CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { IndependentSubmissionStore } from '../m3/adjudication.js';
+import { ExplorationCoverage } from '../m3/interaction.js';
 import { discoveryTask, hydrateRedSubmissions, redRoleTask } from '../m3/red-roles.js';
 import { identifier, matches } from '../m2/contracts.js';
 import type { Verdict } from '../m2/judge.js';
@@ -188,8 +189,11 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     let heldImageOperationIds: string[] = [];
     const invariants = guided?.invariants ?? [];
     const submissions = new IndependentSubmissionStore();
+    // Every experiment that will run counts as explored, so Red roles are steered away from repeats.
+    const coverage = new ExplorationCoverage();
     // Accepted Red submissions from an earlier run are rebuilt from the ledger, never regenerated.
     for (const hypothesis of hydrateRedSubmissions(store, missionId, submissions)) {
+      coverage.record(hypothesis);
       tasks.push(discoveryTask(hypothesis, invariants, `${hypothesis.role} hypothesis`));
     }
     if (guided) {
@@ -199,6 +203,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       { state: m.state, checkpoint: m.checkpoint });
       for (const hypothesis of guided.hypotheses) {
         submissions.submit(hypothesis);
+        coverage.record(hypothesis);
         tasks.push(discoveryTask(hypothesis, guided.invariants, 'operator-guided hypothesis'));
       }
     }
@@ -212,7 +217,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     if (redEnabled) {
       const install = { roleRoot: get('--role-root'), omega: get('--omega'), tirion: get('--tirion') };
       let snapshot: CapturedSnapshot | undefined;
-      const red = { store, pins, config, origin, invariants, submissions,
+      const red = { store, pins, config, origin, invariants, submissions, coverage,
         snapshot: () => snapshot ??= captureApprovedSnapshot(workspace, pinnedSha),
         models: () => origin === 'live'
           ? productionM2Models({ ...install, modelAuthRoot: get('--model-auth-root') }, config, get('--scratch'))

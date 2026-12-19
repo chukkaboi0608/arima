@@ -1,0 +1,139 @@
+import { createHash } from 'node:crypto';
+import type { ExperimentSpec, Hypothesis } from './contracts.js';
+
+/** Behavioral interaction features an experiment exercises. A feature counts only when a trigger
+ * operation (or a queued enqueueTrigger) actually names the transitions involved. */
+export const INTERACTION_FEATURES = [
+  'queued',
+  'nested-trigger',
+  'callback-raise-before',
+  'callback-raise-after',
+  'guard-toggle',
+  'guard-fallthrough',
+  'internal-transition',
+  'reflexive-transition',
+  'trigger-sequence',
+  'undefined-trigger',
+  'multi-model',
+  'model-lifecycle',
+] as const;
+export type InteractionFeature = typeof INTERACTION_FEATURES[number];
+
+/** Minimum features a Red hypothesis must combine; one feature alone restates a basic invariant. */
+export const MIN_INTERACTION_FEATURES = 2;
+
+const FEATURE_HINTS: Readonly<Record<InteractionFeature, string>> = {
+  queued: 'queued machine (queued=true)',
+  'nested-trigger': 'a trigger enqueued from inside another trigger (enqueueTrigger)',
+  'callback-raise-before': 'a callback that raises before the state changes',
+  'callback-raise-after': 'a callback that raises after the state changes',
+  'guard-toggle': 'a toggle_once guard exercised more than once',
+  'guard-fallthrough': 'two or more transitions sharing a trigger and source (first passing one wins)',
+  'internal-transition': 'an internal transition (dest "")',
+  'reflexive-transition': 'a reflexive transition (dest equals source)',
+  'trigger-sequence': 'two or more trigger operations in one experiment',
+  'undefined-trigger': 'a trigger name with no transition at all',
+  'multi-model': 'two or more models on one machine',
+  'model-lifecycle': 'add_model or remove_model during the experiment',
+};
+
+export const featureCatalogue = (): string[] => INTERACTION_FEATURES.map(feature => `${feature}: ${FEATURE_HINTS[feature]}`);
+
+export function experimentFeatures(spec: ExperimentSpec): InteractionFeature[] {
+  const fired = new Set<string>();
+  let triggerOps = 0;
+  let nested = false;
+  let lifecycle = false;
+  const perTrigger = new Map<string, number>();
+  for (const op of spec.operations) {
+    if (op.op === 'trigger') {
+      triggerOps++;
+      fired.add(op.trigger);
+      perTrigger.set(op.trigger, (perTrigger.get(op.trigger) ?? 0) + 1);
+      if (op.enqueueTrigger !== undefined) { nested = true; fired.add(op.enqueueTrigger); }
+    } else if (op.op === 'add_model' || op.op === 'remove_model') {
+      lifecycle = true;
+    }
+  }
+  const used = spec.transitions.filter(t => fired.has(t.trigger));
+  const features = new Set<InteractionFeature>();
+  if (spec.queued && triggerOps > 0) features.add('queued');
+  if (nested) features.add('nested-trigger');
+  if (used.some(t => t.callback === 'throw_before_change')) features.add('callback-raise-before');
+  if (used.some(t => t.callback === 'throw_after_change')) features.add('callback-raise-after');
+  if (used.some(t => t.guard === 'toggle_once' && (perTrigger.get(t.trigger) ?? 0) + (nested ? 1 : 0) >= 2)) features.add('guard-toggle');
+  const sharing = new Map<string, number>();
+  for (const t of used) sharing.set(`${t.trigger}\u0000${t.source}`, (sharing.get(`${t.trigger}\u0000${t.source}`) ?? 0) + 1);
+  if ([...sharing.values()].some(n => n >= 2)) features.add('guard-fallthrough');
+  if (used.some(t => t.dest === null)) features.add('internal-transition');
+  if (used.some(t => t.dest === t.source)) features.add('reflexive-transition');
+  if (triggerOps >= 2) features.add('trigger-sequence');
+  const defined = new Set(spec.transitions.map(t => t.trigger));
+  if ([...fired].some(trigger => !defined.has(trigger))) features.add('undefined-trigger');
+  if (spec.modelIds.length >= 2 && new Set(spec.operations.map(op => op.model)).size >= 2) features.add('multi-model');
+  if (lifecycle) features.add('model-lifecycle');
+  return INTERACTION_FEATURES.filter(feature => features.has(feature));
+}
+
+/** Structural signature: the same experiment with renamed states, triggers or models matches. */
+export function experimentSignature(spec: ExperimentSpec, predicate: Hypothesis['failurePredicate']): string {
+  const names = new Map<string, string>();
+  const canon = (kind: string, name: string | null) => {
+    if (name === null) return null;
+    const key = `${kind}\u0000${name}`;
+    if (!names.has(key)) names.set(key, `${kind}${[...names.keys()].filter(k => k.startsWith(`${kind}\u0000`)).length}`);
+    return names.get(key)!;
+  };
+  canon('s', spec.initialState);
+  const transitions = spec.transitions.map(t => [canon('t', t.trigger), canon('s', t.source), canon('s', t.dest), t.guard ?? 'allow', t.callback ?? 'none']);
+  const operations = spec.operations.map(op => op.op === 'trigger'
+    ? [op.op, canon('m', op.model), canon('t', op.trigger), op.enqueueTrigger === undefined ? null : canon('t', op.enqueueTrigger)]
+    : [op.op, canon('m', op.model)]);
+  const expected = predicate.field === 'state' && typeof predicate.expectedValue === 'string'
+    ? canon('s', predicate.expectedValue)
+    : predicate.field === 'traceIncludes' && typeof predicate.expectedValue === 'string'
+      ? predicate.expectedValue.replace(/[^:]+$/u, value => canon('t', value) ?? value)
+      : predicate.expectedValue;
+  return createHash('sha256').update(JSON.stringify([spec.queued, spec.modelIds.length, transitions, operations,
+    [predicate.opIndex, predicate.field, expected]])).digest('hex');
+}
+
+export type CoverageVerdict =
+  | { readonly accepted: true; readonly features: readonly InteractionFeature[]; readonly newPairs: number; readonly signature: string }
+  | { readonly accepted: false; readonly reason: 'trivial-restatement' | 'duplicate-experiment';
+    readonly features: readonly InteractionFeature[] };
+
+const pairsOf = (features: readonly InteractionFeature[]) =>
+  features.flatMap((a, i) => features.slice(i + 1).map(b => `${a}+${b}`));
+
+/** Mission-wide exploration coverage: structural signatures already run and feature pairs already covered. */
+export class ExplorationCoverage {
+  readonly #signatures = new Set<string>();
+  readonly #pairs = new Set<string>();
+  readonly #features = new Map<InteractionFeature, number>();
+
+  assess(hypothesis: Pick<Hypothesis, 'experimentSpec' | 'failurePredicate'>): CoverageVerdict {
+    const features = experimentFeatures(hypothesis.experimentSpec);
+    if (features.length < MIN_INTERACTION_FEATURES) return { accepted: false, reason: 'trivial-restatement', features };
+    const signature = experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate);
+    if (this.#signatures.has(signature)) return { accepted: false, reason: 'duplicate-experiment', features };
+    return { accepted: true, features, signature, newPairs: pairsOf(features).filter(pair => !this.#pairs.has(pair)).length };
+  }
+
+  /** Record an experiment that will run, whatever its source (Red role, operator guided or hydrated). */
+  record(hypothesis: Pick<Hypothesis, 'experimentSpec' | 'failurePredicate'>): void {
+    const features = experimentFeatures(hypothesis.experimentSpec);
+    this.#signatures.add(experimentSignature(hypothesis.experimentSpec, hypothesis.failurePredicate));
+    for (const pair of pairsOf(features)) this.#pairs.add(pair);
+    for (const feature of features) this.#features.set(feature, (this.#features.get(feature) ?? 0) + 1);
+  }
+
+  /** Prompt-safe summary: deterministic, derived only from validated experiment structure. */
+  summary(): { readonly experiments: number; readonly coveredFeaturePairs: readonly string[]; readonly uncoveredFeatures: readonly string[] } {
+    return {
+      experiments: this.#signatures.size,
+      coveredFeaturePairs: [...this.#pairs].sort().slice(0, 40),
+      uncoveredFeatures: INTERACTION_FEATURES.filter(feature => !this.#features.has(feature)),
+    };
+  }
+}
