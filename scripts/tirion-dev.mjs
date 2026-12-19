@@ -34,16 +34,17 @@ const LEDGER = join(DEV_HOME, 'dev-ledger.jsonl');
 const LOCK = join(DEV_HOME, 'dev-lane.lock');
 const EVIDENCE = join(DEV_HOME, 'evidence');
 // Operator decisions (2026-12-19): ChatGPT OAuth on the current Go account with gpt-6-luna is the
-// development provider: at most 60 requests per UTC day, 8 per task, 12 for a task marked --complex,
-// zero retries, one session at a time, no provider/model/account switching, stop at provider limits.
+// development provider: at most 120 requests per UTC day (raised from 60 on 2026-12-19; earlier
+// records count toward it), 8 per task, 16 for a task marked --complex, zero retries, one session
+// at a time, no provider/model/account switching, stop at provider limits.
 // Gemini is reserved for ARIMA runtime missions: its development cap is 0.
-const TASK_CAP = 8;
-const COMPLEX_TASK_CAP = 12;
+export const TASK_CAP = 8;
+export const COMPLEX_TASK_CAP = 16;
 const PROVIDERS = {
   // receiptProvider: what Tirion's result JSON reports as `provider` (the service, not the profile name).
   google: { profile: 'google', receiptProvider: 'google', model: 'gemini-3.5-flash-lite', configSet: 'arima_dev', dailyCap: 0,
     sharedWithRuntime: true, authSource: 'stored (User)' },
-  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6-luna', configSet: 'arima_dev_chatgpt', dailyCap: 60,
+  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6-luna', configSet: 'arima_dev_chatgpt', dailyCap: 120,
     sharedWithRuntime: false, authSource: 'oauth' },
 };
 const DEV_ENV = { HOME: DEV_HOME, TIRION_HOME: DEV_HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', PATH: '/usr/local/bin:/usr/bin:/bin' };
@@ -173,7 +174,7 @@ function run(a) {
   if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(label)) fail('invalid label');
   const max = Number(a.get('--max-requests'));
   const cap = a.has('--complex') ? COMPLEX_TASK_CAP : TASK_CAP;
-  if (!Number.isInteger(max) || max < 1 || max > cap) fail(`max-requests must be 1..${cap}${a.has('--complex') ? '' : ' (use --complex for up to 12)'}`);
+  if (!Number.isInteger(max) || max < 1 || max > cap) fail(`max-requests must be 1..${cap}${a.has('--complex') ? '' : ` (use --complex for up to ${COMPLEX_TASK_CAP})`}`);
   const timeout = Number(a.get('--timeout') ?? 1800);
   if (!Number.isInteger(timeout) || timeout < 60 || timeout > 3600) fail('timeout must be 60..3600 seconds');
   const worktree = resolve(a.get('--worktree'));
