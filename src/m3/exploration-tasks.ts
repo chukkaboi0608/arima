@@ -22,7 +22,7 @@ export interface ExplorationSourceOptions {
   readonly missionImageIds?: ReadonlySet<string>;
 }
 export interface ExplorationSource {
-  authoritativeFindings(): readonly { readonly propertyId: string; readonly semanticKey: string; readonly finding: Finding }[];
+  authoritativeFindings(): readonly { readonly propertyId: string; readonly semanticKey: string; readonly finding: Finding; readonly instance: PropertyInstance }[];
   refill(limit: number): readonly ScheduledMissionTask[];
   summary(): { readonly planned: number; readonly adjudicated: number; readonly recovered: number; readonly plannerDigest: string;
     readonly turns: number; readonly byProperty: Readonly<Record<string, { readonly planned: number; readonly attempts: number; readonly exhausted: boolean }>> };
@@ -51,7 +51,7 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
   });
   const replayed = planner.hydrate(records);
   const adjudicated = new Set<string>();
-  const authoritative: { readonly propertyId: string; readonly semanticKey: string; readonly finding: Finding }[] = [];
+  const authoritative: { readonly propertyId: string; readonly semanticKey: string; readonly finding: Finding; readonly instance: PropertyInstance }[] = [];
   for (const event of eventsOfKinds(options.store, options.missionId, [EXPLORATION_ADJUDICATED_EVENT])) {
     let payload: Record<string, unknown> | null;
     try {
@@ -83,7 +83,7 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
         if (canonicalJson(recomputed) !== canonicalJson(finding) || payload.classification !== (finding as Finding).classification) {
           throw new Error('invalid');
         }
-        authoritative.push(Object.freeze({ propertyId: instance.propertyId, semanticKey: key, finding: recomputed }));
+        authoritative.push(Object.freeze({ propertyId: instance.propertyId, semanticKey: key, finding: recomputed, instance: instance.instance }));
       } catch { throw new Error('Invalid persisted exploration adjudication.'); }
     }
     adjudicated.add(key);
@@ -117,7 +117,7 @@ export function explorationSource(options: ExplorationSourceOptions): Exploratio
         attempt: p.attempt, findingId: finding.id, classification: finding.classification, exploratory, observed: finding.observed,
         finding, runs, runIds: [runs[0].id, runs[1].id], origin: options.origin, utcMs: (options.nowMs ?? Date.now)() });
       if (finding.classification === 'verified' || finding.classification === 'suspected') {
-        authoritative.push(Object.freeze({ propertyId: p.propertyId, semanticKey: p.semanticKey, finding }));
+        authoritative.push(Object.freeze({ propertyId: p.propertyId, semanticKey: p.semanticKey, finding, instance: p.instance }));
       }
       options.onAdjudicated?.(p.semanticKey);
       adjudicated.add(p.semanticKey);

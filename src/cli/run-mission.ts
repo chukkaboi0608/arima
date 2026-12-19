@@ -7,6 +7,7 @@ import { openMissionTaskJournal } from '../adapters/omega-durable.js';
 import { runBlackBoxInDocker } from '../local/production-m3-runner.js';
 import { runSimulatedBlackBoxExperiment } from '../m3/black-box-runner.js';
 import { explorationSource, type ExplorationSource, type RunPair } from '../m3/exploration-tasks.js';
+import { repairSource, type ConfirmedFinding, type RepairContext } from '../m3/repair-tasks.js';
 import { INSTANCE_PROPERTY_IDS } from '../m3/property-generator.js';
 import { loadPropertyApproval, type PropertyApproval } from '../m3/property-adjudication.js';
 import { approvedPropertyOracles } from '../m3/property-approval.js';
@@ -396,9 +397,14 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         approval: propertyApprovalFileSha256 ?? 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
     }
     const source = exploration;
+    const confirmed = (): readonly ConfirmedFinding[] => source?.authoritativeFindings() ?? [];
+    const repairs = source ? repairSource({ store, missionId, approval: propertyApproval, oracles: propertyOracles, confirmed,
+      context: async () => (globalThis as { __arimaRunMissionBehavioralRepair?: () => Promise<RepairContext | null> })
+        .__arimaRunMissionBehavioralRepair?.() ?? null }) : null;
     const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
       origin, tasks, taskJournal, signal: signal ?? new AbortController().signal,
-      ...(source ? { exploration: { refill: (limit: number) => source.refill(limit) } } : {}),
+      ...(source ? { exploration: { refill: (limit: number) => { const tasks = source.refill(limit);
+        return tasks.length ? tasks : repairs!.refill(limit); } } } : {}),
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
