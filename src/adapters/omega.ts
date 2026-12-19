@@ -306,6 +306,8 @@ export type ScheduledTaskOutcome =
   };
 
 export interface ScheduledMissionTask extends SchedulableTask {
+  /** Local, deterministic, side-effect-free work: an interrupted step is safely re-run. */
+  readonly deterministic?: boolean;
   readonly findingFingerprint?: string;
   /** External interrupted steps can be reconciled against ARIMA ledger evidence. */
   readonly reconcileIndeterminate?: () => 'not-started' | 'completed' | 'uncertain';
@@ -328,6 +330,8 @@ export interface ScheduledMissionTask extends SchedulableTask {
 export interface ScheduledMissionOptions {
   readonly origin: 'live' | 'simulated';
   readonly tasks: readonly ScheduledMissionTask[];
+  /** Lazily planned deterministic work, refilled while fewer than `lowWater` of its tasks are outstanding. */
+  readonly exploration?: Readonly<{ refill: (limit: number) => readonly ScheduledMissionTask[]; lowWater?: number }>;
   readonly resources: () => ResourceSnapshot;
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
@@ -708,7 +712,7 @@ export async function runScheduledMissionWorkflow(
               if (options.taskJournal && latest !== undefined) {
                 let recovery = await decideTaskRecovery({ journal: options.taskJournal, missionId: id,
                   operationId: `${opId}~${latest}`, arimaCompleted: task.operationState === 'completed' || scheduler.hasCompletedOperation(opId),
-                  effect: task.blackBox ? 'deterministic-local' : 'external' });
+                  effect: task.blackBox || task.deterministic ? 'deterministic-local' : 'external' });
                 if (recovery.action !== 'run') appendEvent('mission.task-recovery', { taskId: task.id, operationId: opId,
                   attempt: latest, decision: recovery.action, ...(recovery.action === 'uncertain' ? { reason: recovery.reason } : {}), origin });
                 if (recovery.action === 'settle-from-journal') {
@@ -763,7 +767,31 @@ export async function runScheduledMissionWorkflow(
             let finalizeReason: string | null = null;
             let deferReason: string | null = null;
 
+            const explorationIds = new Set<string>();
+            let explorationDone = false;
             for (;;) {
+              if (options.exploration && !explorationDone) {
+                const lowWater = options.exploration.lowWater ?? 2;
+                const outstanding = [...explorationIds].filter(taskId => {
+                  const pendingTask = taskById.get(taskId);
+                  if (!pendingTask) return false;
+                  const operation = pendingTask.operationId ?? pendingTask.id;
+                  return !scheduler.hasCompletedOperation(operation) && !scheduler.hasUncertainOperation(operation);
+                }).length;
+                if (outstanding < lowWater) {
+                  const added = options.exploration.refill(lowWater * 2);
+                  if (added.length === 0) explorationDone = true;
+                  for (const task of added) {
+                    if (task.kind !== 'discovery' || task.deterministic !== true || !task.execute || task.blackBox || task.requiresAi || taskById.has(task.id)) {
+                      throw new Error('Invalid exploration task.');
+                    }
+                    taskById.set(task.id, task);
+                    explorationIds.add(task.id);
+                    const operation = task.operationId ?? task.id;
+                    if (!scheduler.hasCompletedOperation(operation) && !scheduler.hasUncertainOperation(operation)) scheduler.enqueue(task);
+                  }
+                }
+              }
               if (signal?.aborted) {
                 scheduler.requestHumanStop();
               }

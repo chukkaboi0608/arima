@@ -1,0 +1,95 @@
+import { eventsOfKinds, type LedgerStore } from '../ledger/store.js';
+import type { ScheduledMissionTask, ScheduledTaskOutcome } from '../adapters/omega.js';
+import { ExplorationPlanner, type PlannedInstance, type PlannerOptions, type PlannerRecord } from './exploration-planner.js';
+import { adjudicatePropertyInstance, evaluateDerivedChecks, type EvidenceMode, type PropertyApproval } from './property-adjudication.js';
+import { deriveExpectedObservations } from './property-oracle.js';
+import type { ExperimentResult, Invariant } from './contracts.js';
+import { INSTANCE_PROPERTY_IDS, type InstancePropertyId, type PropertyInstance } from './property-generator.js';
+
+export const EXPLORATION_PLANNED_EVENT = 'm3.exploration-planned';
+export const EXPLORATION_ADJUDICATED_EVENT = 'm3.property-adjudicated';
+export type RunPair = (instance: PropertyInstance, seeds: readonly [number, number], signal?: AbortSignal) =>
+  Promise<readonly [ExperimentResult, ExperimentResult]>;
+export interface ExplorationSourceOptions {
+  readonly store: LedgerStore; readonly missionId: string; readonly baselineSha: string; readonly origin: 'live' | 'simulated';
+  readonly planner: PlannerOptions; readonly runPair: RunPair; readonly approval: PropertyApproval | null;
+  readonly oracles: readonly Invariant[]; readonly evidenceMode: EvidenceMode; readonly component?: string;
+  readonly nowMs?: () => number;
+}
+export interface ExplorationSource {
+  refill(limit: number): readonly ScheduledMissionTask[];
+  summary(): { readonly planned: number; readonly adjudicated: number; readonly recovered: number; readonly plannerDigest: string;
+    readonly turns: number; readonly byProperty: Readonly<Record<string, { readonly planned: number; readonly attempts: number; readonly exhausted: boolean }>> };
+}
+
+export function explorationSource(options: ExplorationSourceOptions): ExplorationSource {
+  const planner = new ExplorationPlanner(options.planner);
+  const append = (kind: string, payload: unknown): void => {
+    const mission = options.store.getMission(options.missionId)!;
+    options.store.appendEvent(options.missionId, mission.seq, kind, JSON.stringify(payload),
+      { state: mission.state, checkpoint: mission.checkpoint });
+  };
+  const plannedEvents = [...eventsOfKinds(options.store, options.missionId, [EXPLORATION_PLANNED_EVENT])];
+  const records = plannedEvents.map(event => {
+    const value: unknown = JSON.parse(event.payload ?? 'null');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid persisted exploration record.');
+    const row = value as Record<string, unknown>;
+    const keys = Object.keys(row).sort();
+    const expected = ['attempt', 'kind', 'plannerDigest', 'propertyId', 'semanticKey', 'turn'].sort();
+    if (JSON.stringify(keys) !== JSON.stringify(expected) || typeof row.plannerDigest !== 'string' ||
+      !Number.isInteger(row.turn) || !INSTANCE_PROPERTY_IDS.includes(row.propertyId as InstancePropertyId) ||
+      (row.kind !== 'planned' && row.kind !== 'exhausted') || !Number.isInteger(row.attempt) ||
+      !(row.semanticKey === null || typeof row.semanticKey === 'string')) throw new Error('Invalid persisted exploration record.');
+    return row as unknown as PlannerRecord;
+  });
+  const replayed = planner.hydrate(records);
+  const adjudicated = new Set<string>();
+  for (const event of eventsOfKinds(options.store, options.missionId, [EXPLORATION_ADJUDICATED_EVENT])) {
+    let key: unknown;
+    try { key = (JSON.parse(event.payload ?? 'null') as Record<string, unknown> | null)?.semanticKey; } catch { key = undefined; }
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/u.test(key) || adjudicated.has(key)) {
+      throw new Error('Invalid persisted exploration adjudication.');
+    }
+    adjudicated.add(key);
+  }
+  const pending = replayed.filter(item => !adjudicated.has(item.semanticKey));
+  const recovered = pending.length;
+  const task = (p: PlannedInstance): ScheduledMissionTask => {
+    const op = `explore-${p.semanticKey.slice(0, 32)}`;
+    const execute: NonNullable<ScheduledMissionTask['execute']> = async ({ signal }) => {
+      // The mission's ledger lease makes this source its only writer, so the set hydrated from the ledger stays exact:
+      // an instance adjudicated before an interruption is never executed or recorded twice.
+      if (adjudicated.has(p.semanticKey)) return { status: 'completed' };
+      const seeds = [p.record.turn * 2 + 1, p.record.turn * 2 + 2] as const;
+      const runs = await options.runPair(p.instance, seeds, signal);
+      const finding = adjudicatePropertyInstance({ instance: p.instance, component: options.component ?? 'transitions.core',
+        oracle: options.oracles.find(o => o.id === p.instance.oracleInvariantId), approval: options.approval,
+        baselineSha: options.baselineSha, evidenceMode: options.evidenceMode, runs });
+      const derived = deriveExpectedObservations(p.propertyId, p.instance.spec, p.instance.opIndex);
+      const model = (p.instance.spec.operations[p.instance.opIndex] as { model?: string } | undefined)?.model;
+      const exploratory = derived === null || model === undefined ? 'not-derivable' :
+        `${evaluateDerivedChecks(derived, p.instance.opIndex, model, runs[0]).status},${evaluateDerivedChecks(derived, p.instance.opIndex, model, runs[1]).status}`;
+      append(EXPLORATION_ADJUDICATED_EVENT, { semanticKey: p.semanticKey, propertyId: p.propertyId, turn: p.record.turn,
+        attempt: p.attempt, findingId: finding.id, classification: finding.classification, exploratory, observed: finding.observed,
+        runIds: [runs[0].id, runs[1].id], origin: options.origin, utcMs: (options.nowMs ?? Date.now)() });
+      adjudicated.add(p.semanticKey);
+      return { status: 'completed' };
+    };
+    return { id: op, operationId: op, kind: 'discovery', requiresAi: false, deterministic: true, novel: true,
+      estimatedDurationMs: 10_000, priority: { impact: 1, evidenceConfidence: 2, novelty: 2, riskRelevance: 1,
+        estimatedEffort: 1, repeatPenalty: 0, rationale: `deterministic exploration ${p.propertyId}` }, execute };
+  };
+  return {
+    refill(limit) {
+      const taken = pending.splice(0, limit);
+      const fresh = taken.length < limit ? planner.next(limit - taken.length) : [];
+      for (const record of planner.drainRecords()) append(EXPLORATION_PLANNED_EVENT, record);
+      return Object.freeze([...taken, ...fresh].map(task));
+    },
+    summary() {
+      const value = planner.summary();
+      return { planned: value.planned, adjudicated: adjudicated.size, recovered, plannerDigest: value.plannerDigest,
+        turns: value.turns, byProperty: value.byProperty };
+    }
+  };
+}

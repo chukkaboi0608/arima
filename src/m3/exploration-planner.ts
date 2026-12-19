@@ -116,23 +116,27 @@ export class ExplorationPlanner {
     }
   }
 
-  hydrate(records: readonly PlannerRecord[]): void {
+  hydrate(records: readonly PlannerRecord[]): readonly PlannedInstance[] {
     if (this.started) throw new Error('Exploration planner already started.');
     this.started = true;
     const before = this.pending.length;
+    const result: PlannedInstance[] = [];
     for (let i = 0; i < records.length; i++) {
       const stored = records[i];
       if (stored === undefined || stored.plannerDigest !== this.digest || stored.turn !== i ||
         (stored.kind !== 'planned' && stored.kind !== 'exhausted') || (stored.kind === 'planned' &&
           (stored.semanticKey === null || !/^[0-9a-f]{64}$/.test(stored.semanticKey))) ||
         (stored.kind === 'exhausted' && stored.semanticKey !== null)) throw new Error('Invalid exploration record.');
-      const produced = this.oneTurn().record;
-      if (produced.plannerDigest !== stored.plannerDigest || produced.turn !== stored.turn || produced.propertyId !== stored.propertyId ||
-        produced.kind !== stored.kind || produced.attempt !== stored.attempt || produced.semanticKey !== stored.semanticKey) {
+      const produced = this.oneTurn();
+      if (produced.record.plannerDigest !== stored.plannerDigest || produced.record.turn !== stored.turn || produced.record.propertyId !== stored.propertyId ||
+        produced.record.kind !== stored.kind || produced.record.attempt !== stored.attempt || produced.record.semanticKey !== stored.semanticKey) {
         throw new Error('Invalid exploration record.');
       }
+      if (produced.instance !== null) result.push({ propertyId: produced.record.propertyId, attempt: produced.record.attempt,
+        semanticKey: produced.record.semanticKey as string, instance: produced.instance, record: produced.record });
     }
     this.pending.splice(before);
+    return Object.freeze(result);
   }
 
   next(limit: number): readonly PlannedInstance[] {
