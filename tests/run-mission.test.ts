@@ -11,6 +11,7 @@ import type { MissionConfig } from '../src/contracts/mission.js';
 import { acquireBaselineBrokerLease, LedgerStore, type MissionPins } from '../src/ledger/store.js';
 import { runReportCli } from '../src/cli/report.js';
 import { closeAll } from '../src/cli/run-mission.js';
+import { openMissionTaskJournal } from '../src/adapters/omega-durable.js';
 import { verdict } from '../src/m2/judge.js';
 import { countDiscoveryOutcomes, type DiscoveryOutcome } from '../src/m3/adjudication.js';
 import type { Hypothesis, Invariant } from '../src/m3/contracts.js';
@@ -480,4 +481,43 @@ test('opt-in deterministic exploration runs through the production scheduler to 
   const again = await runMissionCli([...f.args, '--explore-seed', '3']);
   assert.equal(again.phase, 'already-terminal');
   assert.equal(events(f.ledger, f.pins.id).filter(e => e.kind === 'm3.property-adjudicated').length, adjudicated.length);
+});
+
+test('mission recovery rejects changed, omitted or newly added exploration configuration', async t => {
+  const { runMissionCli, close } = await loadCli();
+  t.after(close);
+  g.__arimaRunMissionM2 = async () => verdict('blocked', true, 'synthetic-config-not-dispatched');
+  const cases = [
+    { name: 'changed', prior: { seed: 3 }, args: ['--explore-seed', '4'] },
+    { name: 'omitted', prior: { seed: 3 }, args: [] },
+    { name: 'added', prior: null, args: ['--explore-seed', '3'] },
+    { name: 'same', prior: { seed: 3 }, args: ['--explore-seed', '3'] },
+  ] as const;
+  for (const c of cases) {
+    const f = fixture(t, `run-mission-explore-${c.name}`);
+    g.__arimaRunMissionBaseline = async () => {
+      await baseline(f.ledger, f.pins);
+      const s = new LedgerStore(f.ledger);
+      try { // what an interrupted earlier run of this mission recorded
+        const cur = s.getMission(f.pins.id)!;
+        const [kind, payload] = c.prior
+          ? ['mission.exploration-configured', { seed: c.prior.seed, saturationAttempts: 2000, origin: 'simulated' }]
+          : ['mission.task-attempt', { taskId: 't', operationId: 't', attempt: 1, epochId: 't~1', origin: 'simulated' }];
+        s.appendEvent(f.pins.id, cur.seq, kind, JSON.stringify(payload), { state: cur.state, checkpoint: cur.checkpoint });
+      } finally { s.close(); }
+      if (!c.prior) (await openMissionTaskJournal(f.ledger.replace(/\.sqlite$/u, '') + '.omega-journal.sqlite')).close();
+      return { missionId: f.pins.id, state: 'BASELINED' };
+    };
+    const run = runMissionCli([...f.args, ...c.args]);
+    if (c.name === 'same') {
+      const result = await run;
+      assert.equal(result.state, 'COMPLETED');
+      const all = events(f.ledger, f.pins.id);
+      assert.equal(all.filter(e => e.kind === 'mission.exploration-configured').length, 1); // recorded once, never re-recorded
+      assert.ok(all.some(e => e.kind === 'm3.property-adjudicated'));
+    } else {
+      await assert.rejects(run, /Exploration configuration differs from the mission's recorded exploration/u);
+      assert.equal(events(f.ledger, f.pins.id).some(e => e.kind === 'm3.exploration-planned'), false);
+    }
+  }
 });

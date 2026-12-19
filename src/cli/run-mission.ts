@@ -330,6 +330,17 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     // Deterministic exploration (opt-in): lazily planned, ledger-durable property instances on the mission's pinned image.
     // Until the operator approves the catalogue every adjudication is an ambiguity: measurement, never a finding.
     let exploration: ExplorationSource | undefined;
+    // Exploration identity is part of the mission: a restart must repeat it exactly (seed and saturation), and may neither
+    // drop exploration that has started nor add exploration to a mission that ran without it.
+    const priorExploration = [...eventsOfKinds(store, missionId, ['mission.exploration-configured'])]
+      .map(event => JSON.parse(event.payload ?? 'null') as { seed?: unknown; saturationAttempts?: unknown } | null);
+    const explorationStarted = priorExploration.length > 0 ||
+      eventsOfKinds(store, missionId, ['m3.exploration-planned']).next().done !== true;
+    if (priorExploration.some(prior => prior?.seed !== exploreSeed || prior?.saturationAttempts !== EXPLORATION_SATURATION_ATTEMPTS) ||
+        (explorationStarted && exploreSeed === null) ||
+        (exploreSeed !== null && !explorationStarted && eventsOfKinds(store, missionId, ['mission.task-attempt']).next().done !== true)) {
+      throw new Error('Exploration configuration differs from the mission\'s recorded exploration.');
+    }
     if (exploreSeed !== null) {
       const discoveryImage = image;
       if (origin === 'live' && !discoveryImage) throw new Error('Live exploration requires the mission discovery image.');
@@ -344,7 +355,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       exploration = explorationSource({ store, missionId, baselineSha: pinnedSha, origin, planner, runPair, approval: null,
         oracles: invariants, evidenceMode: origin === 'live' ? 'production' : 'fixture' });
       const m = store.getMission(missionId)!;
-      store.appendEvent(missionId, m.seq, 'mission.exploration-configured', JSON.stringify({ seed: exploreSeed,
+      if (priorExploration.length === 0) store.appendEvent(missionId, m.seq, 'mission.exploration-configured', JSON.stringify({ seed: exploreSeed,
         saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: INSTANCE_PROPERTY_IDS,
         plannerDigest: exploration.summary().plannerDigest, recovered: exploration.summary().recovered,
         approval: 'none', origin }), { state: m.state, checkpoint: m.checkpoint });

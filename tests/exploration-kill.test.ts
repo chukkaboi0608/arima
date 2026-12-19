@@ -26,6 +26,13 @@ function crash(dir: string, kill: ExploreKill): void {
   assert.equal(result.signal, 'SIGKILL', result.stderr);
 }
 
+const byText = (a: string, b: string): number => a.localeCompare(b);
+// The exact semantic-key inventory: planned keys and adjudicated keys must both equal the uninterrupted run's.
+const keySet = (events: Events) => ({
+  planned: planned(events).map(item => String(item.semanticKey)).sort(byText),
+  adjudicated: adjudicated(events).map(item => String(item.semanticKey)).sort(byText),
+});
+
 function assertAdjudicatedOnce(events: Events): void {
   const keys = planned(events).map(item => item.semanticKey);
   const found = adjudicated(events).map(item => item.semanticKey);
@@ -69,7 +76,7 @@ test('killed after-plan: restart completes and every planned behaviour is adjudi
   const baselineDir = scenario(t);
   const baseline = await runExplorationMission(baselineDir, 'none');
   assert.equal(baseline.terminalState, 'COMPLETED');
-  assert.equal(planned(events).length, planned(ledgerEvents(baselineDir)).length);
+  assert.deepEqual(keySet(events), keySet(ledgerEvents(baselineDir))); // the exact behaviour inventory, not just its size
   assert.equal(pairLog(dir).done.length, adjudicated(events).length);
 });
 
@@ -88,7 +95,7 @@ for (const kill of ['during-run', 'after-adjudication', 'after-step'] as const) 
     const baselineDir = scenario(t);
     const baseline = await runExplorationMission(baselineDir, 'none');
     assert.equal(baseline.terminalState, 'COMPLETED');
-    assert.equal(planned(events).length, planned(ledgerEvents(baselineDir)).length);
+    assert.deepEqual(keySet(events), keySet(ledgerEvents(baselineDir))); // the exact behaviour inventory, not just its size
     const log = pairLog(dir);
     const results = adjudicated(events);
     // The interrupted instance is settled exactly once, whichever boundary the crash hit.
