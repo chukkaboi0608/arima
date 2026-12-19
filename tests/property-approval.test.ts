@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PROPERTY_BASELINE_SHA } from '../src/m3/property-catalogue.js';
-import { approvedPropertyOracles } from '../src/m3/property-approval.js';
+import { approvedPropertyOracles, PYTRANSITIONS_V1_TARGET } from '../src/m3/property-approval.js';
 import { catalogueDigest, findProperty, propertyDefinitionDigest } from '../src/m3/property-oracle.js';
-import { parsePropertyApproval } from '../src/m3/property-adjudication.js';
+import { parsePropertyApproval, type ApprovalTarget, type PropertyApproval } from '../src/m3/property-adjudication.js';
 import { isAuthoritativeOracle } from '../src/m3/contracts.js';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +19,51 @@ const approvalFor = (entries: readonly { id: string; definitionSha256: string }[
   parsePropertyApproval(JSON.stringify({ schemaVersion: 2, baselineSha: PROPERTY_BASELINE_SHA, catalogueSha256: catalogueDigest(),
     approvedBy: 'operator', approvedUtc: '2026-12-19T20:00:00Z', approvedProperties: entries, ...overrides }));
 const entry = (id: string, digest = propertyDefinitionDigest(findProperty(id)!)) => ({ id, definitionSha256: digest });
+
+test('schema 4 binds repository identity and legacy upstream compatibility is exact', () => {
+  const properties = [entry('P-N1-first-match-wins')];
+  const target = PYTRANSITIONS_V1_TARGET;
+  const asSchema4 = (targetValue: unknown = target, extra: Record<string, unknown> = {}) => approvalFor(properties, {
+    schemaVersion: 4, target: targetValue, ...extra,
+  });
+  const schema2 = approvalFor(properties);
+  const schema4 = asSchema4();
+  assert.deepEqual(approvedPropertyOracles(schema4, 'a'.repeat(64), target).map(value => value.id),
+    approvedPropertyOracles(schema2, 'a'.repeat(64), target).map(value => value.id));
+  assert.deepEqual(parsePropertyApproval(JSON.stringify({ schemaVersion: 2, baselineSha: PROPERTY_BASELINE_SHA,
+    catalogueSha256: catalogueDigest(), approvedBy: 'operator', approvedUtc: '2026-12-19T20:00:00Z',
+    approvedProperties: properties })).target, { kind: 'upstream' });
+
+  const seeded = { kind: 'seeded-benchmark', benchmarkId: 'sd-001', treeSha256: 'd'.repeat(64), seedSha256: 'e'.repeat(64) } as const;
+  const benchmark = approvalFor(properties, { schemaVersion: 3, target: { ...seeded, derivedFromSha: PROPERTY_BASELINE_SHA } });
+  const refused: (readonly [PropertyApproval, ApprovalTarget])[] = [
+    [schema4, { kind: 'upstream' }], [schema4, seeded], [benchmark, target],
+    ...([['repository', 'other/repo'], ['commitSha', 'b'.repeat(40)], ['treeSha256', 'e'.repeat(64)],
+      ['adapterId', 'other-adapter'], ['adapterVersion', '2']] as const).map(([key, value]) =>
+      [schema4, { ...target, [key]: value }] as readonly [PropertyApproval, ApprovalTarget]),
+  ];
+  for (const [approval, requested] of refused) {
+    assert.throws(() => approvedPropertyOracles(approval, 'a'.repeat(64), requested), /does not bind this target/u);
+  }
+  assert.equal(approvedPropertyOracles(schema2, 'a'.repeat(64), { kind: 'upstream' }).length, 1);
+  assert.equal(approvedPropertyOracles(schema2, 'a'.repeat(64), target).length, 1);
+  for (const [key, value] of [['repository', 'other/repo'], ['commitSha', 'b'.repeat(40)], ['treeSha256', 'e'.repeat(64)],
+    ['adapterId', 'other-adapter'], ['adapterVersion', '2']] as const) {
+    assert.throws(() => approvedPropertyOracles(schema2, 'a'.repeat(64), { ...target, [key]: value }), /does not bind this target/u);
+  }
+  for (const invalid of [
+    { ...target, commitSha: 'b'.repeat(40) },
+    { ...target, treeSha256: 'F'.repeat(64) },
+    (() => { const { adapterVersion: _version, ...missing } = target; return missing; })(),
+    { ...target, extra: true },
+    { ...target, repository: 'transitions' },
+  ]) assert.throws(() => asSchema4(invalid), /Invalid property approval/u);
+
+  const schema3 = parsePropertyApproval(JSON.stringify({ schemaVersion: 3, baselineSha: PROPERTY_BASELINE_SHA,
+    catalogueSha256: catalogueDigest(), approvedBy: 'operator', approvedUtc: '2026-12-19T20:00:00Z',
+    approvedProperties: properties, target: { ...seeded, derivedFromSha: PROPERTY_BASELINE_SHA } }));
+  assert.deepEqual(schema3.target, seeded);
+});
 
 test('approved definitions establish authoritative oracle invariants', () => {
   const sha = 'a'.repeat(64);

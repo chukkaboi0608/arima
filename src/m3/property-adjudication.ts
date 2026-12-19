@@ -10,10 +10,18 @@ import type { InstanceCheck, PropertyInstance } from './property-generator.js';
  * approvals authorize only one seeded benchmark target: an immutable tree derived from the pinned baseline by a recorded seed. */
 export type ApprovalTarget =
   | Readonly<{ kind: 'upstream' }>
-  | Readonly<{ kind: 'seeded-benchmark'; benchmarkId: string; treeSha256: string; seedSha256: string }>;
+  | Readonly<{ kind: 'seeded-benchmark'; benchmarkId: string; treeSha256: string; seedSha256: string }>
+  | Readonly<{ kind: 'repository'; repository: string; commitSha: string; treeSha256: string; adapterId: string;
+      adapterVersion: string }>;
 export function sameApprovalTarget(a: ApprovalTarget, b: ApprovalTarget): boolean {
-  if (a.kind === 'upstream' || b.kind === 'upstream') return a.kind === b.kind;
-  return a.benchmarkId === b.benchmarkId && a.treeSha256 === b.treeSha256 && a.seedSha256 === b.seedSha256;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'upstream') return true;
+  if (a.kind === 'seeded-benchmark' && b.kind === 'seeded-benchmark') {
+    return a.benchmarkId === b.benchmarkId && a.treeSha256 === b.treeSha256 && a.seedSha256 === b.seedSha256;
+  }
+  return a.kind === 'repository' && b.kind === 'repository' && a.repository === b.repository &&
+    a.commitSha === b.commitSha && a.treeSha256 === b.treeSha256 && a.adapterId === b.adapterId &&
+    a.adapterVersion === b.adapterVersion;
 }
 export interface PropertyApproval {
   readonly baselineSha: string;
@@ -27,9 +35,17 @@ export function parsePropertyApproval(raw: string): PropertyApproval {
     const parsed = JSON.parse(raw) as unknown;
     const version = parsed !== null && typeof parsed === 'object' ? (parsed as { schemaVersion?: unknown }).schemaVersion : undefined;
     const base = ['schemaVersion', 'baselineSha', 'catalogueSha256', 'approvedBy', 'approvedUtc', 'approvedProperties'] as const;
-    const data = version === 3 ? exact(parsed, ...base, 'target') : exact(parsed, ...base);
+    const data = version === 3 || version === 4 ? exact(parsed, ...base, 'target') : exact(parsed, ...base);
     let target: ApprovalTarget = Object.freeze({ kind: 'upstream' });
-    if (version === 3) {
+    if (version === 4) {
+      const t = exact((data as Record<string, unknown>).target, 'kind', 'repository', 'commitSha', 'treeSha256', 'adapterId', 'adapterVersion');
+      if (t.kind !== 'repository' || !matches(t.repository, /^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,100}$/u) ||
+          !matches(t.commitSha, /^[0-9a-f]{40}$/u) || t.commitSha !== data.baselineSha ||
+          !matches(t.treeSha256, /^[0-9a-f]{64}$/u) || !matches(t.adapterId, /^[a-z0-9][a-z0-9-]{0,63}$/u) ||
+          !matches(t.adapterVersion, /^[0-9]{1,4}$/u)) throw new Error('invalid');
+      target = Object.freeze({ kind: 'repository', repository: t.repository as string, commitSha: t.commitSha as string,
+        treeSha256: t.treeSha256 as string, adapterId: t.adapterId as string, adapterVersion: t.adapterVersion as string });
+    } else if (version === 3) {
       const t = exact((data as Record<string, unknown>).target, 'kind', 'benchmarkId', 'derivedFromSha', 'treeSha256', 'seedSha256');
       if (t.kind !== 'seeded-benchmark' || !matches(t.benchmarkId, /^[a-z0-9][a-z0-9-]{0,31}$/u) || t.derivedFromSha !== data.baselineSha ||
           typeof t.treeSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(t.treeSha256) ||
