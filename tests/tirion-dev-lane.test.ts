@@ -154,3 +154,33 @@ test('only one development session at a time', t => {
   writeFileSync(join(l.home, 'dev-lane.lock'), 'held');
   assert.match(l.run(['--max-requests', '4', '--dry-run']).stderr, /another run holds/);
 });
+
+test('accounting separates settled, uncertain and outstanding runs and reports anomalies', t => {
+  const l = lane(t);
+  const accounting = () => {
+    const r = spawnSync(process.execPath, [WRAPPER, '--accounting', '--provider', 'chatgpt'], {
+      encoding: 'utf8', env: { ...process.env, ARIMA_TIRION_DEV_HOME: l.home, ARIMA_RUNTIME_LEDGER_ROOT: join(l.root, 'none') },
+    });
+    return { status: r.status, report: JSON.parse(r.stdout) as Record<string, unknown> };
+  };
+  l.seed([
+    { event: 'reserved', id: 'ok', day: today(), provider: 'chatgpt', reserved: 12 },
+    { event: 'settled', id: 'ok', day: today(), provider: 'chatgpt', reportedRequests: 5, sessionId: 'sess_a', outcome: 'completed', problems: [] },
+    { event: 'reserved', id: 'lost-receipt', day: today(), provider: 'chatgpt', reserved: 8 },
+    { event: 'settled', id: 'lost-receipt', day: today(), provider: 'chatgpt', reportedRequests: null, uncertain: 'no receipt' },
+    { event: 'reserved', id: 'crashed', day: today(), provider: 'chatgpt', reserved: 6 },
+    { event: 'reserved', id: 'old', day: '2000-01-01', provider: 'chatgpt', reserved: 16 },
+  ]);
+  const clean = accounting();
+  assert.equal(clean.status, 0);
+  assert.deepEqual([clean.report.settled, clean.report.uncertain, clean.report.outstanding],
+    [{ runs: 1, requests: 5 }, { runs: 1, chargedReservations: 8 }, { runs: 1, chargedReservations: 6 }]);
+  assert.deepEqual([clean.report.charged, clean.report.cap, clean.report.remaining], [19, 120, 101]);
+  assert.deepEqual(clean.report.anomalies, []);
+  // The cap check charges exactly what the accounting reports.
+  assert.equal((JSON.parse(l.run(['--max-requests', '4', '--dry-run']).stdout) as Record<string, unknown>).devUsed, 19);
+  l.seed([{ event: 'settled', id: 'orphan', day: today(), provider: 'chatgpt', reportedRequests: 2 }]);
+  const odd = accounting();
+  assert.equal(odd.status, 3);
+  assert.deepEqual(odd.report.anomalies, [{ id: 'orphan', problem: 'settlement-without-reservation' }]);
+});

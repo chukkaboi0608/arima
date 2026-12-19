@@ -97,17 +97,67 @@ function devLedger() {
   return readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-export function devUsage(records, day, provider) {
+/** Exact accounting of one provider's development usage on one UTC day, from the durable ledger.
+ * A run is settled when a valid receipt reported its attempts (it is charged those attempts),
+ * uncertain when it settled without a valid receipt (charged its whole reservation) and
+ * outstanding when no settlement exists, e.g. a crash or a run in progress (charged its whole
+ * reservation). Records that cannot be matched are reported as anomalies, never silently dropped. */
+export function devAccounting(records, day, provider) {
   const runs = new Map();
+  const anomalies = [];
   for (const e of records) {
     if (e.day !== day || e.provider !== provider) continue;
-    if (e.event === 'reserved') runs.set(e.id, e.reserved);
-    // Only a valid receipt replaces the reservation; an uncertain run keeps its full reservation.
-    if (e.event === 'settled' && runs.has(e.id) && Number.isInteger(e.reportedRequests) && e.reportedRequests >= 0) {
-      runs.set(e.id, e.reportedRequests);
+    if (e.event === 'reserved') {
+      if (runs.has(e.id)) anomalies.push({ id: e.id, problem: 'duplicate-reservation' });
+      runs.set(e.id, { id: e.id, label: e.label ?? null, model: e.model ?? null, reserved: e.reserved, state: 'outstanding',
+        charged: e.reserved, reportedRequests: null, sessionId: null, outcome: null, problems: [] });
+    } else if (e.event === 'settled') {
+      const run = runs.get(e.id);
+      if (!run) { anomalies.push({ id: e.id, problem: 'settlement-without-reservation' }); continue; }
+      if (run.state !== 'outstanding') anomalies.push({ id: e.id, problem: 'duplicate-settlement' });
+      // Only a valid receipt replaces the reservation; an uncertain run keeps its full reservation.
+      const valid = Number.isInteger(e.reportedRequests) && e.reportedRequests >= 0;
+      Object.assign(run, valid
+        ? { state: 'settled', charged: e.reportedRequests, reportedRequests: e.reportedRequests, sessionId: e.sessionId ?? null,
+            outcome: e.outcome ?? null, problems: e.problems ?? [] }
+        : { state: 'uncertain', charged: run.reserved, reportedRequests: null, uncertain: e.uncertain ?? null });
     }
   }
-  return [...runs.values()].reduce((a, b) => a + b, 0);
+  const list = [...runs.values()];
+  const sum = (state, field) => list.filter(r => r.state === state).reduce((a, r) => a + r[field], 0);
+  const count = state => list.filter(r => r.state === state).length;
+  return {
+    day, provider, runs: list, anomalies,
+    settled: { runs: count('settled'), requests: sum('settled', 'charged') },
+    uncertain: { runs: count('uncertain'), chargedReservations: sum('uncertain', 'charged') },
+    outstanding: { runs: count('outstanding'), chargedReservations: sum('outstanding', 'charged') },
+    charged: list.reduce((a, r) => a + r.charged, 0),
+    providerLimitReported: records.some(e => e.event === 'provider-limit' && e.day === day && e.provider === provider),
+  };
+}
+
+export function devUsage(records, day, provider) {
+  return devAccounting(records, day, provider).charged;
+}
+
+/** `--accounting --provider P [--day YYYY-MM-DD]`: read-only; makes no provider request and takes no lock. */
+function accounting(argv) {
+  const out = new Map();
+  for (let i = 0; i < argv.length; i++) {
+    if (!['--provider', '--day'].includes(argv[i]) || argv[i + 1] === undefined || out.has(argv[i])) fail(`invalid argument ${argv[i]}`);
+    out.set(argv[i], argv[++i]);
+  }
+  const providerName = out.get('--provider');
+  const provider = Object.hasOwn(PROVIDERS, providerName ?? '') ? PROVIDERS[providerName] : fail('unknown provider');
+  const day = out.get('--day') ?? new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) fail('invalid day');
+  const report = devAccounting(devLedger(), day, providerName);
+  const runtime = provider.sharedWithRuntime ? runtimeUsage(day) : 0;
+  const lockHeldBy = existsSync(LOCK) ? readFileSync(LOCK, 'utf8').trim() || 'unknown' : null;
+  console.log(JSON.stringify({ ...report, runtimeCharged: runtime, cap: provider.dailyCap,
+    remaining: report.providerLimitReported ? 0 : Math.max(0, provider.dailyCap - report.charged - runtime),
+    lockHeldBy }, null, 2));
+  return report.anomalies.length || lockHeldBy !== null ? 3 : 0;
 }
 
 function runtimeUsage(day) {
@@ -247,7 +297,8 @@ function run(a) {
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    process.exitCode = run(parseArgs(process.argv.slice(2)));
+    const argv = process.argv.slice(2);
+    process.exitCode = argv[0] === '--accounting' ? accounting(argv.slice(1)) : run(parseArgs(argv));
   } catch (error) {
     console.error(`tirion-dev: ${error instanceof LaneError ? error.message : 'unexpected failure'}`);
     process.exitCode = 2;
