@@ -29,7 +29,6 @@ export interface PropertyInstance {
 }
 
 const freeze = <T extends object>(value: T): Readonly<T> => Object.freeze(value);
-const optional = <T extends object>(value: T): T => value;
 
 export function createRng(seed: number): () => number {
   let a = seed >>> 0;
@@ -58,8 +57,8 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
   const okCallback = (): 'record' | undefined => pick(2) === 0 ? undefined : 'record';
   const target: Array<Record<string, string | null | undefined>> = [];
   const add = (dest: string | null, guard: string | undefined, callback: string | undefined): void => {
-    target.push(optional({ trigger: 'ev', source, dest, ...(guard === undefined ? {} : { guard }),
-      ...(callback === undefined ? {} : { callback }) }));
+    target.push({ trigger: 'ev', source, dest, ...(guard === undefined ? {} : { guard }),
+      ...(callback === undefined ? {} : { callback }) });
   };
   let count = 1;
   if (propertyId === 'P-I2-false-condition-halts' || queued) count = 1 + pick(2);
@@ -95,14 +94,25 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
   const dest = target[0]?.dest;
   const checks: InstanceCheck[] = (() => {
     switch (propertyId) {
-      case 'P-I1-unconditional-enters-dest': return [{ field: 'returned', expectedValue: true }, { field: 'state', expectedValue: dest as string }];
-      case 'P-I2-false-condition-halts': return [{ field: 'returned', expectedValue: false }, { field: 'state', expectedValue: source }];
-      case 'P-I3-queued-returns-true': return [{ field: 'returned', expectedValue: true }, { field: 'state', expectedValue: source }];
-      case 'P-I4-internal-keeps-state': return [{ field: 'state', expectedValue: source }, { field: 'traceIncludes', expectedValue: 'before:ev' }, { field: 'traceIncludes', expectedValue: 'after:ev' }];
-      case 'P-I5-reflexive-same-state': return [{ field: 'state', expectedValue: source }, { field: 'traceIncludes', expectedValue: 'after:ev' }];
-      case 'P-I6-after-runs-on-success': return [{ field: 'state', expectedValue: dest as string }, { field: 'traceIncludes', expectedValue: 'after:ev' }];
-      case 'P-I7-before-exception-halts': return [{ field: 'state', expectedValue: source }, { field: 'exceptionCategory', expectedValue: 'controlled_before_change' }];
-      case 'P-I8-after-exception-keeps-change': return [{ field: 'state', expectedValue: dest as string }, { field: 'exceptionCategory', expectedValue: 'controlled_after_change' }];
+      case 'P-I1-unconditional-enters-dest':
+        return [{ field: 'returned', expectedValue: true }, { field: 'state', expectedValue: dest as string }];
+      case 'P-I2-false-condition-halts':
+        return [{ field: 'returned', expectedValue: false }, { field: 'state', expectedValue: source }];
+      case 'P-I3-queued-returns-true':
+        return [{ field: 'returned', expectedValue: true }, { field: 'state', expectedValue: source }];
+      case 'P-I4-internal-keeps-state':
+        return [{ field: 'state', expectedValue: source }, { field: 'traceIncludes', expectedValue: 'before:ev' },
+          { field: 'traceIncludes', expectedValue: 'after:ev' }];
+      case 'P-I5-reflexive-same-state':
+        return [{ field: 'state', expectedValue: source }, { field: 'traceIncludes', expectedValue: 'after:ev' }];
+      case 'P-I6-after-runs-on-success':
+        return [{ field: 'state', expectedValue: dest as string }, { field: 'traceIncludes', expectedValue: 'after:ev' }];
+      case 'P-I7-before-exception-halts':
+        return [{ field: 'state', expectedValue: source },
+          { field: 'exceptionCategory', expectedValue: 'controlled_before_change' }];
+      case 'P-I8-after-exception-keeps-change':
+        return [{ field: 'state', expectedValue: dest as string },
+          { field: 'exceptionCategory', expectedValue: 'controlled_after_change' }];
     }
   })();
   const first = checks[0] as InstanceCheck;
@@ -134,7 +144,8 @@ export function instancePreconditionsHold(instance: PropertyInstance): boolean {
     const op = spec.operations[i];
     if (op === undefined) return false;
     if (op.op === 'trigger' && op.model !== target.model) return false;
-    if (op.op !== 'trigger' || op.model !== target.model) continue;
+    if (op.op === 'add_model' || op.op === 'remove_model') return false;
+    if (op.op !== 'trigger') continue;
     const matches = spec.transitions.filter(rule => rule.trigger === op.trigger && rule.source === state);
     if (matches.length !== 1) return false;
     const rule = matches[0];
@@ -147,16 +158,21 @@ export function instancePreconditionsHold(instance: PropertyInstance): boolean {
     (rule.guard === undefined || rule.guard === 'allow') && (rule.callback === undefined || rule.callback === 'record');
   switch (propertyId) {
     case 'P-I1-unconditional-enters-dest':
-    case 'P-I6-after-runs-on-success': return rules.length === 1 && rules[0]?.dest !== null && rules[0]?.dest !== state && simple(rules[0]);
+    case 'P-I6-after-runs-on-success':
+      return rules.length === 1 && rules[0]?.dest !== null && rules[0]?.dest !== state && simple(rules[0]);
     case 'P-I2-false-condition-halts':
     case 'P-I3-queued-returns-true': return rules.length > 0 && rules.every(rule => rule.guard === 'deny' &&
       (rule.callback === undefined || rule.callback === 'record'));
     case 'P-I4-internal-keeps-state': return rules.length === 1 && rules[0]?.dest === null && simple(rules[0]);
     case 'P-I5-reflexive-same-state': return rules.length === 1 && rules[0]?.dest === state && simple(rules[0]);
-    case 'P-I7-before-exception-halts': return rules.length === 1 && rules[0]?.dest !== null && simpleCallback(rules[0], 'throw_before_change') &&
-      (rules[0]?.guard === undefined || rules[0]?.guard === 'allow');
-    case 'P-I8-after-exception-keeps-change': return rules.length === 1 && rules[0]?.dest !== null && rules[0]?.dest !== state &&
-      simpleCallback(rules[0], 'throw_after_change') && (rules[0]?.guard === undefined || rules[0]?.guard === 'allow');
+    case 'P-I7-before-exception-halts':
+      return rules.length === 1 && rules[0]?.dest !== null &&
+        simpleCallback(rules[0], 'throw_before_change') &&
+        (rules[0]?.guard === undefined || rules[0]?.guard === 'allow');
+    case 'P-I8-after-exception-keeps-change':
+      return rules.length === 1 && rules[0]?.dest !== null && rules[0]?.dest !== state &&
+        simpleCallback(rules[0], 'throw_after_change') &&
+        (rules[0]?.guard === undefined || rules[0]?.guard === 'allow');
   }
 }
 

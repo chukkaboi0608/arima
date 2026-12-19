@@ -39,6 +39,17 @@ test('precondition checker rejects tampered instances', () => {
   const queued = [...enumerateInstances('P-I3-queued-returns-true', 1, 1)][0];
   assert.ok(queued);
   assert.equal(instancePreconditionsHold({ ...queued, spec: { ...queued.spec, queued: false } } as never), false);
+  const prefixed = [...enumerateInstances('P-I1-unconditional-enters-dest', 1, 50)]
+    .find(instance => instance.opIndex >= 1);
+  assert.ok(prefixed);
+  const copy = {
+    ...prefixed,
+    spec: {
+      ...prefixed.spec,
+      operations: [{ op: 'remove_model' as const, model: 'm0' }, ...prefixed.spec.operations.slice(1)],
+    },
+  };
+  assert.equal(instancePreconditionsHold(copy as never), false);
 });
 
 test('checks hold on the reference simulator for supported properties', () => {
