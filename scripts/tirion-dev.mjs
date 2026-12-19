@@ -33,12 +33,40 @@ const MAIN_CHECKOUT = resolve(fileURLToPath(import.meta.url), '..', '..');
 const LEDGER = join(DEV_HOME, 'dev-ledger.jsonl');
 const LOCK = join(DEV_HOME, 'dev-lane.lock');
 const EVIDENCE = join(DEV_HOME, 'evidence');
-// Operator decisions: Google up to 60 requests per UTC day, zero paid (2026-12-19). ChatGPT use is
-// not authorized yet, so its cap stays 0 until the operator sets one.
+// Operator decisions (2026-12-19): ChatGPT OAuth is the development provider, with an initial
+// validation allocation of 10 requests (raised to 60/day only after validation is accepted). Gemini
+// is reserved for ARIMA runtime missions: its development cap is 0.
 const PROVIDERS = {
-  google: { profile: 'google', model: 'gemini-3.5-flash-lite', configSet: 'arima_dev', dailyCap: 60, sharedWithRuntime: true },
-  chatgpt: { profile: 'chatgpt', model: 'gpt-6.2-sol', configSet: 'arima_dev_chatgpt', dailyCap: 0, sharedWithRuntime: false },
+  // receiptProvider: what Tirion's result JSON reports as `provider` (the service, not the profile name).
+  google: { profile: 'google', receiptProvider: 'google', model: 'gemini-3.5-flash-lite', configSet: 'arima_dev', dailyCap: 0,
+    sharedWithRuntime: true, authSource: 'stored (User)' },
+  chatgpt: { profile: 'chatgpt', receiptProvider: 'openai_codex', model: 'gpt-6.2-sol', configSet: 'arima_dev_chatgpt', dailyCap: 10,
+    sharedWithRuntime: false, authSource: 'oauth' },
 };
+const DEV_ENV = { HOME: DEV_HOME, TIRION_HOME: DEV_HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', PATH: '/usr/local/bin:/usr/bin:/bin' };
+
+// Refuse to dispatch unless the isolated home has no MCP servers, strictly valid settings with zero
+// retries, and the expected authentication source for the provider. Runs no model request.
+function preflight(provider) {
+  const inspect = args => {
+    const r = spawnSync(TIRION, args, { env: DEV_ENV, encoding: 'utf8', timeout: 60_000 });
+    try { return JSON.parse(r.stdout).data; } catch { return fail(`preflight could not read: tirion ${args.join(' ')}`); }
+  };
+  const mcp = inspect(['mcp', 'list', '--json']);
+  if (!Array.isArray(mcp) || mcp.length !== 0) fail('dev-role home must have no MCP servers');
+  const valid = inspect(['--config-set', provider.configSet, 'config', 'validate', '--strict', '--json']);
+  if (valid?.ok !== true) fail('dev-role settings fail strict validation');
+  const settings = readFileSync(join(DEV_HOME, 'config', 'user-settings.toml'), 'utf8');
+  if (/^\s*\[mcp|sonar/imu.test(settings)) fail('dev-role settings must not configure MCP or Sonar');
+  const section = settings.split(/^\[/mu).find(part => part.startsWith(`provider_profiles.${provider.profile}]`)) ?? '';
+  for (const key of ['request_max_retries', 'stream_reconnect_max_retries_without_progress', 'stream_connect_failure_retry_window_ms',
+    'capacity_retry_window_ms']) {
+    if (!new RegExp(`^${key} = 0$`, 'mu').test(section)) fail(`dev-role ${provider.profile} profile must set ${key} = 0`);
+  }
+  const auth = inspect(['auth', 'status', '--json'])?.statuses?.find(x => x.provider === provider.profile);
+  if (auth?.status !== 'ok' || auth.effective_source !== provider.authSource) fail(`dev-role ${provider.profile} authentication is not ready`);
+  return { mcpServers: 0, strict: true, retries: 0, auth: auth.effective_source };
+}
 
 class LaneError extends Error {}
 const fail = message => { throw new LaneError(message); };
@@ -115,7 +143,10 @@ export function readReceipt(text, provider, max) {
   const restrictions = r.effective_restrictions ?? {};
   const problems = [];
   if (r.schema_version !== 1) problems.push('schema');
-  if (r.provider !== provider.profile || r.effective_model !== provider.model) problems.push('model');
+  if (r.provider !== provider.receiptProvider || r.configured_model !== provider.model || r.effective_model !== provider.model) {
+    problems.push('model');
+  }
+  if (r.permissions?.mode !== 'fail-on-ask' || r.permissions?.auto_approved !== 0) problems.push('permissions');
   if (r.sandbox_degraded !== false) problems.push('sandbox-degraded');
   if (r.approval_bypass !== false) problems.push('approval-bypass');
   if (restrictions.max_model_requests !== max || restrictions.no_subagents !== true) problems.push('restrictions');
@@ -148,7 +179,8 @@ function run(a) {
     const runtime = provider.sharedWithRuntime ? runtimeUsage(day) : 0;
     const summary = { provider: providerName, day, devUsed: dev, runtimeUsed: runtime, cap: provider.dailyCap, requested: max };
     if (dev + runtime + max > provider.dailyCap) fail(`daily cap: ${JSON.stringify(summary)}`);
-    if (a.has('--dry-run')) { console.log(JSON.stringify({ dryRun: true, ...summary, head })); return 0; }
+    const checks = preflight(provider);
+    if (a.has('--dry-run')) { console.log(JSON.stringify({ dryRun: true, ...summary, head, checks })); return 0; }
 
     const id = `${started.toISOString().replace(/[:.]/g, '')}-${label}`;
     const dir = join(EVIDENCE, id);
@@ -158,7 +190,7 @@ function run(a) {
     writeSync(lock, id);
     fsyncSync(lock);
     appendDurable({ event: 'reserved', id, day, provider: providerName, model: provider.model, reserved: max, label, worktree,
-      head, taskSha256: createHash('sha256').update(task).digest('hex'), utc: started.toISOString() });
+      head, checks, taskSha256: createHash('sha256').update(task).digest('hex'), utc: started.toISOString() });
     release = false; // from here a crash leaves the lock for an operator to reconcile
 
     const taskFd = openSync(taskPath, 'r');
@@ -167,7 +199,7 @@ function run(a) {
       '--max-model-requests', String(max), '--build-provider-profile', provider.profile, '--build-base-model', provider.model,
       '--session-storage-dir', join(dir, 'sessions'), '--timeout', String(timeout), '--format', 'result-json', '--prompt', '-'], {
       cwd: worktree, stdio: [taskFd, 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: (timeout + 60) * 1000,
-      env: { HOME: DEV_HOME, TIRION_HOME: DEV_HOME, TMPDIR: process.env.TMPDIR ?? '/tmp', PATH: '/usr/local/bin:/usr/bin:/bin' },
+      env: DEV_ENV,
     });
     closeSync(taskFd);
     writeFileSync(join(dir, 'result.json'), child.stdout ?? '', { mode: 0o600 });
