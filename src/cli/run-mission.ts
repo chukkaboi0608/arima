@@ -4,14 +4,11 @@ import { dirname } from 'node:path';
 import { buildBaselineImage, type BaselineImage } from '../adapters/baseline-image.js';
 import { discoveryImageDecision, imageContentIdentity } from '../adapters/discovery-image-identity.js';
 import { openMissionTaskJournal } from '../adapters/omega-durable.js';
-import { runBlackBoxInDocker } from '../local/production-m3-runner.js';
-import { productionTraceView, runSimulatedBlackBoxExperiment } from '../m3/black-box-runner.js';
+import { PYTRANSITIONS_ADAPTER } from '../targets/pytransitions.js';
 import { behavioralRepairContext, simulatedMissionFault } from './mission-stage-ports.js';
 import { explorationSource, type ExplorationSource, type RunPair } from '../m3/exploration-tasks.js';
 import { repairSource, type ConfirmedFinding } from '../m3/repair-tasks.js';
-import { INSTANCE_PROPERTY_IDS } from '../m3/property-generator.js';
 import { loadPropertyApproval, type PropertyApproval } from '../m3/property-adjudication.js';
-import { approvedPropertyOracles } from '../m3/property-approval.js';
 import { catalogueDigest } from '../m3/property-oracle.js';
 import { baselineLifetimeOperation, type BaselineJournalBinding } from '../adapters/baseline-lifetime.js';
 import { cleanupBaselineOwnership, validateBaselineOwnershipDescriptor } from '../adapters/baseline-ownership.js';
@@ -259,13 +256,14 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     let propertyApproval: PropertyApproval | null = null;
     let propertyApprovalFileSha256: string | null = null;
     let propertyOracles: readonly Invariant[] = [];
+    const target = PYTRANSITIONS_ADAPTER;
     if (approvalPathForProperties !== undefined) {
       // The operator root is the directory holding the mission approval, never the property file's own directory.
       const loaded = loadPropertyApproval(approvalPathForProperties, dirname(approvalPath));
       propertyApproval = loaded.approval;
       propertyApprovalFileSha256 = loaded.fileSha256;
       // run-mission only investigates the pinned upstream target: a seeded-benchmark approval is refused here.
-      propertyOracles = approvedPropertyOracles(loaded.approval, loaded.fileSha256, { kind: 'upstream' });
+      propertyOracles = target.approvedOracles(loaded.approval, loaded.fileSha256, { kind: 'upstream' });
       if (loaded.approval.baselineSha !== pinnedSha) throw new Error('Property approval is not pinned to the mission baseline.');
     }
     const priorPropertyApproval = [...eventsOfKinds(store, missionId, ['mission.property-approval'])];
@@ -378,13 +376,13 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       const simulatedFault = origin === 'simulated' ? simulatedMissionFault() : undefined;
       const runPair: RunPair = async (instance, seeds, runSignal) => {
         const run = (seed: number, runIndex: 0 | 1) => origin === 'live'
-          ? runBlackBoxInDocker({ imageId: discoveryImage!.imageId, targetSha: pinnedSha, spec: instance.spec, seed,
+          ? target.runLive({ imageId: discoveryImage!.imageId, targetSha: pinnedSha, spec: instance.spec, seed,
             ...(runSignal ? { signal: runSignal } : {}) })
-          : Promise.resolve(productionTraceView(runSimulatedBlackBoxExperiment(instance.spec, { targetSha: pinnedSha, seed, runIndex,
-            ...(simulatedFault ? { fault: simulatedFault } : {}) })));
+          : Promise.resolve(target.runSimulated(instance.spec, { targetSha: pinnedSha, seed, runIndex,
+            ...(simulatedFault ? { fault: simulatedFault } : {}) }));
         return [await run(seeds[0], 0), await run(seeds[1], 1)] as const;
       };
-      const planner = { propertyIds: INSTANCE_PROPERTY_IDS, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
+      const planner = { propertyIds: target.propertyIds, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
       const missionImageIds = new Set<string>();
       for (const event of eventsOfKinds(store, missionId, ['mission.discovery-image'])) {
         const imageId = (JSON.parse(event.payload ?? 'null') as { imageId?: unknown } | null)?.imageId;
@@ -402,7 +400,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       }
       const m = store.getMission(missionId)!;
       if (priorExploration.length === 0) store.appendEvent(missionId, m.seq, 'mission.exploration-configured', JSON.stringify({ seed: exploreSeed,
-        saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: INSTANCE_PROPERTY_IDS,
+        saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: target.propertyIds,
         plannerDigest: exploration.summary().plannerDigest, recovered: exploration.summary().recovered,
         approval: propertyApprovalFileSha256 ?? 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
     }
