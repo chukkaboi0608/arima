@@ -42,7 +42,7 @@ import { writeMorningVerdictBundle } from './report.js';
 
 const requiredFlags = ['--config', '--approval', '--ledger', '--mission-id', '--baseline-workspace', '--report-dir'] as const;
 const m2Flags = ['--role-root', '--omega', '--tirion', '--model-auth-root', '--scratch'] as const;
-const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed', '--property-approval'] as const;
+const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed', '--property-approval', '--explore-properties'] as const;
 const allFlags: readonly string[] = [...requiredFlags, ...m2Flags, ...optionalFlags];
 const TERMINAL: ReadonlySet<MissionState> = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
 const READINESS_KEYS = ['scoutMcpVerified', 'providerAvailable', 'roleIsolationVerified', 'judgeGateVerified',
@@ -104,7 +104,8 @@ function parseArgs(args: readonly string[]) {
         !(flag === '--mission-id' ? matches(value, identifier)
           : flag === '--red-rounds' ? /^[1-9]\d?$/u.test(value) && Number(value) <= MAX_RED_ROUNDS
             : flag === '--explore-seed' ? /^(0|[1-9]\d{0,9})$/u.test(value) && Number(value) <= 0xffffffff
-            : absoluteLocalPath(value))) invalidArgs();
+            : flag === '--explore-properties' ? value.length > 0 && value.split(',').every(id => /^[A-Za-z0-9-]+$/u.test(id))
+              : absoluteLocalPath(value))) invalidArgs();
     values.set(flag, value);
   }
   if (requiredFlags.some(flag => !values.has(flag))) invalidArgs();
@@ -113,6 +114,10 @@ function parseArgs(args: readonly string[]) {
   if (values.has('--hypotheses') && !values.has('--black-red-root')) invalidArgs();
   if (values.has('--red-rounds') && m2Count === 0) invalidArgs();
   if (values.has('--property-approval') && !values.has('--explore-seed')) invalidArgs();
+  if (values.has('--explore-properties') && !values.has('--explore-seed')) invalidArgs();
+  const chosen = values.get('--explore-properties');
+  if (chosen !== undefined && (chosen.split(',').length < 1 || chosen.split(',').length > 32 || new Set(chosen.split(',')).size !== chosen.split(',').length ||
+      chosen.split(',').some(id => !/^[A-Za-z0-9-]+$/u.test(id)))) invalidArgs();
   return values;
 }
 
@@ -252,11 +257,14 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     const requested = Number(values.get('--red-rounds') ?? '1');
     const budget = planMissionBudget(requested, config.requestLimit, redEnabled);
     const exploreSeed = values.has('--explore-seed') ? Number(values.get('--explore-seed')) : null;
+    const requestedPropertyIds = values.get('--explore-properties')?.split(',');
     const approvalPathForProperties = values.get('--property-approval');
     let propertyApproval: PropertyApproval | null = null;
     let propertyApprovalFileSha256: string | null = null;
     let propertyOracles: readonly Invariant[] = [];
     const target = PYTRANSITIONS_ADAPTER;
+    if (requestedPropertyIds?.some(id => !target.propertyIds.includes(id as (typeof target.propertyIds)[number]))) invalidArgs();
+    const chosenPropertyIds = requestedPropertyIds === undefined ? target.propertyIds : target.propertyIds.filter(id => requestedPropertyIds.includes(id));
     if (approvalPathForProperties !== undefined) {
       // The operator root is the directory holding the mission approval, never the property file's own directory.
       const loaded = loadPropertyApproval(approvalPathForProperties, dirname(approvalPath));
@@ -361,10 +369,12 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     // Exploration identity is part of the mission: a restart must repeat it exactly (seed and saturation), and may neither
     // drop exploration that has started nor add exploration to a mission that ran without it.
     const priorExploration = [...eventsOfKinds(store, missionId, ['mission.exploration-configured'])]
-      .map(event => JSON.parse(event.payload ?? 'null') as { seed?: unknown; saturationAttempts?: unknown } | null);
+      .map(event => JSON.parse(event.payload ?? 'null') as { seed?: unknown; saturationAttempts?: unknown; propertyIds?: unknown } | null);
     const explorationStarted = priorExploration.length > 0 ||
       eventsOfKinds(store, missionId, ['m3.exploration-planned']).next().done !== true;
-    if (priorExploration.some(prior => prior?.seed !== exploreSeed || prior?.saturationAttempts !== EXPLORATION_SATURATION_ATTEMPTS) ||
+    if (priorExploration.some(prior => prior?.seed !== exploreSeed || prior?.saturationAttempts !== EXPLORATION_SATURATION_ATTEMPTS ||
+        (prior?.propertyIds === undefined ? requestedPropertyIds !== undefined
+          : JSON.stringify(prior.propertyIds) !== JSON.stringify(chosenPropertyIds))) ||
         (explorationStarted && exploreSeed === null) ||
         (exploreSeed !== null && !explorationStarted && eventsOfKinds(store, missionId, ['mission.task-attempt']).next().done !== true)) {
       throw new Error('Exploration configuration differs from the mission\'s recorded exploration.');
@@ -382,7 +392,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
             ...(simulatedFault ? { fault: simulatedFault } : {}) }));
         return [await run(seeds[0], 0), await run(seeds[1], 1)] as const;
       };
-      const planner = { propertyIds: target.propertyIds, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
+      const planner = { propertyIds: chosenPropertyIds, seed: exploreSeed, exhaustAfter: EXPLORATION_SATURATION_ATTEMPTS };
       const missionImageIds = new Set<string>();
       for (const event of eventsOfKinds(store, missionId, ['mission.discovery-image'])) {
         const imageId = (JSON.parse(event.payload ?? 'null') as { imageId?: unknown } | null)?.imageId;
@@ -400,7 +410,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       }
       const m = store.getMission(missionId)!;
       if (priorExploration.length === 0) store.appendEvent(missionId, m.seq, 'mission.exploration-configured', JSON.stringify({ seed: exploreSeed,
-        saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: target.propertyIds,
+        saturationAttempts: EXPLORATION_SATURATION_ATTEMPTS, propertyIds: chosenPropertyIds,
         plannerDigest: exploration.summary().plannerDigest, recovered: exploration.summary().recovered,
         approval: propertyApprovalFileSha256 ?? 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
     }

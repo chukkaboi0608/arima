@@ -15,6 +15,8 @@ export const INSTANCE_PROPERTIES = {
   'P-N1-first-match-wins': 'inv-first-match-wins',
   'P-N2-failed-condition-falls-through': 'inv-failed-condition-falls-through',
   'P-N8-condition-reevaluated-per-call': 'inv-condition-reevaluated-per-call',
+  'P-N4-unqueued-nested-trigger-immediate': 'inv-unqueued-nested-trigger-immediate',
+  'P-N6-queued-exception-discards-queue': 'inv-queued-exception-discards-queue',
 } as const;
 export type InstancePropertyId = keyof typeof INSTANCE_PROPERTIES;
 export const INSTANCE_PROPERTY_IDS = Object.freeze(Object.keys(INSTANCE_PROPERTIES) as InstancePropertyId[]);
@@ -51,7 +53,7 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
   const states = Array.from({ length: n }, (_, i) => `q${i}`);
   const k = pick(n);
   const source = `q${k}`;
-  const queued = propertyId === 'P-I3-queued-returns-true';
+  const queued = propertyId === 'P-I3-queued-returns-true' || propertyId === 'P-N6-queued-exception-discards-queue';
   const other = (): string => {
     const value = pick(n - 1);
     return `q${value >= k ? value + 1 : value}`;
@@ -69,7 +71,7 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
       ...(callback === undefined ? {} : { callback }) });
   };
   let count = 1;
-  if (propertyId === 'P-I2-false-condition-halts' || queued) count = 1 + pick(2);
+  if (propertyId === 'P-I2-false-condition-halts' || propertyId === 'P-I3-queued-returns-true') count = 1 + pick(2);
   for (let i = 0; i < count; i++) {
     switch (propertyId) {
       case 'P-I1-unconditional-enters-dest':
@@ -97,7 +99,19 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
       case 'P-N8-condition-reevaluated-per-call':
         add(pick(2) === 0 ? source : null, 'toggle_once', okCallback());
         break;
+      case 'P-N4-unqueued-nested-trigger-immediate':
+        add(passDest(), okGuard(), okCallback());
+        break;
+      case 'P-N6-queued-exception-discards-queue':
+        add(passDest(), okGuard(), 'throw_after_change');
+        break;
     }
+  }
+  const outerDest = target[0]?.dest ?? source;
+  if (propertyId === 'P-N4-unqueued-nested-trigger-immediate') {
+    target.push({ trigger: 'nx', source: outerDest, dest: [other, () => outerDest, () => null][pick(3)]!(), guard: okGuard(), callback: okCallback() });
+  } else if (propertyId === 'P-N6-queued-exception-discards-queue') {
+    target.push({ trigger: 'nx', source: any(), dest: anyDest(), guard: okGuard(), callback: okCallback() });
   }
   const prefix = Array.from({ length: k }, (_, i) => ({ trigger: `adv${i + 1}`, source: `q${i}`,
     dest: `q${i + 1}` }));
@@ -112,7 +126,7 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
   const ev = { op: 'trigger' as const, model: 'm0', trigger: 'ev' };
   const operations = [
     ...Array.from({ length: k }, (_, i) => ({ op: 'trigger' as const, model: 'm0', trigger: `adv${i + 1}` })),
-    ...(propertyId === 'P-N8-condition-reevaluated-per-call' ? [ev, ev] : [ev]),
+    ...(propertyId === 'P-N8-condition-reevaluated-per-call' ? [ev, ev] : [propertyId === 'P-N4-unqueued-nested-trigger-immediate' || propertyId === 'P-N6-queued-exception-discards-queue' ? { ...ev, enqueueTrigger: 'nx' } : ev]),
     ...(pick(2) === 0 ? [{ op: 'get_state' as const, model: 'm0' }] : []),
   ];
   const spec = parseBlackBoxExperimentJson(JSON.stringify({ schemaVersion: 1, states, initialState: 'q0',
@@ -150,6 +164,15 @@ export function generateInstance(propertyId: InstancePropertyId, rng: () => numb
           { field: 'traceEquals', expectedValue: ran }];
       case 'P-N8-condition-reevaluated-per-call':
         return [{ field: 'returned', expectedValue: false }, { field: 'state', expectedValue: source },
+          { field: 'traceEquals', expectedValue: ran }];
+      case 'P-N4-unqueued-nested-trigger-immediate': {
+        const nested = target.find(rule => rule.trigger === 'nx');
+        return [{ field: 'returned', expectedValue: true }, { field: 'state', expectedValue: nested?.dest ?? outerDest },
+          { field: 'traceEquals', expectedValue: JSON.stringify([...prefixTrace, 'before:ev', 'after:ev', 'before:nx', 'after:nx']) }];
+      }
+      case 'P-N6-queued-exception-discards-queue':
+        return [{ field: 'state', expectedValue: landed(target[0]) },
+          { field: 'exceptionCategory', expectedValue: 'controlled_after_change' }, { field: 'returned', expectedValue: false },
           { field: 'traceEquals', expectedValue: ran }];
     }
   })();

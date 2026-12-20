@@ -76,9 +76,11 @@ test('property exploration (the overnight mission path) is unaffected: identical
       const planned = store.listEventsOfKinds('omega-durable-001', ['m3.exploration-planned']).map(e => e.payload);
       const completed = store.listEventsOfKinds('omega-durable-001', ['mission.task-completed']).length;
       const digest = createHash('sha256').update(JSON.stringify({ planned, completed })).digest('hex');
-      // Recorded from 56bca35, before the completion-semantics change.
+      // Recorded from 56bca35, before the completion-semantics change. Re-recorded for property-generator-v3 (P-N4/P-N6):
+      // every planned record embeds plannerDigest, which hashes the generator version and catalogue digest. With
+      // plannerDigest removed, the 40 records are byte-identical to fe76231 (sha256 97d5b46c...).
       assert.equal(digest, PROPERTY_GOLDEN);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-const PROPERTY_GOLDEN = '4e5cee5d3c692548f60e354283666091ba75d6ce5168f130a748ff63aa56f278';
+const PROPERTY_GOLDEN = 'd5c7293bb819dfe9f68ca1b48ea547b3c9b57faafa0835a1320eddab88f76761';

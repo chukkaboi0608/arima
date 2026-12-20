@@ -117,8 +117,24 @@ export function runSimulatedBlackBoxExperiment(
       traceDelta.push(`internal:${trigger}`);
     }
     if (enqueueTrigger && !inQueue) {
-      runtime.queue.push(enqueueTrigger);
-      traceDelta.push(`enqueue:${enqueueTrigger}`);
+      // Like the production harness: the after callback records after:<T>, then calls the nested trigger. Unqueued, the
+      // library runs it at once (Machine._process); queued, it is appended and, if the outer transition then raises, the
+      // library clears the queue. Only operations carrying enqueueTrigger take this path.
+      traceDelta.push(`after:${trigger}`);
+      runtime.trace.push(...traceDelta);
+      traceDelta.length = 0;
+      if (spec.queued) {
+        runtime.queue.push(enqueueTrigger);
+        runtime.trace.push(`enqueue:${enqueueTrigger}`);
+      } else {
+        executeSingleTrigger(modelId, runtime, enqueueTrigger, undefined, true);
+      }
+      if (rule.callback === 'throw_after_change') {
+        if (spec.queued) runtime.queue.length = 0;
+        runtime.trace.push(`exception:after_change:${trigger}`);
+        return { returned: false, exceptionCategory: 'controlled_after_change', traceDelta };
+      }
+      return { returned: true, exceptionCategory: 'none', traceDelta };
     }
     if (rule.callback === 'throw_after_change') {
       if (options.fault === 'rollback-after-change') {
@@ -217,7 +233,8 @@ export function runSimulatedBlackBoxExperiment(
       }
     }
     // Under queued semantics, a queued trigger returns true even if a guard later fails.
-    const returned = spec.queued && operation.enqueueTrigger ? true : first.returned;
+    // An exception raised by the outer transition propagates out of the call (the library clears the queue), so it never returns true.
+    const returned = spec.queued && operation.enqueueTrigger && first.exceptionCategory === 'none' ? true : first.returned;
     observations.push(Object.freeze({
       index,
       op: 'trigger',

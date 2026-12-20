@@ -14,6 +14,33 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SUITES = {
+  'nested-properties': [
+    { id: "p-n4-queued-accepted", file: "src/m3/property-oracle.ts",
+      from: "if (!spec.queued && T2 !== null && outer !== undefined && ok(outer) && first !== undefined && ok(first)) {",
+      to: "if (T2 !== null && outer !== undefined && ok(outer) && first !== undefined && ok(first)) {", tests: ["property-nested"] },
+    { id: "p-n4-nested-deny-accepted", file: "src/m3/property-oracle.ts",
+      from: "outer !== undefined && ok(outer) && first !== undefined && ok(first)) {",
+      to: "outer !== undefined && ok(outer) && first !== undefined) {", tests: ["property-nested"] },
+    { id: "p-n4-internal-lands-source", file: "src/m3/property-generator.ts",
+      from: "expectedValue: nested?.dest ?? outerDest },", to: "expectedValue: nested?.dest ?? source },", tests: ["property-nested"] },
+    { id: "p-n6-unqueued-accepted", file: "src/m3/property-oracle.ts",
+      from: "if (spec.queued && T2 !== null && defined", to: "if (T2 !== null && defined", tests: ["property-nested"] },
+    { id: "p-n6-any-callback", file: "src/m3/property-oracle.ts",
+      from: "passes(outer) && outer.callback === 'throw_after_change')", to: "passes(outer))", tests: ["property-nested"] },
+    { id: "enqueue-allowed-for-all", file: "src/m3/property-oracle.ts",
+      from: "(target.enqueueTrigger !== undefined && !options.allowTargetEnqueue)) return null;", to: "false) return null;",
+      tests: ["property-nested"] },
+    { id: "nested-key-no-normalisation", file: "src/m3/exploration-planner.ts",
+      from: "const normalGuard = (guard: string | undefined): string => guard === undefined || guard === 'allow' ? 'pass' : guard;",
+      to: "const normalGuard = (guard: string | undefined): string => guard ?? 'none';", tests: ["property-nested"] },
+    { id: "nested-key-collapses-destinations", file: "src/m3/exploration-planner.ts",
+      from: "nestedRule.dest === null ? 'internal' : nestedRule.dest === outerLanding ? 'same-as-outer' :",
+      to: "nestedRule.dest === null ? 'internal' : nestedRule.dest.length > 0 ? 'same-as-outer' :", tests: ["property-nested"] },
+    { id: "sim-queue-not-cleared", file: "src/m3/black-box-runner.ts",
+      from: "        if (spec.queued) runtime.queue.length = 0;\n", to: "", tests: ["property-generator"] },
+    { id: "sim-unqueued-nested-deferred", file: "src/m3/black-box-runner.ts",
+      from: "        executeSingleTrigger(modelId, runtime, enqueueTrigger, undefined, true);\n", to: "", tests: ["property-generator"] },
+  ],
   'g2': [
     { id: "model-digest-trusted", file: "src/g2/experiment.ts",
       from: "if(p.artifact.claimedSha256 !== null && p.artifact.claimedSha256 !== p.artifact.sha256)problems.push('artifact-digest-mismatch');",

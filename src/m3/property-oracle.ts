@@ -44,9 +44,10 @@ export interface TargetContext {
   readonly rules: readonly TransitionRule[];
   readonly targetModel: string;
   readonly targetTrigger: string;
+  readonly targetEnqueue: string | null;
 }
 /** The universal preconditions of the catalogue; null when any fails. */
-export function replayToTarget(spec: ExperimentSpec, opIndex: number, options: { readonly toggleAware?: boolean } = {}): TargetContext | null {
+export function replayToTarget(spec: ExperimentSpec, opIndex: number, options: { readonly toggleAware?: boolean; readonly allowTargetEnqueue?: boolean } = {}): TargetContext | null {
   if (spec.transitions.some(rule => rule.guard !== undefined && rule.guard !== 'allow' && rule.guard !== 'deny' &&
     !(options.toggleAware && rule.guard === 'toggle_once'))) return null;
   const triggers = [...spec.transitions.map(rule => rule.trigger), ...spec.operations.flatMap(op => op.op === 'trigger' ? [op.trigger] : [])];
@@ -54,7 +55,8 @@ export function replayToTarget(spec: ExperimentSpec, opIndex: number, options: {
     trigger === 'trigger' || trigger === 'may_trigger' || trigger === 'state')) return null;
   if (!Number.isInteger(opIndex) || opIndex < 0 || opIndex >= spec.operations.length) return null;
   const target = spec.operations[opIndex];
-  if (target?.op !== 'trigger' || !spec.modelIds.includes(target.model) || target.enqueueTrigger !== undefined) return null;
+  if (target?.op !== 'trigger' || !spec.modelIds.includes(target.model) ||
+    (target.enqueueTrigger !== undefined && !options.allowTargetEnqueue)) return null;
   let state = spec.initialState;
   const prefixRules: TransitionRule[] = [];
   const prefixTrace: string[] = [];
@@ -83,13 +85,16 @@ export function replayToTarget(spec: ExperimentSpec, opIndex: number, options: {
   }
   const rules = spec.transitions.filter(rule => rule.trigger === target.trigger && rule.source === state);
   return Object.freeze({ state, prefixRules: Object.freeze(prefixRules), prefixTrace: Object.freeze(prefixTrace),
-    consumedToggleKeys: Object.freeze([...consumed]), rules: Object.freeze(rules), targetModel: target.model, targetTrigger: target.trigger });
+    consumedToggleKeys: Object.freeze([...consumed]), rules: Object.freeze(rules), targetModel: target.model, targetTrigger: target.trigger,
+    targetEnqueue: target.enqueueTrigger ?? null });
 }
 
 export function deriveExpectedObservations(propertyId: string, spec: ExperimentSpec, opIndex: number): readonly InstanceCheck[] | null {
   const def = findProperty(propertyId);
-  if (def === undefined || !def.executable || def.authority !== 'authoritative-candidate') return null;
-  const context = replayToTarget(spec, opIndex, { toggleAware: propertyId === 'P-N8-condition-reevaluated-per-call' });
+  if (def === undefined || !def.executable ||
+    (def.authority !== 'authoritative-candidate' && def.authority !== 'exploratory')) return null;
+  const nested = propertyId === 'P-N4-unqueued-nested-trigger-immediate' || propertyId === 'P-N6-queued-exception-discards-queue';
+  const context = replayToTarget(spec, opIndex, { toggleAware: propertyId === 'P-N8-condition-reevaluated-per-call', allowTargetEnqueue: nested });
   if (context === null) return null;
   const { state, rules } = context;
   const target = { trigger: context.targetTrigger };
@@ -114,6 +119,28 @@ export function deriveExpectedObservations(propertyId: string, spec: ExperimentS
       if (!spec.queued && j >= 1 && candidate !== undefined &&
         rules.slice(0, j).every(rule => rule.guard === 'deny' && quiet(rule)) && passes(candidate) && quiet(candidate))
         result = [check('returned', true), check('state', candidate.dest ?? state), check('traceEquals', JSON.stringify(exec(T)))];
+      break;
+    }
+    case 'P-N4-unqueued-nested-trigger-immediate': {
+      const T2 = context.targetEnqueue;
+      const outer = rules.length === 1 ? rules[0] : undefined;
+      const D = outer?.dest ?? state;
+      const nestedRules = T2 === null ? [] : spec.transitions.filter(rule => rule.trigger === T2 && rule.source === D);
+      const first = nestedRules[0];
+      if (!spec.queued && T2 !== null && outer !== undefined && ok(outer) && first !== undefined && ok(first)) {
+        const D2 = first.dest ?? D;
+        result = [check('returned', true), check('state', D2),
+          check('traceEquals', JSON.stringify([...context.prefixTrace, `before:${T}`, `after:${T}`, `before:${T2}`, `after:${T2}`]))];
+      }
+      break;
+    }
+    case 'P-N6-queued-exception-discards-queue': {
+      const T2 = context.targetEnqueue;
+      const outer = rules.length === 1 ? rules[0] : undefined;
+      const defined = T2 !== null && spec.transitions.some(rule => rule.trigger === T2);
+      if (spec.queued && T2 !== null && defined && outer !== undefined && passes(outer) && outer.callback === 'throw_after_change')
+        result = [check('state', outer.dest ?? state), check('exceptionCategory', 'controlled_after_change'), check('returned', false),
+          check('traceEquals', JSON.stringify([...context.prefixTrace, `before:${T}`, `after:${T}`]))];
       break;
     }
     case 'P-N8-condition-reevaluated-per-call': {

@@ -5,7 +5,9 @@ import { catalogueDigest, replayToTarget } from './property-oracle.js';
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 
 export function semanticKey(instance: PropertyInstance): string | null {
-  const ctx = replayToTarget(instance.spec, instance.opIndex, { toggleAware: instance.propertyId === 'P-N8-condition-reevaluated-per-call' });
+  const nested = instance.propertyId === 'P-N4-unqueued-nested-trigger-immediate' || instance.propertyId === 'P-N6-queued-exception-discards-queue';
+  const ctx = replayToTarget(instance.spec, instance.opIndex, { toggleAware: instance.propertyId === 'P-N8-condition-reevaluated-per-call',
+    allowTargetEnqueue: nested });
   if (ctx === null) return null;
   const states = new Map<string, number>([[instance.spec.initialState, 0]]);
   const label = (state: string): number => {
@@ -13,7 +15,9 @@ export function semanticKey(instance: PropertyInstance): string | null {
     if (value === undefined) { value = states.size; states.set(state, value); }
     return value;
   };
-  const prefixShapes = ctx.prefixRules.map(rule => [rule.guard ?? 'none', rule.callback ?? 'none',
+  const prefixShapes = ctx.prefixRules.map(rule => [
+    nested && (rule.guard === undefined || rule.guard === 'allow') ? 'pass' : rule.guard ?? 'none',
+    nested && (rule.callback === undefined || rule.callback === 'record') ? 'quiet' : rule.callback ?? 'none',
     rule.dest === null ? 'internal' : label(rule.dest)] as const);
   const fresh = new Map<string, string>();
   let nextFresh = 0;
@@ -36,13 +40,34 @@ export function semanticKey(instance: PropertyInstance): string | null {
     return hash(JSON.stringify(['semantic-multirule-v1', instance.propertyId, instance.spec.queued, prefixShapes,
       executing === 0 ? 'none' : executing === 1 ? 'one' : 'several', targetShapes[executing], later]));
   }
+  if (nested) {
+    const normalGuard = (guard: string | undefined): string => guard === undefined || guard === 'allow' ? 'pass' : guard;
+    const normalCallback = (callback: string | undefined): string => callback === undefined || callback === 'record' ? 'quiet' : callback;
+    const outer = ctx.rules[0];
+    if (outer === undefined || ctx.targetEnqueue === null) return null;
+    const outerDest = outer.dest ?? ctx.state;
+    const nestedRule = instance.propertyId === 'P-N4-unqueued-nested-trigger-immediate'
+      ? instance.spec.transitions.find(rule => rule.trigger === ctx.targetEnqueue && rule.source === outerDest) : undefined;
+    const outerLanding = outer.dest ?? ctx.state;
+    const outerShape = [normalGuard(outer.guard), normalCallback(outer.callback),
+      outer.dest === null ? 'internal' : label(outer.dest)] as const;
+    const nestedShape = instance.propertyId === 'P-N6-queued-exception-discards-queue' ? 'unobservable'
+      : nestedRule === undefined ? null : [normalGuard(nestedRule.guard), normalCallback(nestedRule.callback),
+        nestedRule.dest === null ? 'internal' : nestedRule.dest === outerLanding ? 'same-as-outer' : states.has(nestedRule.dest) ? label(nestedRule.dest) : (() => {
+          let value = fresh.get(nestedRule.dest);
+          if (value === undefined) { value = `n${nextFresh++}`; fresh.set(nestedRule.dest, value); }
+          return value;
+        })()];
+    return hash(JSON.stringify(['semantic-nested-v1', instance.propertyId, instance.spec.queued, prefixShapes,
+      outerShape, nestedShape]));
+  }
   return hash(JSON.stringify(['semantic-v2', instance.propertyId, instance.spec.queued, prefixShapes, targetShapes]));
 }
 
 export const PLANNER_VERSION = 'exploration-planner-v2';
 /** Generator semantics this planner was validated against; bump when property-generator changes its streams. */
-/** v2 adds P-N1, P-N2 and P-N8 streams; P-I* streams are unchanged. */
-export const GENERATOR_VERSION = 'property-generator-v2';
+/** v3 adds P-N4 and P-N6. */
+export const GENERATOR_VERSION = 'property-generator-v3';
 export interface PlannerOptions {
   readonly propertyIds: readonly InstancePropertyId[];
   readonly seed: number;
