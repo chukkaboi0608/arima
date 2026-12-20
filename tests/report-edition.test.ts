@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runReportCli, writeMorningVerdictBundle } from '../src/cli/report.js';
 import { LedgerStore } from '../src/ledger/store.js';
-import { writeInvestigatorEdition, verifyInvestigatorEdition } from '../src/report/edition.js';
+import { EDITION_FILES, writeInvestigatorEdition, verifyInvestigatorEdition } from '../src/report/edition.js';
 
 function setup(t: import('node:test').TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'arima-edition-'));
@@ -102,6 +102,18 @@ test('approved artwork re-verifies only with the same asset; otherwise fails clo
   // The CLI carries the artwork flags through to verification.
   assert.equal(runReportCli(['edition', 'verify', '--ledger', ledger, '--mission-id', missionId, '--dir', dir,
     '--artwork', png, '--artwork-alt', 'Asset', '--artwork-provenance', 'Operator supplied']).ok, true);
+});
+
+test('investigation sections are included and verified', t => {
+  const { root, ledger, missionId } = setup(t);
+  const dir = join(root, 'verified-edition');
+  writeInvestigatorEdition(ledger, missionId, dir, options);
+  assert.equal(verifyInvestigatorEdition(ledger, missionId, dir).ok, true);
+  assert.ok(EDITION_FILES.includes('investigation-sections.json'));
+  assert.match(readFileSync(join(dir, 'investigator-verdict.html'), 'utf8'), /id="dossiers"/u);
+  const sectionsPath = join(dir, 'investigation-sections.json');
+  writeFileSync(sectionsPath, readFileSync(sectionsPath, 'utf8') + ' ');
+  assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('mismatch:investigation-sections.json'));
 });
 
 test('a malformed or forged manifest is refused', t => {

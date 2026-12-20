@@ -7,6 +7,8 @@ import { artworkSlot, type ArtworkSlot } from './brand.js';
 import { discordPayload, emailMessage, googleChatPayload, webhookPayload } from './channels.js';
 import { buildPresentation, presentationDigest } from './presentation.js';
 import { readMorningVerdict } from './morning-verdict.js';
+import { readInvestigationSections, type InvestigationSections } from './investigation-sections.js';
+import { renderInvestigationSectionsHtml } from './investigation-html.js';
 import { renderVerdictHtml } from './verdict-html.js';
 
 export interface EditionOptions {
@@ -19,7 +21,7 @@ export interface EditionOptions {
 }
 
 export const EDITION_FILES = ['investigator-verdict.html', 'channels/discord.json', 'channels/google-chat.json',
-  'channels/email.txt', 'channels/email.html', 'channels/webhook.json'] as const;
+  'channels/email.txt', 'channels/email.html', 'channels/webhook.json', 'investigation-sections.json'] as const;
 
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
 type Manifest = {
@@ -38,14 +40,15 @@ function validOptions(ledgerPath: string, missionId: string, dir: string, option
 }
 
 type RenderOptions = { readonly generatedAtUtc: string; readonly repository?: string | null; readonly operationCodename?: string | null };
-function render(snapshot: ReturnType<typeof readMorningVerdict>, options: RenderOptions, artwork: ArtworkSlot) {
+function render(snapshot: ReturnType<typeof readMorningVerdict>, options: RenderOptions, artwork: ArtworkSlot, sections: InvestigationSections) {
   const p = buildPresentation(snapshot, { generatedAtUtc: options.generatedAtUtc,
     ...(options.repository ? { repository: options.repository } : {}),
     ...(options.operationCodename ? { operationCodename: options.operationCodename } : {}) });
   const assets = { bannerUrl: null, avatarUrl: null };
   const email = emailMessage(p, assets);
   return { p, files: {
-    'investigator-verdict.html': renderVerdictHtml(p, { artwork }),
+    'investigator-verdict.html': renderVerdictHtml(p, { artwork, sections: renderInvestigationSectionsHtml(sections) }),
+    'investigation-sections.json': JSON.stringify(sections, null, 2) + '\n',
     'channels/discord.json': JSON.stringify(discordPayload(p, assets), null, 2) + '\n',
     'channels/google-chat.json': JSON.stringify(googleChatPayload(p, assets), null, 2) + '\n',
     'channels/email.txt': email.text + '\n', 'channels/email.html': email.html + '\n',
@@ -91,7 +94,8 @@ export function writeInvestigatorEdition(ledgerPath: string, missionId: string, 
   if (!validOptions(ledgerPath, missionId, outDir, options)) throw new Error('Invalid edition arguments.');
   const snapshot = readMorningVerdict(ledgerPath, missionId);
   const artwork = loadArtwork(options);
-  const { p, files } = render(snapshot, options, artwork);
+  const sections = readInvestigationSections(ledgerPath, missionId, snapshot.eventCutoff);
+  const { p, files } = render(snapshot, options, artwork, sections);
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
   const hashes: Record<string, string> = {};
   for (const name of EDITION_FILES) {
@@ -127,7 +131,8 @@ export function verifyInvestigatorEdition(ledgerPath: string, missionId: string,
     if (art.state !== 'approved' || art.sha256 !== manifest.artwork.sha256) mismatches.push('artwork-not-reverifiable');
   } else if (artworkOptions.artworkPath) mismatches.push('mismatch:artwork');
   const snapshot = readMorningVerdict(ledgerPath, missionId);
-  const { p, files } = render(snapshot, manifest, art);
+  const sections = readInvestigationSections(ledgerPath, missionId, snapshot.eventCutoff);
+  const { p, files } = render(snapshot, manifest, art, sections);
   for (const name of EDITION_FILES) {
     const path = join(dir, name);
     if (!existsSync(path)) {

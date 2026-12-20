@@ -56,3 +56,14 @@ test('renders approved inline artwork and simulated status', t => {
   assert.match(html, /alt="A &lt;b&gt;portrait&lt;\/b&gt;"/u);
   assert.match(html, /Simulated evidence/u);
 });
+
+test('investigation sections are inserted between the overview and the limitations, and nothing without them', t => {
+  const { presentation } = fixture(t);
+  const marker = '<section aria-labelledby="dossiers"><h2 id="dossiers">MARKER</h2></section>';
+  const without = renderVerdictHtml(presentation, { artwork: pending });
+  assert.equal(renderVerdictHtml(presentation, { artwork: pending, sections: '' }), without);
+  const withSections = renderVerdictHtml(presentation, { artwork: pending, sections: marker });
+  assert.equal(withSections.replace(marker, ''), without);
+  const at = withSections.indexOf(marker);
+  assert.ok(at > withSections.indexOf('id="overview"') && at < withSections.indexOf('id="limitations"'));
+});
