@@ -3,7 +3,7 @@ import { TextDecoder } from 'node:util';
 import type { LedgerStore, InferenceBudgetLimits, InferenceUsage } from '../ledger/store.js';
 import { eventsOfKinds, intentDescriptorSha256 } from '../ledger/store.js';
 import { reserveTokenUpperBound } from '../adapters/inference.js';
-import { buildDiscoveryPrompt, processDiscoveryReply, type DiscoveryRequest, type EvidenceFile } from './contract-discovery.js';
+import { buildDiscoveryPrompt, buildRelationalDiscoveryPrompt, processDiscoveryReply, type DiscoveryPromptVersion, type DiscoveryRequest, type EvidenceFile } from './contract-discovery.js';
 import { contractDigest, parseContractProposal, type ContractProposal } from './contracts.js';
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { profileTreeLabel, type InvestigationTargetProfile } from '../targets/investigation-profiles.js';
@@ -28,6 +28,7 @@ export interface DiscoveryStageOptions {
   readonly snapshot: CapturedSnapshot; readonly batch: DiscoveryBatch; readonly modules: readonly string[];
   readonly maxProposals: number; readonly maxRequests: number; readonly limits: InferenceBudgetLimits;
   readonly invoke: DiscoveryInvoker; readonly signal: AbortSignal; readonly nowMs?: () => number;
+  readonly promptVersion?: DiscoveryPromptVersion;
 }
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 export function discoveryOperationId(batchId: string): string {
@@ -107,11 +108,14 @@ export async function runDiscoveryBatch(options: DiscoveryStageOptions): Promise
   const files = collectProfileEvidence(options.snapshot, options.profile, batch.paths);
   const request: DiscoveryRequest = { repository: options.profile.repository, commitSha: options.profile.commitSha,
     modules: options.modules, files, maxProposals: options.maxProposals };
-  const prompt = buildDiscoveryPrompt(request), promptSha256 = hash(prompt);
+  const promptVersion = options.promptVersion ?? 'schema-v1';
+  const prompt = promptVersion === 'relational-v1' ? buildRelationalDiscoveryPrompt(request) : buildDiscoveryPrompt(request);
+  const promptSha256 = hash(prompt);
   store.reserveInferenceAttempt(missionId, opId, reserveTokenUpperBound(prompt, 16384), options.limits,
     options.nowMs?.() ?? Date.now(), options.maxRequests);
   const descriptor = { batchId: batch.id, profile: options.profile.id, commitSha: options.profile.commitSha,
-    promptSha256, maxRequests: options.maxRequests, paths: [...batch.paths] };
+    promptSha256, maxRequests: options.maxRequests, paths: [...batch.paths],
+    ...(promptVersion === 'schema-v1' ? {} : { promptVersion }) };
   const kind = 'discovery.tirion';
   const requestSha256 = intentDescriptorSha256(missionId, { id: opId, kind }, descriptor);
   let mission = store.getMission(missionId)!;
@@ -126,7 +130,7 @@ export async function runDiscoveryBatch(options: DiscoveryStageOptions): Promise
   let reason = stopReason(receipt, options.maxRequests);
   let processed = { accepted: [] as readonly ContractProposal[], rejected: [] as readonly { index: number; reason: string }[] };
   if (!reason) {
-    processed = processDiscoveryReply(request, receipt.text);
+    processed = processDiscoveryReply(request, receipt.text, { promptVersion });
     if (processed.rejected.some(item => item.index === -1)) reason = 'invalid-output';
   }
   const rejected = [...processed.rejected];
