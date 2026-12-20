@@ -144,6 +144,11 @@ const labelsOf = image => ({ 'arima.baseline.base-image':image.baseImageId, 'ari
 const firstEvent = store.listEventsOfKinds(missionId, ['benchmark.seeded'])[0];
 const deadlineUtc = new Date(Date.parse(firstEvent.timestampUtc) + maxWallMs).toISOString();
 const controller = new AbortController(), timer = setTimeout(() => controller.abort(), Math.max(0,Date.parse(deadlineUtc)-Date.now())); timer.unref?.();
+// The wall-clock cap is enforced by the abort timer above. The scheduler withholds its 15-minute finalization reserve
+// from its own deadline, which is meant for overnight missions; with the cap as that deadline no 15-minute repair task
+// could ever be admitted. Its planning deadline is therefore the cap plus that reserve, so a task is admitted only when
+// its estimate fits in the time left before the hard cap.
+const schedulerDeadlineUtc = new Date(Date.parse(deadlineUtc) + 15 * 60_000).toISOString();
 const abort = () => controller.abort(); process.once('SIGINT',abort); process.once('SIGTERM',abort);
 let seededImage, seededLabels, baselinePytest, failure = null, finalSummary;
 const dockerText = capture => capture?.bytes ? capture.bytes.toString('utf8') : '';
@@ -183,7 +188,7 @@ try {
   },baselineSha:scannerBaselineSha,baseline:seeded,baselineImageId:seededImage.imageId,baselinePytest,approval,scratch:join(out,'repair-scratch'),editable:[SEED_PATH],contractPaths:['README.md'],regression,seeds:[101,102]}) });
   // Omega admits only deterministic discovery tasks through exploration refill; behavioural repair is offered after
   // exploration (the run-mission stage order). There is no exploration in this mission, so it closes at once.
-  const scheduled=await runScheduledMissionWorkflow(store,{id:missionId,configSha256:mission.configSha256,baselineSha:mission.baselineSha,deadlineUtc:mission.deadlineUtc},{requestLimit:6,deadlineUtc,dataClassification:'private'},{origin:'live',tasks:[],taskJournal:journal,signal:controller.signal,exploration:{refill:()=>[],afterExploration:()=>tasks.refill(4)},resources:()=>{ const disk=statfsSync(out); const bytes=['ledger.sqlite','ledger.sqlite-wal','ledger.omega-journal.sqlite'].reduce((n,f)=>{ try { return n+statSync(join(out,f)).size; } catch { return n; } },0); return {activeExperimentContainers:0,activeRepairWorkers:0,missionStorageBytes:bytes,freeDiskBytes:Number(disk.bavail)*Number(disk.bsize)}; }});
+  const scheduled=await runScheduledMissionWorkflow(store,{id:missionId,configSha256:mission.configSha256,baselineSha:mission.baselineSha,deadlineUtc:mission.deadlineUtc},{requestLimit:6,deadlineUtc:schedulerDeadlineUtc,dataClassification:'private'},{origin:'live',tasks:[],taskJournal:journal,signal:controller.signal,exploration:{refill:()=>[],afterExploration:()=>tasks.refill(4)},resources:()=>{ const disk=statfsSync(out); const bytes=['ledger.sqlite','ledger.sqlite-wal','ledger.omega-journal.sqlite'].reduce((n,f)=>{ try { return n+statSync(join(out,f)).size; } catch { return n; } },0); return {activeExperimentContainers:0,activeRepairWorkers:0,missionStorageBytes:bytes,freeDiskBytes:Number(disk.bavail)*Number(disk.bsize)}; }});
   void scheduled;
 } catch(e) { failure=e; }
 finally {
