@@ -60,6 +60,31 @@ export interface RepairPlanView {
   readonly findingId: string; readonly attempt: number; readonly baselineImageId: string | null; readonly baselineTree: string | null;
   readonly evidenceMode: string | null;
 }
+export interface AdaptiveExperimentView {
+  readonly batch: number; readonly experimentId: string; readonly hypothesis: string | null; readonly rationale: string | null;
+  readonly expectedBehaviour: string | null; readonly cited: readonly string[]; readonly exact: string | null;
+  readonly behavioural: string | null; readonly runs: readonly { readonly run: number; readonly exitCode: number | null;
+    readonly timedOut: boolean; readonly failing: readonly string[] }[];
+  readonly classification: string | null; readonly reason: string | null; readonly judgeDecision: string | null;
+  readonly judgeSessionId: string | null;
+}
+export interface AdaptiveInvestigationView {
+  readonly profileSha256: string | null; readonly approvalSha256: string | null; readonly focus: string | null;
+  readonly limits: Readonly<Record<string, number>>;
+  readonly batches: readonly { readonly batch: number; readonly investigator: string; readonly proposed: number; readonly rejected: number;
+    readonly accepted: number; readonly novel: number; readonly exactDuplicates: number; readonly behaviouralDuplicates: number }[];
+  readonly counters: { readonly proposed: number; readonly structurallyValid: number; readonly rejected: number; readonly exactDuplicates: number;
+    readonly behaviouralDuplicates: number; readonly novelAccepted: number; readonly executed: number; readonly held: number;
+    readonly reproducibleFailures: number; readonly confirmedDefects: number; readonly ambiguous: number; readonly infrastructure: number;
+    readonly nondeterministic: number; readonly invalid: number };
+  readonly experiments: readonly AdaptiveExperimentView[];
+  readonly rejectedProposals: readonly { readonly batch: number; readonly id: string | null; readonly problems: readonly string[] }[];
+  readonly stop: { readonly reason: string; readonly completedBatches: number } | null;
+  readonly resources: { readonly containersReserved: number; readonly containerMs: number; readonly investigatorCalls: number; readonly judgeCalls: number };
+  readonly uncited: readonly { readonly path: string; readonly totalLines: number; readonly neverCited: number }[];
+  readonly memoryOffered: number;
+}
+
 export interface InvestigationSections {
   readonly schemaVersion: 1; readonly missionId: string; readonly eventCutoff: number;
   readonly seededBenchmark: { readonly benchmarks: readonly string[]; readonly seedSha256: readonly string[] } | null;
@@ -72,6 +97,7 @@ export interface InvestigationSections {
     readonly runtimeBlue?: readonly RuntimeBlueView[]; readonly mission?: RepairMissionView };
 
   readonly coverage: { readonly property: readonly PropertyCoverageRow[]; readonly contract: readonly ContractCoverageRow[] };
+  readonly adaptive?: AdaptiveInvestigationView;
   readonly contractDiscovery: {
     readonly batches: readonly DiscoveryBatchView[]; readonly proposalsRecorded: number; readonly approvals: 'not-recorded-in-ledger';
   };
@@ -112,7 +138,10 @@ const PROJECTED_KINDS = new Set(['benchmark.seeded', 'm3.property-adjudicated', 
   'investigation-mission.container-dispatched', 'investigation-mission.container', 'investigation-mission.container-reconciled',
   'investigation-mission.stopped', 'contract.selection', 'm3.repair-blue-intent', 'm3.repair-candidate-frozen',
   'repair-mission.configured', 'repair-mission.container-dispatched', 'repair-mission.container', 'repair-mission.container-reconciled',
-  'repair-mission.docker-time', 'repair-mission.reconciled', 'repair-mission.stopped', 'repair-mission.seeded-image-removed']);
+  'repair-mission.docker-time', 'repair-mission.reconciled', 'repair-mission.stopped', 'repair-mission.seeded-image-removed',
+  'g2.adaptive-configured', 'g2.batch-completed', 'g2.novelty', 'g2.experiment', 'g2.experiment-rejected', 'g2.experiment-run',
+  'g2.experiment-classified', 'g2.finding', 'g2.stopped', 'g2.container-reserved', 'g2.container-finished',
+  'g2.experiments-proposed', 'g2.investigator-failed', 'g2.investigator-uncertain']);
 const SEEDED_BASIS = 'seeded-benchmark: one planted defect per seed';
 const UNGROUPED_BASIS = 'not determined: grouping violation instances into defects requires human root-cause review';
 
@@ -302,6 +331,8 @@ class Projection {
     return true;
   }
   private readonly rawVerdicts: Obj[] = [];
+  private adaptiveConfigured: Obj | null = null;
+  private readonly adaptiveEvents: { kind: string; payload: Obj }[] = [];
   private readonly seededTrees: unknown[] = [];
   private onRepairRemoteGate(row: Row, p: Obj): boolean {
     // Never trust the event alone: it must re-verify against the local pass it gates and the mission's seeded tree.
@@ -356,6 +387,19 @@ class Projection {
 
   /** Dispatch one projected event; returns false when its payload cannot be read. */
   apply(row: Row, p: Obj): boolean {
+    if (row.kind.startsWith('g2.')) {
+      if (row.kind === 'g2.adaptive-configured') {
+        if (!isObject(p.limits) || !isObject(p.contextLineCounts)) return false;
+        this.adaptiveConfigured = p;
+        this.adaptiveEvents.push({ kind: row.kind, payload: p });
+        return true;
+      }
+      if (row.kind === 'g2.stopped' || row.kind.startsWith('g2.container-') || isCount(p.batch)) {
+        this.adaptiveEvents.push({ kind: row.kind, payload: p });
+        return true;
+      }
+      return false;
+    }
     switch (row.kind) {
       case 'benchmark.seeded': return this.onSeeded(p);
       case 'm3.property-adjudicated':
@@ -416,6 +460,72 @@ class Projection {
     }
   }
 
+  private adaptiveResult(): AdaptiveInvestigationView {
+    const config = this.adaptiveConfigured!;
+    const ev = this.adaptiveEvents;
+    const eventsOf = (kind: string) => ev.filter(item => item.kind === kind).map(item => item.payload);
+    const byBatch = new Map<number, Obj[]>();
+    for (const item of ev) if (isCount(item.payload.batch)) byBatch.set(item.payload.batch as number, [...(byBatch.get(item.payload.batch as number) ?? []), item.payload]);
+    const experimentsByKey = new Map<string, AdaptiveExperimentView & { runs: AdaptiveExperimentView['runs'][number][] }>();
+    const findings = new Map<string, Obj>();
+    const classed = new Map<string, Obj>();
+    const novelty = eventsOf('g2.novelty');
+    const key = (p: { readonly batch?: unknown; readonly experimentId?: unknown }) => `${String(p.batch)}\u0000${String(p.experimentId)}`;
+    for (const p of eventsOf('g2.experiment')) {
+      if (!isCount(p.batch) || !isString(p.id)) continue;
+      const expected = isObject(p.expected) ? p.expected : {};
+      const evidence = Array.isArray(expected.evidence) ? expected.evidence : [];
+      const cited = evidence.filter(isObject).map(c => `${text(c.path) ?? ''}:${String(c.startLine)}-${String(c.endLine)}`).sort(byCodeUnit);
+      const n = novelty.find(x => x.batch === p.batch && x.experimentId === p.id);
+      experimentsByKey.set(key({ batch: p.batch, experimentId: p.id }), { batch: p.batch, experimentId: text(p.id)!, hypothesis: text(p.hypothesis), rationale: text(p.rationale), expectedBehaviour: text(expected.behaviour), cited,
+        exact: n ? text(n.exact) : null, behavioural: n ? text(n.behavioural) : null, runs: [], classification: null, reason: null, judgeDecision: null, judgeSessionId: null });
+    }
+    for (const p of eventsOf('g2.experiment-run')) {
+      const item = experimentsByKey.get(key(p)); if (!item) continue;
+      const observation = isObject(p.observation) ? p.observation : {};
+      const results = Array.isArray(observation.results) ? observation.results : [];
+      const failing = results.filter(isObject).filter(r => r.ok === false && r.directive === null).map(r => text(r.name)).filter((x): x is string => x !== null).sort(byCodeUnit);
+      item.runs.push({ run: isCount(p.run) ? p.run : 0, exitCode: typeof p.exitCode === 'number' ? p.exitCode : null, timedOut: p.timedOut === true, failing });
+    }
+    for (const p of eventsOf('g2.experiment-classified')) classed.set(key(p), p);
+    for (const p of eventsOf('g2.finding')) findings.set(key(p), p);
+    const experiments = [...experimentsByKey.values()].sort((a,b) => a.batch-b.batch || byCodeUnit(a.experimentId,b.experimentId)).map(item => {
+      const f = findings.get(key(item)); const c = classed.get(key(item));
+      return { ...item, runs: item.runs.sort((a,b) => a.run-b.run), classification: text(f?.classification ?? c?.status), reason: text(f?.reason ?? c?.reason),
+        judgeDecision: isObject(f?.verdict) ? text(f.verdict.decision) : null, judgeSessionId: text(f?.judgeSessionId) };
+    });
+    const rejectedProposals = eventsOf('g2.experiment-rejected').filter(p => isCount(p.batch)).map(p => ({ batch: p.batch as number, id: text(p.id),
+      problems: (Array.isArray(p.problems) ? p.problems.slice(0,3) : []).map(text).filter((x): x is string => x !== null) })).sort((a,b) => a.batch-b.batch || byCodeUnit(a.id ?? '',b.id ?? ''));
+    const batches = [...byBatch.entries()].sort(([a],[b])=>a-b).map(([batch, items]) => {
+      const nov = novelty.filter(p=>p.batch===batch); const done = eventsOf('g2.batch-completed').find(p=>p.batch===batch) ?? {};
+      return { batch, investigator: text(done.investigator) ?? 'unknown', proposed: nov.length, rejected: nov.filter(p=>p.verdict==='rejected').length,
+        accepted: nov.filter(p=>p.verdict!=='rejected').length, novel: nov.filter(p=>p.verdict==='novel').length,
+        exactDuplicates: nov.filter(p=>p.verdict==='exact-duplicate').length, behaviouralDuplicates: nov.filter(p=>p.verdict==='behavioural-duplicate').length };
+    });
+    const countClass = (status: string) => experiments.filter(x=>x.classification===status).length;
+    const proposed = novelty.length, rejected = novelty.filter(p=>p.verdict==='rejected').length;
+    const counters = { proposed, structurallyValid: proposed-rejected, rejected,
+      exactDuplicates: novelty.filter(p=>p.verdict==='exact-duplicate').length, behaviouralDuplicates: novelty.filter(p=>p.verdict==='behavioural-duplicate').length,
+      novelAccepted: novelty.filter(p=>p.verdict==='novel').length, executed: experiments.filter(x=>x.runs.length>0).length,
+      held: countClass('held'), reproducibleFailures: countClass('suspected'), confirmedDefects: countClass('confirmed-defect'),
+      ambiguous: countClass('suspected-unconfirmed')+countClass('rejected-unsupported'), infrastructure: countClass('infrastructure'),
+      nondeterministic: countClass('nondeterministic'), invalid: countClass('invalid') };
+    const lineCounts = isObject(config.contextLineCounts) ? config.contextLineCounts : {};
+    const uncited = Object.keys(lineCounts).sort(byCodeUnit).map(path => {
+      const ranges = experiments.flatMap(x=>x.cited.filter(c=>c.startsWith(`${path}:`)).map(c=>c.slice(path.length+1).match(/^(\d+)-(\d+)$/u))).filter((r): r is RegExpMatchArray=>r!==null).map(r=>[Number(r[1]),Number(r[2])] as const).sort((a,b)=>a[0]-b[0]);
+      let covered=0, end=0; for(const [start,finish] of ranges){ const lo=Math.max(start,end+1); if(finish>=lo)covered+=finish-lo+1; end=Math.max(end,finish); }
+      const totalLines=isCount(lineCounts[path])?lineCounts[path] as number:0; return {path:text(path)!,totalLines,neverCited:Math.max(0,totalLines-covered)};
+    });
+    const stopEvent = eventsOf('g2.stopped').at(-1);
+    return { profileSha256:text(config.profileSha256), approvalSha256:text(config.approvalSha256), focus:text(config.focus),
+      limits:Object.fromEntries(Object.entries(isObject(config.limits) ? config.limits : {}).filter(([,v])=>isCount(v)) as [string,number][]), batches,
+      counters, experiments:experiments.slice(0,MAX_LISTED), rejectedProposals,
+      stop: stopEvent ? {reason:text(stopEvent.reason)??'unknown',completedBatches:isCount(stopEvent.completedBatches)?stopEvent.completedBatches:0}:null,
+      resources:{containersReserved:eventsOf('g2.container-reserved').reduce((n,p)=>n+(isCount(p.count)?p.count:1),0),containerMs:Math.round(eventsOf('g2.container-finished').reduce((n,p)=>n+(typeof p.dockerMs==='number'&&Number.isFinite(p.dockerMs)&&p.dockerMs>=0?p.dockerMs:0),0)),
+        investigatorCalls:new Set(ev.filter(x=>['g2.experiments-proposed','g2.investigator-failed','g2.investigator-uncertain'].includes(x.kind) && isCount(x.payload.batch)).map(x=>x.payload.batch as number)).size,
+        judgeCalls:eventsOf('g2.finding').filter(p=>p.judgeSessionId!==undefined||p.reason==='judge-uncertain').length}, uncited,
+      memoryOffered:batches.filter(x=>x.batch>1).length };
+  }
   result(missionId: string, eventCutoff: number): InvestigationSections {
     for (const [experimentId, status, outcome, key] of this.experimentResults) {
       const contractId = this.experimentContract.get(experimentId);
@@ -473,6 +583,7 @@ class Projection {
         containersReserved: this.dispatches, containersExecuted: this.containers, containerCap: configured.maxContainers,
         experimentCap: configured.maxExperiments, experimentsPlanned };
     }
+    const adaptive = this.adaptiveConfigured ? this.adaptiveResult() : undefined;
     return {
       schemaVersion: 1, missionId, eventCutoff,
       seededBenchmark: seeded ? { benchmarks: [...this.benchmarks].sort(byCodeUnit), seedSha256: [...this.seeds].sort(byCodeUnit) } : null,
@@ -492,6 +603,7 @@ class Projection {
           containers: { dispatched: this.missionDispatched, executed: this.missionExecuted, reconciled: this.missionReconciled }, dockerMs: this.missionDockerMs,
           reconciliationRuns: this.missionReconciliationRuns, stops: this.missionStops, seededImageRemoved: this.missionImageRemoved } } : {}) },
       coverage: { property, contract },
+      ...(adaptive ? { adaptive } : {}),
       contractDiscovery: { batches: this.batches, proposalsRecorded: this.proposals, approvals: 'not-recorded-in-ledger' },
       contractExploration: { experiments: [...this.contracts.values()].reduce((total, c) => total + c.planned, 0),
         results: this.experimentResults.length, examples: [...this.contracts.values()].reduce((total, c) => total + c.examples, 0),

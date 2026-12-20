@@ -42,6 +42,12 @@ export const NON_NOVEL_BATCH_LIMIT = 3;
 const cmp = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const inside = (path: string, roots: readonly string[]) => roots.some(root => path === root || path.startsWith(`${root}/`));
 
+/** Lines in a text file; a final line break does not start another line. */
+function lineCount(content: string | null | undefined): number {
+  if (!content) return 0;
+  return content.split(/\r?\n/u).length - (/\r?\n$/u.test(content) ? 1 : 0);
+}
+
 export function g2AdaptiveSource(c: G2AdaptiveConfig): G2AdaptiveSource {
   const l = c.limits;
   if (!Number.isInteger(l.maxBatches) || l.maxBatches < 1 || l.maxBatches > 400 ||
@@ -53,7 +59,9 @@ export function g2AdaptiveSource(c: G2AdaptiveConfig): G2AdaptiveSource {
       l.requestsPerCall * (1 + l.maxExperimentsPerBatch) > c.approval.scope.maxRequests) throw new Error('G2 approval scope exceeded.');
   for (const path of c.contextPaths) if (!inside(path, c.profile.source.includePaths)) throw new Error('context-outside-profile');
   const identity = { profileSha256: executionProfileDigest(c.profile), approvalSha256: c.approval.fileSha256,
-    contextPaths: [...c.contextPaths].sort(cmp), focus: c.focus, limits: l };
+    contextPaths: [...c.contextPaths].sort(cmp),
+    contextLineCounts: Object.fromEntries([...c.contextPaths].sort(cmp).map(path => [path, lineCount(gitSourceView(c.repoPath, c.profile.source.commit).readFile(path))])),
+    focus: c.focus, limits: l };
   const all = (kind: string) => events(c.store, c.missionId, [kind]);
   const offered = new Set<number>();
   let imageId = '';

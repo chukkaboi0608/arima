@@ -294,3 +294,42 @@ test('an adaptive batch whose request reserve exceeds the remaining mission budg
   assert.notEqual(result.terminalState, 'COMPLETED');
   assert.equal(finalized?.deferReason, 'request-budget-exhausted');
 });
+
+test('the Investigator Edition projects the adaptive stage: counters, reasons, dossier, uncited lines; model text escaped', async () => {
+  const { readInvestigationSections } = await import('../src/report/investigation-sections.js');
+  const { renderInvestigationSectionsHtml } = await import('../src/report/investigation-html.js');
+  const s = setup(); const store = new LedgerStore(s.ledger); const d = daemon();
+  const hostile = exp('exp-f', 1, 'FAIL');
+  (hostile as { hypothesis: string }).hypothesis = '<script>alert(1)</script> appended events are rewritten';
+  const inv = scripted([batch(hostile, exp('exp-h', 2)), batch(exp('exp-f2', 1, 'FAIL')), batch(exp('exp-h2', 2)), batch(exp('exp-f3', 1, 'FAIL'))]);
+  try {
+    const source = open(s, store, d.docker, inv.invoke, scripted([verdict('confirmed')]).invoke);
+    await source.prepare();
+    while (await runNext(source)) { /* run until the stage stops */ }
+    await source.close();
+    const cutoff = store.getMission(MISSION)!.seq;
+    const sections = readInvestigationSections(s.ledger, MISSION, cutoff);
+    const a = sections.adaptive!;
+    assert.ok(a, 'present for a mission with an adaptive stage');
+    assert.deepEqual(a.counters, { proposed: 5, structurallyValid: 5, rejected: 0, exactDuplicates: 3, behaviouralDuplicates: 0,
+      novelAccepted: 2, executed: 2, held: 1, reproducibleFailures: 0, confirmedDefects: 1, ambiguous: 0, infrastructure: 0,
+      nondeterministic: 0, invalid: 0 });
+    assert.deepEqual(a.stop, { reason: 'novelty-exhausted', completedBatches: 4 });
+    assert.equal(a.memoryOffered, 3); assert.equal(a.resources.investigatorCalls, 4); assert.equal(a.resources.judgeCalls, 1);
+    assert.ok(a.resources.containersReserved >= 6);
+    const readme = a.uncited.find(x => x.path === 'README.md')!;
+    assert.equal(readme.totalLines, 4); assert.equal(readme.neverCited, 3, 'line 3 is the only cited line');
+    const html = renderInvestigationSectionsHtml(sections);
+    assert.match(html, /Adaptive investigation \(G2\)/u); assert.match(html, /novelty-exhausted/u);
+    assert.match(html, /not repair-eligible/u); assert.match(html, /not a measure of behavioural coverage/u);
+    assert.ok(!html.includes('<script>alert(1)</script>'), 'model-written text is escaped');
+    const { readMorningVerdict } = await import('../src/report/morning-verdict.js');
+    const verdictScope = readMorningVerdict(s.ledger, MISSION).scopeAndLimits;
+    assert.ok(verdictScope.exploredScope.includes('Adaptive G2 investigation: 4 batches, 5 proposals, 2 novel experiments executed, 3 duplicates not executed, 1 Judge-confirmed'),
+      JSON.stringify(verdictScope.exploredScope));
+    assert.ok(verdictScope.unexploredScope.includes('Adaptive G2 stopped: novelty-exhausted'));
+    assert.ok(verdictScope.limitations.some(x => x.includes('never repair-eligible')));
+    const plain = readInvestigationSections(s.ledger, 'g2-m', 0);
+    assert.equal(plain.adaptive, undefined, 'ledgers without an adaptive stage project exactly as before');
+  } finally { store.close(); s.close(); }
+});

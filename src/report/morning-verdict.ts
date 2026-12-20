@@ -906,6 +906,19 @@ export function readMorningVerdict(
     } else if (verdict?.decision === 'verified') exploredScope.push('Exact candidate SHA Sonar quality gate');
     else unexploredScope.push('Exact candidate SHA Sonar quality gate and draft PR');
 
+    if (events.some(event => event.kind === 'g2.adaptive-configured')) {
+      const g2Events = events.filter(event => String(event.kind).startsWith('g2.'));
+      const payloads = (kind: string) => g2Events.filter(event => event.kind === kind).map(event => object(event.payload));
+      const runs = new Set(payloads('g2.experiment-run')
+        .filter(payload => Number.isSafeInteger(payload.batch) && typeof payload.experimentId === 'string')
+        .map(payload => `${String(payload.batch)}\\u0000${payload.experimentId}`));
+      const novelty = payloads('g2.novelty');
+      const stop = payloads('g2.stopped').at(-1);
+      const reason = typeof stop?.reason === 'string' && /^[a-z-]{1,40}$/u.test(stop.reason) ? stop.reason : 'unknown';
+      exploredScope.push(`Adaptive G2 investigation: ${payloads('g2.batch-completed').length} batches, ${novelty.length} proposals, ${runs.size} novel experiments executed, ${novelty.filter(payload => payload.verdict === 'exact-duplicate' || payload.verdict === 'behavioural-duplicate').length} duplicates not executed, ${payloads('g2.finding').filter(payload => payload.classification === 'confirmed-defect').length} Judge-confirmed`);
+      unexploredScope.push(stop ? `Adaptive G2 stopped: ${reason}` : 'Adaptive G2 stage did not record a stop');
+    }
+
     const limitations = [
       'No claim that the target repository is free of defects.',
       'Accepted for human review never means merged; auto-merge is prohibited.',
@@ -926,6 +939,10 @@ export function readMorningVerdict(
     }
     if (unknownReserved > 0) {
       limitations.push(`${unknownReserved} provider request reservation(s) have unknown actual provider usage and remain conservatively counted.`);
+    }
+    if (events.some(event => event.kind === 'g2.adaptive-configured')) {
+      limitations.push('G2 experiments are AI-generated tests; a confirmed G2 finding rests on an independent model Judge and cited repository evidence, and is never repair-eligible.');
+      limitations.push('G2 duplicate detection compares exact digests and a heuristic normalised identity; it does not establish semantic equivalence.');
     }
 
     const recoveryNote = opsUnresolved > 0
