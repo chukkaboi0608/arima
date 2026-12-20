@@ -95,6 +95,11 @@ test('detects plan-aware contradictions and preserves target exceptions', async 
   const relational = parse([{ call: 'a.echo', args: [{ input: 'value' }] }], [{ kind: 'value-equals', step: 0, expected: { input: 'value' } }],
     [{ inputs: { value: 1 }, cited: true }, { inputs: { value: 2 }, cited: false }]);
   assert.deepEqual(contractContradictions(relational), []);
+  // A contradiction that exists only ACROSS examples: an input used only by the expectation leaves the plan identical,
+  // so the two examples run the same invocation yet expect different values.
+  const acrossExamples = parse([{ call: 'a.one', args: [] }], [{ kind: 'value-equals', step: 0, expected: { input: 'want' } }],
+    [{ inputs: { want: 1 }, cited: true }, { inputs: { want: 2 }, cited: true }]);
+  assert.deepEqual(contractContradictions(acrossExamples), ['value-conflict:step-0']);
   assert.deepEqual(contractContradictions(parse([basic[0]!], [{ kind: 'raises', step: 0, typeSuffix: 'ValueError' },
     { kind: 'raises', step: 0, typeSuffix: 'builtins.ValueError' }])), []);
   assert.deepEqual(contractContradictions(parse([basic[0]!], [{ kind: 'raises', step: 0, typeSuffix: 'ValueError' },
