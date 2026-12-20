@@ -78,7 +78,7 @@ test('repair author provenance, checks, contract coverage and discovery are proj
 test('ledger free text is redacted in dossiers', t => {
   const f = fixture(t);
   // The dossier reads the authoritative finding's text, so the secret goes there.
-  f.append('m3.property-adjudicated', { ...property('P-A', 'redact'), finding: finding('f', 'verified', 'token=abcdefghijk123456') });
+  f.append('m3.property-adjudicated', { ...property('P-A', 'redact'), finding: finding('f', 'verified', 'token=abcdefghijk123456') }); // gitleaks:allow (synthetic redaction fixture, not a credential)
   f.store.close();
   const result = readInvestigationSections(f.path, 'mv-1', Number.MAX_SAFE_INTEGER);
   assert.equal(result.findings.dossiers[0]!.observed, '[REDACTED]');
