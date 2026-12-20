@@ -45,17 +45,23 @@ export interface InvestigationResult {
   readonly reportPath: string;
 }
 const DOCKER_SMALL = { timeoutMs: 10_000, stdoutLimitBytes: 4096, stderrLimitBytes: 4096 } as const;
+// Only the container's state is printed: a full inspect document (about 8 KB) would exceed the output limit and be
+// reported as a failed call, which is what stopped the first acceptance resume.
+const STATE_ONLY = ['--type', 'container', '--format', '{{.State.Status}}'];
+type OwnedContainerDocker = (command: 'inspect' | 'rm', args: readonly string[], options: typeof DOCKER_SMALL) =>
+  Promise<{ ok: boolean; exitCode: number | null; stdout: { bytes: Buffer; truncated: boolean }; stderr: { bytes: Buffer } }>;
+const missing = (result: Awaited<ReturnType<OwnedContainerDocker>>): boolean =>
+  !result.ok && result.exitCode === 1 && result.stderr.bytes.toString('utf8').includes('No such');
+const present = (result: Awaited<ReturnType<OwnedContainerDocker>>): boolean =>
+  result.ok && !result.stdout.truncated && /^[a-z]+\n?$/u.test(result.stdout.bytes.toString('utf8'));
 /** Inspect, force-remove, inspect again: the container must be gone afterwards, or cleanup has failed (fail closed). */
-async function removeOwnedContainer(name: string): Promise<'removed' | 'absent'> {
+export async function removeOwnedContainer(name: string, docker: OwnedContainerDocker = execBaselineDocker): Promise<'removed' | 'absent'> {
   if (!/^arima-invoke-[a-f0-9]{32}$/u.test(name)) throw new Error('Owned container cleanup failed.');
-  const before = await execBaselineDocker('inspect', ['--type', 'container', name], DOCKER_SMALL);
-  if (!before.ok) {
-    if (before.exitCode === 1 && before.stderr.bytes.toString('utf8').includes('No such')) return 'absent';
-    throw new Error('Owned container cleanup failed.');
-  }
-  await execBaselineDocker('rm', ['--force', name], DOCKER_SMALL);
-  const after = await execBaselineDocker('inspect', ['--type', 'container', name], DOCKER_SMALL);
-  if (after.ok || !after.stderr.bytes.toString('utf8').includes('No such')) throw new Error('Owned container cleanup failed.');
+  const before = await docker('inspect', [...STATE_ONLY, name], DOCKER_SMALL);
+  if (missing(before)) return 'absent';
+  if (!present(before)) throw new Error('Owned container cleanup failed.');
+  await docker('rm', ['--force', name], DOCKER_SMALL);
+  if (!missing(await docker('inspect', [...STATE_ONLY, name], DOCKER_SMALL))) throw new Error('Owned container cleanup failed.');
   return 'removed';
 }
 const required = ['--profile', '--workspace', '--ledger', '--mission-id', '--reviewed-contracts', '--operator-root', '--seed',

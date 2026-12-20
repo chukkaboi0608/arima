@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runInvestigationCli, type InvestigationDeps } from '../src/cli/run-investigation.js';
+import { removeOwnedContainer, runInvestigationCli, type InvestigationDeps } from '../src/cli/run-investigation.js';
 import { ContractBudgetExhausted } from '../src/investigation/contract-runner.js';
 import { contractDigest, parseContractProposal, type ContractRunner } from '../src/investigation/contracts.js';
 import { LedgerStore } from '../src/ledger/store.js';
@@ -313,4 +313,27 @@ test('a resume whose leftover-container cleanup fails stops before dispatching a
       removeOwnedContainer: async () => { throw new Error('Owned container cleanup failed.'); } } }), /cleanup failed/u);
     assert.equal(resumed.state.dispatches, 0, 'nothing is dispatched while a mission-owned container may remain');
   } finally { rmSync(g.root, { recursive: true, force: true }); }
+});
+
+test('owned-container cleanup: removed, absent, failed removal and an unreadable inspect are each handled fail-closed', async () => {
+  const name = `arima-invoke-${'a'.repeat(32)}`;
+  const result = (ok: boolean, exitCode: number, stdout: string, stderr = '', truncated = false) =>
+    ({ ok, exitCode, stdout: { bytes: Buffer.from(stdout), truncated }, stderr: { bytes: Buffer.from(stderr) } });
+  const gone = result(false, 1, '', `Error response from daemon: No such container: ${name}`);
+  const script = (responses: ReturnType<typeof result>[]) => {
+    const calls: { command: string; args: readonly string[] }[] = [];
+    return { calls, docker: async (command: 'inspect' | 'rm', args: readonly string[]) => { calls.push({ command, args });
+      return responses.shift() ?? result(true, 0, ''); } };
+  };
+  const removed = script([result(true, 0, 'exited\n'), result(true, 0, name), gone]);
+  assert.equal(await removeOwnedContainer(name, removed.docker), 'removed');
+  assert.deepEqual(removed.calls.map(call => call.command), ['inspect', 'rm', 'inspect']);
+  assert.ok(removed.calls.filter(call => call.command === 'inspect').every(call => call.args.includes('--format')),
+    'inspect prints only the state, never the full document');
+  assert.equal(await removeOwnedContainer(name, script([gone]).docker), 'absent');
+  await assert.rejects(removeOwnedContainer(name, script([result(true, 0, 'running\n'), result(true, 0, ''),
+    result(true, 0, 'running\n')]).docker), /cleanup failed/u);
+  // The failure seen in the first acceptance resume: inspect output truncated at the limit (ok false, exit 0).
+  await assert.rejects(removeOwnedContainer(name, script([result(false, 0, '[{', '', true)]).docker), /cleanup failed/u);
+  await assert.rejects(removeOwnedContainer('not-an-owned-name', script([]).docker), /cleanup failed/u);
 });
