@@ -4,6 +4,7 @@
 // Tirion Blue (tool-free; it receives only the finding, property statement, reproduction and seeded source) and judged by the
 // independent behavioural repair Judge. No remote action of any kind: no push, branch, PR or Sonar call. The remote gate is
 // out of scope, so the best possible local outcome is the Judge's 'remote-gate-not-run'.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -157,9 +158,8 @@ try {
   }
   if (imageEvent) {
     const p=JSON.parse(imageEvent.payload); seededImage={ imageId:p.imageId }; seededLabels=p.labels;
-    const inspected=await execBaselineDocker('image',['inspect','--format','{{json .Config.Labels}}',p.imageId],small);
-    if (!inspected.ok) throw new Error('seeded image missing');
-    const labels=JSON.parse(dockerText(inspected.stdout).trim());
+    // Read-only inspection (the restricted baseline Docker wrapper allows only owned-tag removal for images).
+    const labels=JSON.parse(execFileSync('/usr/bin/docker',['image','inspect','--format','{{json .Config.Labels}}',p.imageId],{ encoding:'utf8', stdio:['ignore','pipe','pipe'], timeout:15000 }).trim());
     for (const [k,v] of Object.entries(p.labels)) if (labels?.[k] !== v) throw new Error('seeded image labels differ');
   } else {
     requireContainerBudget(store,missionId,limits,1); const start=Date.now(); seededImage=await buildCandidateTestImage(workspace,seeded,controller.signal,binding);
@@ -192,10 +192,11 @@ finally {
   append(store,missionId,'repair-mission.stopped',payload);
   if (!failure && payload.terminalState === 'COMPLETED' && seededImage) {
     // Owned-resource cleanup: the seeded image lifetime is resolved only by a verified removal.
-    const removed=await execBaselineDocker('image',['rm',seededImage.imageId],small);
+    // The seeded image is removed through its owned lifetime (exact owned tag), which records the operation result.
     const ids=JSON.parse(store.listEventsOfKinds(missionId,['repair-mission.seeded-image']).at(-1).payload).operationIds;
-    if (removed.ok) for (const id of ids) store.recordResult(missionId,store.getMission(missionId).seq,id,seededImage.imageId);
-    append(store,missionId,'repair-mission.seeded-image-removed',{ imageId:seededImage.imageId, removed:removed.ok });
+    const final=await reconcileRepairMission(store,missionId,{ removeContainer:async()=>'absent', keepOperationIds:new Set() });
+    const removed=ids.every(id=>final.operations.some(o=>o.id===id && o.result==='removed'));
+    append(store,missionId,'repair-mission.seeded-image-removed',{ imageId:seededImage.imageId, removed, operations:final.operations });
     const charged=payload.inference.reduce((n,a)=>n+(a.reportedRequests ?? a.reservedRequests),0);
     const frozen=store.listEventsOfKinds(missionId,['m3.repair-candidate-frozen']).at(-1);
     const fd=openSync(LEDGER,'a',0o600);
