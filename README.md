@@ -101,6 +101,8 @@ flowchart TD
 
 Conceptual full-mission flow. Contract exploration can also run separately. Repair depends on evidence, approval and resource availability.
 
+[Read the architecture and trust boundaries](docs/ARCHITECTURE.md).
+
 ## Reliability by design
 
 - **Approved scope:** pinned source and operator-reviewed invariants.
@@ -125,15 +127,27 @@ Reports describe the observed findings, coverage, limitations and next human act
 | Omega | Durable scheduled mission execution |
 | SonarQube | Static-analysis evidence and quality gates |
 
+[Integration details and evidence boundaries](docs/INTEGRATIONS.md).
+
+## Evidence and benchmarks
+
+[SD-001](benchmarks/sd-001/README.md) demonstrates detection of a deliberately seeded behavioral defect that the existing upstream test suite misses. Its candidate is a deterministic fixture reversal, not an autonomous model repair; the remote gate was not verified.
+
+[Read the benchmark and evidence guide](docs/EVIDENCE.md).
+
 ## Current scope
 
-Investigation profiles include PyTransitions and python-semver. Development and live acceptance are ongoing. Seeded benchmarks, simulated tests and real target experiments are separate evidence categories. A qualifying overnight mission and complete live autonomous repair acceptance are not claimed here.
+The full-mission property path supports pinned PyTransitions targets; the standalone investigation profile registry defines python-semver. Development and live acceptance are ongoing. Seeded benchmarks, simulated tests and real target experiments are separate evidence categories. A qualifying overnight mission and complete live autonomous repair acceptance are not claimed here.
 
 ## Documentation
 
 | Guide | Contents |
 | --- | --- |
 | [Developer quick start](docs/QUICKSTART.md) | Installation, workflow selection, investigation inputs and troubleshooting |
+| [Configuration and authentication](docs/CONFIGURATION.md) | Mission schema, approval, role credentials and target preparation |
+| [Architecture](docs/ARCHITECTURE.md) | Components, execution flow and trust boundaries |
+| [Sponsor integrations](docs/INTEGRATIONS.md) | Tirion, Omega and SonarQube |
+| [Evidence and benchmarks](docs/EVIDENCE.md) | Public results and acceptance boundaries |
 | [Operator runbook](docs/OPERATIONS.md) | Production missions, recovery drills, reports and transport restrictions |
 | [Development verification](docs/OPERATIONS.md#development-verification) | Type checking, tests and pre-push checks |
 
