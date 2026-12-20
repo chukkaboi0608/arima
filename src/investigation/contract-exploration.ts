@@ -84,16 +84,23 @@ function mulberry32(seed: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-function mutate(value: InvocationValue, random: () => number): InvocationValue {
-  const pick = <T>(options: readonly T[]): T => options[Math.floor(random() * options.length)]!;
+/** Every value the variant generator can substitute for one input value: the complete, fixed transformation set. Exposed so a
+ * review can list a contract's possible variants without executing any of them. */
+export function mutationCandidates(value: InvocationValue): readonly InvocationValue[] {
   if (typeof value === 'string') {
-    return pick(['', `${value}0`, value.toUpperCase(), `v${value}`, value.slice(0, -1), `${value}-rc.1`, `${value}+build.1`]);
+    return ['', `${value}0`, value.toUpperCase(), `v${value}`, value.slice(0, -1), `${value}-rc.1`, `${value}+build.1`];
   }
-  if (typeof value === 'number') return Number.isInteger(value) ? pick([value + 1, value - 1, 0, -1, 2 ** 31]) : Math.round(value);
-  if (typeof value === 'boolean') return !value;
-  if (value === null) return 0;
-  if (Array.isArray(value)) return pick([value.slice(0, -1), [...value, value[0] ?? null]]);
-  return value;
+  if (typeof value === 'number') return Number.isInteger(value) ? [value + 1, value - 1, 0, -1, 2 ** 31] : [Math.round(value)];
+  if (typeof value === 'boolean') return [!value];
+  if (value === null) return [0];
+  if (Array.isArray(value)) return [value.slice(0, -1), [...value, value[0] ?? null]];
+  return [value];
+}
+
+// Draws exactly as before: one random() call for strings, integers and arrays; none for the single-candidate kinds.
+function mutate(value: InvocationValue, random: () => number): InvocationValue {
+  const options = mutationCandidates(value);
+  return options.length === 1 ? options[0]! : options[Math.floor(random() * options.length)]!;
 }
 
 /** Literal expected values make an oracle input-specific: mutating the inputs would make it wrong, so such contracts are

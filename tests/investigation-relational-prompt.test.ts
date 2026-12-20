@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LedgerStore } from '../src/ledger/store.js';
 import { instantiate, parseContractProposal, type ContractProposal, type ContractRunner } from '../src/investigation/contracts.js';
-import { contractAllowsVariants, contractExplorationSource } from '../src/investigation/contract-exploration.js';
+import { contractAllowsVariants, contractExplorationSource, mutationCandidates } from '../src/investigation/contract-exploration.js';
 import { parseInvocationPlan, type InvocationValue, type StepRecord } from '../src/local/python-invocation-runner.js';
 
 const request: DiscoveryRequest = {
@@ -112,6 +112,11 @@ test('every relational example yields distinct, executable variants that differ 
       const parent = byId.get(variant.parent!);
       assert.ok(parent, `${proposal.id}: the parent was planned`);
       assert.notDeepEqual(variant.inputs, parent.inputs, `${proposal.id}: a variant changes its parent's inputs`);
+      // Exactly one input changed, to a member of the published transformation set (what review packages list).
+      const changed = Object.keys(parent.inputs).filter(key => JSON.stringify(parent.inputs[key]) !== JSON.stringify(variant.inputs[key]));
+      assert.equal(changed.length, 1, proposal.id);
+      const key = changed[0]!;
+      assert.ok(mutationCandidates(parent.inputs[key]!).some(c => JSON.stringify(c) === JSON.stringify(variant.inputs[key])), proposal.id);
     }
     const plans = planned.map(item => JSON.stringify(instantiate(proposal, { inputs: item.inputs, cited: false })));
     for (const plan of plans) assert.doesNotThrow(() => parseInvocationPlan(plan));
@@ -127,4 +132,13 @@ test('a literal-only proposal is explored on its examples alone: no variants', a
   const planned = await explore(literal);
   assert.equal(planned.filter(item => item.parent !== null).length, 0);
   assert.equal(planned.length, literal.examples.length);
+});
+
+test('the published transformation set is complete and fixed for each value kind', () => {
+  assert.deepEqual(mutationCandidates('1.2.3'), ['', '1.2.30', '1.2.3', 'v1.2.3', '1.2.', '1.2.3-rc.1', '1.2.3+build.1']);
+  assert.deepEqual(mutationCandidates(4), [5, 3, 0, -1, 2 ** 31]);
+  assert.deepEqual(mutationCandidates(1.5), [2]);
+  assert.deepEqual(mutationCandidates(true), [false]);
+  assert.deepEqual(mutationCandidates(null), [0]);
+  assert.deepEqual(mutationCandidates([1, 2]), [[1], [1, 2, 1]]);
 });

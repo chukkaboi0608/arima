@@ -5,6 +5,7 @@
 //
 //   node scripts/investigation-discovery.mjs <profile-id> <new private out dir> --image <sha256:...> --containers-used <n>
 //        --run-tag <tag> --authorization <id> --max-session-requests <n> --docker-ms-used <n>
+//        [--prompt schema-v1|relational-v1] [--max-containers <n>]
 //
 // Budgets come from the operator's authorization:
 // - Provider requests: the session ceiling is --max-session-requests, counted inside the development lane's daily cap (750)
@@ -12,6 +13,9 @@
 // - Containers: local validation spends only the remainder of the ORIGINAL 64 contract-check containers (--containers-used).
 // - Docker time: the 30-minute CUMULATIVE budget minus what was already used (--docker-ms-used), and at most 30 minutes of
 //   wall clock for the validation phase. Validation is aborted when the smaller limit is reached.
+// - --max-containers caps THIS run's containers (an authorization may grant fewer than the remainder of 64).
+// --prompt selects the discovery prompt (default schema-v1, the prompt of sessions r1 and r2). Generated variants are never
+// executed here: the package lists the generator's transformations for review only.
 // --run-tag gives every batch, and so every discovery operation, a distinct identity: a settled operation from an earlier
 // session is never replayed, and the batch contents (the evidence files) are unchanged.
 import { createHash } from 'node:crypto';
@@ -29,6 +33,13 @@ const runTag = flag('--run-tag') ?? '';
 const authorization = flag('--authorization') ?? '';
 const maxSessionRequests = Number(flag('--max-session-requests'));
 const dockerMsUsed = Number(flag('--docker-ms-used'));
+const promptVersion = flag('--prompt') ?? 'schema-v1';
+const maxRunContainers = flag('--max-containers') === undefined ? 64 : Number(flag('--max-containers'));
+if (!['schema-v1', 'relational-v1'].includes(promptVersion) || !Number.isInteger(maxRunContainers) || maxRunContainers < 0 ||
+    maxRunContainers > 64) {
+  console.error('invalid --prompt or --max-containers');
+  process.exit(2);
+}
 if (!profileId || !outArg?.startsWith('/') || !/^sha256:[0-9a-f]{64}$/.test(imageId ?? '') ||
     !Number.isInteger(containersUsed) || containersUsed < 0 || containersUsed > 64 || !/^r[0-9]{1,3}$/.test(runTag) ||
     !/^[a-z0-9][a-z0-9-]{2,63}$/.test(authorization) || !Number.isInteger(maxSessionRequests) || maxSessionRequests < 1 ||
@@ -48,7 +59,7 @@ const { runDiscoveryBatch } = await d('investigation/discovery-stage.js');
 const { productionDiscoveryInvoker, preflightDiscoveryTirion } = await d('local/production-discovery-tirion.js');
 const { createProfileContractRunner } = await d('investigation/contract-runner.js');
 const { validateContract, contractDigest, instantiate } = await d('investigation/contracts.js');
-const { contractAllowsVariants } = await d('investigation/contract-exploration.js');
+const { contractAllowsVariants, mutationCandidates } = await d('investigation/contract-exploration.js');
 const { LedgerStore } = await d('ledger/store.js');
 const { devAccounting } = await import(join(root, 'scripts/tirion-dev.mjs'));
 
@@ -104,7 +115,8 @@ const store = new LedgerStore(join(ledgerDir, 'mission.sqlite'));
 const missionId = `g1-semver-discovery-${runTag}`;
 const config = { profile: profile.id, commitSha: profile.commitSha, treeSha256: profile.treeSha256, batches: BATCHES, modules: MODULES,
   maxProposals: MAX_PROPOSALS, requestsPerBatch: REQUESTS_PER_BATCH, provider: inst.providerProfile, model: inst.model,
-  runTag, authorization, maxSessionRequests, containersUsedBefore: containersUsed, dockerMsUsedBefore: dockerMsUsed };
+  runTag, authorization, maxSessionRequests, containersUsedBefore: containersUsed, dockerMsUsedBefore: dockerMsUsed,
+  ...(promptVersion === 'schema-v1' ? {} : { promptVersion }), maxRunContainers };
 writePrivate('discovery-config.json', `${JSON.stringify(config, null, 2)}\n`);
 store.createMission({ id: missionId, configSha256: sha256(JSON.stringify(config)), baselineSha: profile.commitSha,
   deadlineUtc: new Date(Date.now() + 2 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z') });
@@ -116,7 +128,7 @@ for (const batch of BATCHES) {
   const invoke = productionDiscoveryInvoker(inst, raw => writePrivate(`raw-receipt-${batch.id}.json`, raw));
   try {
     const outcome = await runDiscoveryBatch({ store, missionId, profile, snapshot, batch, modules: MODULES, maxProposals: MAX_PROPOSALS,
-      maxRequests: REQUESTS_PER_BATCH, limits, invoke, signal });
+      maxRequests: REQUESTS_PER_BATCH, limits, invoke, signal, promptVersion });
     outcomes.push(outcome);
     note('batch', { batch: batch.id, state: outcome.state, reason: outcome.reason ?? null,
       accepted: outcome.accepted?.length ?? 0, rejected: outcome.rejected ?? [] });
@@ -140,7 +152,8 @@ note('cap-settled', { reportedRequests: reported, attempts: attempts.map(a => ({
 
 // ---- Local validation of each accepted proposal on the profile's baseline image (independent of the model).
 const accepted = outcomes.flatMap(o => (o.state === 'completed' ? o.accepted.map(p => ({ batch: o.batchId, proposal: p })) : []));
-const budget = { maxContainers: 64, used: containersUsed };
+// The cumulative 64-container ceiling is never exceeded, and this run spends at most --max-containers of it.
+const budget = { maxContainers: Math.min(64, containersUsed + maxRunContainers), used: containersUsed };
 const dockerStart = now();
 // Phase limit: the smaller of the remaining cumulative Docker budget and 30 minutes of wall clock for this phase.
 const phaseLimitMs = Math.min(30 * 60_000 - dockerMsUsed, 30 * 60_000);
@@ -156,6 +169,9 @@ const runner = accepted.length ? await createProfileContractRunner({ profile, im
     appendFileSync(join(out, 'containers.jsonl'), `${JSON.stringify({ utc: now(), ms, ...event })}\n`, { mode: 0o600 });
   } }) : null;
 const sourceRoot = join(root, profile.sourceRelative);
+// The generator's possible single-input substitutions for each example (computed only; no variant is executed).
+const transformationsOf = proposal => contractAllowsVariants(proposal) ? proposal.examples.map((example, index) => ({ index,
+  inputs: Object.fromEntries(Object.entries(example.inputs).map(([key, value]) => [key, mutationCandidates(value)])) })) : [];
 const normalize = text => text.replace(/\s+/gu, ' ').trim();
 const reviewed = [];
 for (const { batch, proposal } of accepted) {
@@ -169,7 +185,8 @@ for (const { batch, proposal } of accepted) {
   });
   const need = proposal.examples.length * 2;
   if (!runner || phase.signal.aborted || budget.maxContainers - budget.used < need) {
-    reviewed.push({ batch, proposal, digest: contractDigest(proposal), citations, validation: null,
+    reviewed.push({ batch, proposal, digest: contractDigest(proposal), relational: contractAllowsVariants(proposal), citations, validation: null,
+      transformations: transformationsOf(proposal),
       note: phase.signal.aborted ? 'not validated: the Docker time limit was reached'
         : `not validated: needs ${need} containers, ${budget.maxContainers - budget.used} remain` });
     continue;
@@ -182,7 +199,8 @@ for (const { batch, proposal } of accepted) {
     const first = plan ? observed.find(o => o.runIndex === 0 && JSON.stringify(o.plan) === JSON.stringify(plan)) : undefined;
     return { index, inputs: example.inputs, cited: example.cited, outcome: validation.outcomes[index] ?? null, steps: first?.result.steps ?? [] };
   });
-  reviewed.push({ batch, proposal, digest: contractDigest(proposal), relational: contractAllowsVariants(proposal), citations, validation, examples });
+  reviewed.push({ batch, proposal, digest: contractDigest(proposal), relational: contractAllowsVariants(proposal), citations, validation, examples,
+    transformations: transformationsOf(proposal) });
 }
 clearTimeout(phaseTimer);
 const dockerEnd = now();
@@ -195,7 +213,7 @@ const rejected = outcomes.flatMap(o => (o.rejected ?? []).map(r => ({ batch: o.b
 const summary = { profile: profile.id, repository: profile.repository, commitSha: profile.commitSha, gitTree: profile.gitTree,
   treeSha256: profile.treeSha256, imageId, session: { batches: outcomes.map(o => ({ batch: o.batchId, state: o.state, reason: o.reason ?? null })),
     stopped, requestsReported: reported, requestsReserved: SESSION_REQUESTS, authorization, runTag },
-  containers: { usedBefore: containersUsed, usedAfter: budget.used, cap: 64 },
+  containers: { usedBefore: containersUsed, usedAfter: budget.used, cap: 64, runCap: maxRunContainers }, promptVersion,
   dockerTime: { usedBeforeMs: dockerMsUsed, thisRunMs: containerMs, cumulativeMs: dockerMsUsed + containerMs, cumulativeCapMs: 30 * 60_000,
     phaseLimitMs, aborted: phase.signal.aborted },
   accepted: reviewed.length, rejected, authoritative: false, approvals: 'none (operator review required)' };
@@ -207,16 +225,23 @@ md.push(`- Git tree ${profile.gitTree}; ARIMA tree ${profile.treeSha256}; baseli
 md.push(`- Session: ${outcomes.map(o => `${o.batchId}=${o.state}${o.reason ? `(${o.reason})` : ''}`).join(', ')}${stopped ? `; stopped at ${stopped}` : ''}`);
 md.push(`- Provider requests: ${reported ?? 'uncertain'} reported of ${SESSION_REQUESTS} reserved (authorization ${authorization}, ceiling ${maxSessionRequests})`);
 md.push(`- Docker time: ${containerMs} ms this run; ${dockerMsUsed + containerMs} ms of the 30-minute cumulative budget${phase.signal.aborted ? ' (phase limit reached)' : ''}`);
-md.push(`- Contract-check containers: ${budget.used - containersUsed} this run; ${budget.used} of 64 in total`);
+md.push(`- Contract-check containers: ${budget.used - containersUsed} this run (cap ${maxRunContainers}); ${budget.used} of 64 in total`);
+md.push(`- Discovery prompt: ${promptVersion}`);
 md.push(`- Rejected proposals: ${rejected.length ? rejected.map(r => `${r.batch}#${r.index} ${r.reason}`).join('; ') : 'none'}`, '');
 for (const item of reviewed) {
   const p = item.proposal;
   md.push(`## ${p.id}`, '', p.statement, '', `Digest: \`${item.digest}\` (batch ${item.batch})`, '');
   md.push('### Citations (independently re-read from the staged pinned tree)', '');
   for (const c of item.citations) md.push(`- ${c.path}:${c.line}, ${c.verified ? 'verified' : 'NOT VERIFIED'}`, `  - quote: ${JSON.stringify(c.quote)}`, `  - line: ${JSON.stringify(c.citedLine)}`);
-  md.push('', '### Preconditions', '',
-    'Schema v1 has no explicit precondition field. The input domain is given only by the examples; during exploration, an ' +
-    'exception the contract does not anticipate is classified ambiguous (input outside the domain), never a violation.', '');
+  const applies = /^Applies when: (.+?\.)(\s|$)/u.exec(p.statement)?.[1] ?? null;
+  md.push('', '### Applicability', '', applies ? `Stated condition: ${applies}` : 'No stated condition.', '',
+    'The condition is plain text for operator review. ARIMA does NOT execute or enforce it: schema v1 has no executable ' +
+    'precondition. During exploration an exception the contract does not anticipate is classified ambiguous, never a violation.', '');
+  if (item.transformations?.length) {
+    md.push('### Generator transformations (listed, never executed)', '');
+    for (const t of item.transformations) md.push(`- Example ${t.index}: ${JSON.stringify(t.inputs)}`);
+    md.push('');
+  }
   md.push('### Relational semantics', '', contractAllowsVariants(p)
     ? 'Relational: every value expectation is derived from the inputs (or is same-value/raises), so exploration may mutate inputs.'
     : 'Examples-only: at least one assertion expects a literal value, so the oracle is input-specific and exploration will not mutate inputs.', '');
