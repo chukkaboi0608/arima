@@ -72,8 +72,10 @@ arima report edition verify --ledger "$LEDGER" --mission-id "$MISSION" --dir "$E
   command. It is disabled by default, and dispatch requires an explicit operator configuration. Each delivery is reserved in the ledger
   operation journal before sending. An uncertain delivery is recorded and never blindly retried. Destinations are validated: HTTPS only,
   no credentials in the URL, no IP-literal, `localhost`, `.local` or `.internal` hosts, and Discord and Google Chat are restricted to
-  their official webhook hosts and paths. Hostnames are not resolved, so a public name that points at a private address is not refused
-  by this check.
+  their official webhook hosts and paths. The HTTPS transport in `src/report/pinned-transport.ts` also resolves every hostname before
+  reserving a delivery and refuses it if any address is not globally routable (private, loopback, link-local, CGNAT, metadata,
+  documentation, multicast, mapped or translation ranges). At send time it resolves the hostname again and connects only to the vetted
+  address, while TLS still verifies the certificate for the hostname. It never follows redirects.
 
 Palette: background `#F5F6F8`, surface `#FFFFFF`, border `#DDE1E6`, text `#181B20`, accent `#A71930`, success `#16784C`,
 warning `#A66B14`, muted `#626B78`. The sigil above is generated from `investigatorSigil()`, and a test keeps the committed SVG

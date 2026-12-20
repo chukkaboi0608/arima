@@ -16,6 +16,7 @@ export interface NotifyConfig {
   readonly timeoutMs?: number;
 }
 export interface Transport {
+  vet?(url: string): Promise<string | null>;
   post(url: string, body: string, contentType: string, signal: AbortSignal):
     Promise<{ readonly status: number; readonly receipt: string | null }>;
 }
@@ -102,6 +103,11 @@ export async function dispatchMorningVerdict(input: {
     const state = deliveryStates(store, missionId, [deliveryId]).get(deliveryId)!;
     if (state === 'delivered' || state === 'failed' || state === 'uncertain') {
       outcomes.push({ destinationId: d.id, channel: d.channel, deliveryId, state, reason: null }); continue;
+    }
+    const unsafe = transport.vet ? await transport.vet(d.url).catch(() => 'vet-failed') : null;
+    if (unsafe !== null) {
+      outcomes.push({ destinationId: d.id, channel: d.channel, deliveryId, state: 'refused', reason: unsafe });
+      continue;
     }
     let mission = store.getMission(missionId);
     if (!mission) throw new Error('Mission not found.');
