@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { baselinePins, upstreamBaselineSha, type BaselineSha } from '../contracts/baseline-pins.js';
 import { captureBaselineWheels } from '../local/baseline-wheels.js';
 import { buildInstallBootstrapArchive, buildSnapshotArchive, buildWheelArchive } from '../local/snapshot-archive.js';
-import { captureApprovedSnapshot, type CapturedSnapshot } from '../local/snapshot-baseline.js';
+import { captureApprovedSnapshot, captureProfileSnapshot, type CapturedSnapshot } from '../local/snapshot-baseline.js';
+import { profileTreeLabel, type InvestigationTargetProfile } from '../targets/investigation-profiles.js';
 import {
   execBaselineDocker, type BaselineDockerCommand, type BaselineDockerExecOptions,
   type BaselineDockerExecResult,
@@ -106,6 +107,17 @@ export async function buildBaselineImage(workspace: string, signal?: AbortSignal
   const sourceArchive = buildSnapshotArchive(source);
   if (sourceArchive.sha256 !== baselinePins[sha].archiveSha256) reject('source archive digest mismatch');
   return stageTestImage(workspace, source.treeDigest, sourceArchive, signal, binding);
+}
+
+/** Trusted broker only: stages the registered investigation profile's verified snapshot (digest-pinned tree and archive)
+ * with the unchanged pinned wheelhouse and installer. */
+export async function buildProfileImage(workspace: string, profile: InvestigationTargetProfile, signal?: AbortSignal,
+  binding?: BaselineJournalBinding): Promise<BaselineImage> {
+  signal?.throwIfAborted();
+  const source = captureProfileSnapshot(workspace, profile);
+  const sourceArchive = buildSnapshotArchive(source);
+  if (sourceArchive.sha256 !== profile.archiveSha256) reject('source archive digest mismatch');
+  return stageTestImage(workspace, profileTreeLabel(profile), sourceArchive, signal, binding);
 }
 
 /** Takes a frozen candidate whose manifest was independently checked by the

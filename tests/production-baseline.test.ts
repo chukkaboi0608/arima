@@ -53,7 +53,8 @@ async function loadEntryPoint() {
     ['../adapters/baseline-ownership.js', ownershipUrl],
   ]);
   const imageModules = new Map([
-    ['../local/snapshot-baseline.js', data(`export const captureApprovedSnapshot = () => ({ treeDigest: ${JSON.stringify(stage.sourceTreeDigest)} });`)],
+    ['../local/snapshot-baseline.js', data(`export const captureApprovedSnapshot = () => ({ treeDigest: ${JSON.stringify(stage.sourceTreeDigest)} });
+      export const captureProfileSnapshot = () => { throw new Error('unexpected profile capture'); };`)],
     ['../local/baseline-wheels.js', data(`export const captureBaselineWheels = () => ({ manifestDigest: ${JSON.stringify(stage.wheelManifestDigest)} });`)],
     ['../local/snapshot-archive.js', data(`
       export const buildSnapshotArchive = () => ({ buffer: Buffer.alloc(1), sha256: ${JSON.stringify(stage.sourceArchiveSha256)} });

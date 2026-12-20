@@ -3,7 +3,8 @@ import { withBaselineCleanup } from '../baseline-cleanup.js';
 import { isBaselineTree, isStagedSourceTree } from '../contracts/baseline-pins.js';
 import { execBaselineDocker, type BaselineDockerExecResult } from './baseline-docker-exec.js';
 import { baselineLifetime, type BaselineJournalBinding } from './baseline-lifetime.js';
-import { buildBaselinePytestPlan, readPytestCounts } from './baseline-pytest-plan.js';
+import { buildBaselinePytestPlan, buildProfilePytestPlan, readPytestCounts } from './baseline-pytest-plan.js';
+import { profileTreeLabel, type InvestigationTargetProfile } from '../targets/investigation-profiles.js';
 
 const idPattern = /^[a-f0-9]{64}(?![\s\S])/;
 const provenance = ['base-image', 'source-tree', 'source-archive', 'wheel-manifest', 'wheel-archive'] as const;
@@ -48,24 +49,32 @@ export function validateBaselinePytestTimeoutCap(timeoutCapMs?: number): void {
 /** Trusted broker only: use the derived ID and provenance from the approved stage, never worker input. */
 export function runBaselinePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal?: AbortSignal,
   pytestTimeoutCapMs?: number, binding?: BaselineJournalBinding) {
-  return runStagedPytest(imageId, stageLabels, false, signal, pytestTimeoutCapMs, binding);
+  return runStagedPytest(imageId, stageLabels, { kind: 'baseline' }, signal, pytestTimeoutCapMs, binding);
 }
 
 export function runCandidatePytest(imageId: string, stageLabels: BaselinePytestStageLabels, signal: AbortSignal,
   binding: BaselineJournalBinding) {
-  return runStagedPytest(imageId, stageLabels, true, signal, undefined, binding);
+  return runStagedPytest(imageId, stageLabels, { kind: 'candidate' }, signal, undefined, binding);
 }
 
-async function runStagedPytest(imageId: string, stageLabels: BaselinePytestStageLabels, candidate: boolean, signal?: AbortSignal,
+export async function runProfilePytest(profile: InvestigationTargetProfile, imageId: string,
+  stageLabels: BaselinePytestStageLabels, signal?: AbortSignal, binding?: BaselineJournalBinding) {
+  return runStagedPytest(imageId, stageLabels, { kind: 'profile', profile }, signal, undefined, binding);
+}
+
+type PytestMode = { kind: 'baseline' } | { kind: 'candidate' } | { kind: 'profile'; profile: InvestigationTargetProfile };
+
+async function runStagedPytest(imageId: string, stageLabels: BaselinePytestStageLabels, mode: PytestMode, signal?: AbortSignal,
   pytestTimeoutCapMs?: number, binding?: BaselineJournalBinding) {
   validateBaselinePytestTimeoutCap(pytestTimeoutCapMs);
   signal?.throwIfAborted();
-  const plan = buildBaselinePytestPlan(imageId);
+  const plan = mode.kind === 'profile' ? buildProfilePytestPlan(imageId, mode.profile) : buildBaselinePytestPlan(imageId);
   const attachTimeoutMs = Math.min(plan.timeoutMs, pytestTimeoutCapMs ?? plan.timeoutMs);
   const labels = provenance.map(key => {
     const label = `arima.baseline.${key}` as const;
     const value = stageLabels[label];
-    const valid = key === 'source-tree' ? (candidate ? !isBaselineTree(value) && isStagedSourceTree(value) : isBaselineTree(value))
+    const valid = key === 'source-tree' ? mode.kind === 'profile' ? value === profileTreeLabel(mode.profile)
+      : mode.kind === 'candidate' ? !isBaselineTree(value) && isStagedSourceTree(value) : isBaselineTree(value)
       : key === 'base-image'
       ? typeof value === 'string' && value.startsWith('sha256:') && fullId(value.slice(7))
       : fullId(value);
@@ -135,7 +144,7 @@ async function runStagedPytest(imageId: string, stageLabels: BaselinePytestStage
     }
     const run = await execBaselineDocker('start', ['-a', '-i', containerId], { timeoutMs: attachTimeoutMs, signal,
       stdin: Buffer.from(plan.stdin), stdoutLimitBytes: plan.logLimit, stderrLimitBytes: plan.logLimit });
-    const testFailure = candidate && run.exitCode === 1 && run.exitSignal === null && !run.error && !run.timedOut && !run.aborted;
+    const testFailure = mode.kind === 'candidate' && run.exitCode === 1 && run.exitSignal === null && !run.error && !run.timedOut && !run.aborted;
     if (!testFailure) requireOk(run, 'start');
     const exitCode = testFailure ? 1 : 0;
     state(await inspect('container', containerId, signal), 'exited', exitCode);

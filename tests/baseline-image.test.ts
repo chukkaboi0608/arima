@@ -11,7 +11,8 @@ test('rejects a synthetic archive carrying the approved Git tree digest before D
     ['../local/snapshot-baseline.js', `export const captureApprovedSnapshot = () => ({
       treeDigest: ${JSON.stringify(APPROVED_BASELINE_TREE)},
       files: [{ path: 'fixture.bin', mode: 0o644, size: 1, readBytes: () => Buffer.from([42]) }],
-    });`],
+    });
+    export const captureProfileSnapshot = () => { throw new Error('unexpected profile capture'); };`],
     ['./baseline-docker-exec.js', 'export const execBaselineDocker = () => { throw new Error("unexpected Docker call"); };'],
   ]);
   const hook = registerHooks({

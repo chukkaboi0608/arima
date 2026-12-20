@@ -1,4 +1,5 @@
 import { baselineDependencyPath as deps } from '../baseline-install-layout.js';
+import type { InvestigationTargetProfile } from '../targets/investigation-profiles.js';
 
 const python = '/usr/local/bin/python';
 const work = '/work';
@@ -156,6 +157,18 @@ export function buildBaselinePytestPlan(derivedImageId: string): BaselinePytestP
       '--pids-limit=64', `--entrypoint=${python}`, derivedImageId, '-I', '-B', '-S', '-']),
     stdin: wrapper, timeoutMs: 120_000, logLimit,
   });
+}
+
+/** The baseline plan with only the pytest invocation changed: the profile's coverage-free addopts override (recorded in the
+ * profile), an explicit rootdir, and the upstream testpaths instead of the whole tree. */
+export function buildProfilePytestPlan(derivedImageId: string, profile: InvestigationTargetProfile): BaselinePytestPlan {
+  const baseline = buildBaselinePytestPlan(derivedImageId);
+  const line = "    code = int(pytest.main(['-q', '-p', 'no:cacheprovider', '--capture=sys',\n                            '--basetemp', os.path.join(temp, 'pytest'), work], plugins=[counts]))";
+  const args = `    code = int(pytest.main(['-q', '-p', 'no:cacheprovider', '--capture=sys', '-o',
+                            ${JSON.stringify('addopts=' + profile.pytest.addopts)}, '--rootdir', ${JSON.stringify(work)},
+                            '--basetemp', os.path.join(temp, 'pytest'), ${profile.pytest.paths.map(path => `os.path.join(work, ${JSON.stringify(path)})`).join(', ')}], plugins=[counts]))`;
+  if (baseline.stdin.split(line).length !== 2) throw new Error('Expected exactly one pytest invocation line.');
+  return Object.freeze({ ...baseline, stdin: baseline.stdin.replace(line, args) });
 }
 
 export interface BaselinePytestEvidence {

@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { absoluteLocalPath, fdPath, READ_LOCAL, withDirectory } from './files.js';
 import { baselinePins, upstreamBaselineSha, type BaselineSha } from '../contracts/baseline-pins.js';
+import { profileTreeLabel, type InvestigationTargetProfile } from '../targets/investigation-profiles.js';
 
 export const APPROVED_BASELINE_TREE = baselinePins[upstreamBaselineSha].tree;
 const MiB = 1024 * 1024;
@@ -62,8 +63,8 @@ export function verifyApprovedSnapshot(workspace: string, sha: BaselineSha = ups
 
 /** The expected digest must be trusted, never taken from the snapshot. The operator must
  * keep the staging tree private and immutable through verification and any later use of that tree. */
-export function verifySnapshotTree(workspace: string, expectedTree: string): void {
-  walkSnapshot(workspace, expectedTree);
+export function verifySnapshotTree(workspace: string, expectedTree: string, sourceRelative = '.nemesis/baseline/source'): void {
+  walkSnapshot(workspace, expectedTree, undefined, sourceRelative);
 }
 
 /** Capture against the pinned SHA-256 digest, then label with the upstream Git OID. */
@@ -73,20 +74,27 @@ export function captureApprovedSnapshot(workspace: string, sha: BaselineSha = up
   return Object.freeze({ ...snapshot, treeDigest: pin.tree });
 }
 
+export function captureProfileSnapshot(workspace: string, profile: InvestigationTargetProfile): CapturedSnapshot {
+  const snapshot = captureSnapshotTree(workspace, profile.treeSha256, profile.sourceRelative);
+  return Object.freeze({ ...snapshot, treeDigest: profileTreeLabel(profile) });
+}
+
 /** Keep the staging tree private and immutable during capture. Use only a trusted expected
  * digest. After capture, consumers can package the returned bytes without using the host tree. */
-export function captureSnapshotTree(workspace: string, expectedTree: string): CapturedSnapshot {
+export function captureSnapshotTree(workspace: string, expectedTree: string, sourceRelative = '.nemesis/baseline/source'): CapturedSnapshot {
   const files: CapturedSnapshotFile[] = [];
-  const treeDigest = walkSnapshot(workspace, expectedTree, files);
+  const treeDigest = walkSnapshot(workspace, expectedTree, files, sourceRelative);
   const ordered = files.map(file => ({ file, key: Buffer.from(file.path) }));
   ordered.sort((a, b) => Buffer.compare(a.key, b.key));
   return Object.freeze({ treeDigest, files: Object.freeze(ordered.map(entry => entry.file)) });
 }
 
-function walkSnapshot(workspace: string, expectedTree: string, capture?: CapturedSnapshotFile[]): string {
+function walkSnapshot(workspace: string, expectedTree: string, capture?: CapturedSnapshotFile[],
+  sourceRelative = '.nemesis/baseline/source'): string {
+  if (!/^\.nemesis\/(?:baseline\/source|targets\/[a-z0-9][a-z0-9-]{0,62}\/source)$/.test(sourceRelative)) reject('invalid source location');
   if (process.platform !== 'linux' || !absoluteLocalPath(workspace) ||
       !/^[0-9a-f]{64}(?![\s\S])/.test(expectedTree)) reject('invalid verification inputs');
-  const source = `${workspace}/.nemesis/baseline/source`;
+  const source = `${workspace}/${sourceRelative}`;
   const chunk = Buffer.alloc(64 * 1024);
   let entriesLeft = maxEntries;
   let bytesLeft = maxTotalBytes;

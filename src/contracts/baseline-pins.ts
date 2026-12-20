@@ -1,3 +1,5 @@
+import { isProfileTreeLabel } from '../targets/investigation-profiles.js';
+
 export const upstreamBaselineSha = 'bd42b38f3627e6bca7274fb4d9af2e105f75da7c';
 export const scannerBaselineSha = 'a4f4d815ea3cc7715e73e15a26852c22a179794e';
 
@@ -33,5 +35,6 @@ export function isBaselineTree(value: unknown): boolean {
 /** Docker ownership metadata also covers private M2 candidate manifests.
  * Mission proof validation still requires the exact pinned baseline tree. */
 export function isStagedSourceTree(value: unknown): boolean {
-  return isBaselineTree(value) || (typeof value === 'string' && /^m2:[a-f0-9]{64}(?![\s\S])/.test(value));
+  return isBaselineTree(value) || (typeof value === 'string' && /^m2:[a-f0-9]{64}(?![\s\S])/.test(value)) ||
+    isProfileTreeLabel(value);
 }
