@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Enabled with: git config core.hooksPath .githooks
+# A failed verification blocks the push. scripts/verify.sh propagates each check's own exit status.
+exec bash "$(git rev-parse --show-toplevel)/scripts/verify.sh"

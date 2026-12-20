@@ -80,3 +80,22 @@ arima report edition verify --ledger "$LEDGER" --mission-id "$MISSION" --dir "$E
 Palette: background `#F5F6F8`, surface `#FFFFFF`, border `#DDE1E6`, text `#181B20`, accent `#A71930`, success `#16784C`,
 warning `#A66B14`, muted `#626B78`. The sigil above is generated from `investigatorSigil()`, and a test keeps the committed SVG
 identical to the code.
+
+## Development verification
+
+Enable the pre-push gate once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+`scripts/verify.sh` then runs before every push. It checks, in order:
+1. its own self-test;
+2. that tracked files have no uncommitted changes;
+3. strict type checking;
+4. a fresh build;
+5. the full test suite;
+6. whitespace in the commits being pushed;
+7. secret scanning (gitleaks) of the commits being pushed.
+
+Each check's own exit status decides. Output is shown only after the status is captured, so filtering output cannot hide a failure. Any failed check blocks the push. `bash scripts/verify.sh --self-test` proves the runner cannot be masked.
