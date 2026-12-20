@@ -1,5 +1,5 @@
 <div align="center">
-<img src="assets/brand/investigator-sigil.svg" width="96" alt="ARIMA Investigator Sigil">
+<img src="assets/brand/arima-banner.png" width="100%" alt="ARIMA — The White Reaper. You sleep. I investigate. Tokyo Ghoul inspired manga banner.">
 
 # A R I M A
 
