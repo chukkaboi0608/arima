@@ -3,6 +3,12 @@ import { isProfileTreeLabel } from '../targets/investigation-profiles.js';
 export const upstreamBaselineSha = 'bd42b38f3627e6bca7274fb4d9af2e105f75da7c';
 export const scannerBaselineSha = 'a4f4d815ea3cc7715e73e15a26852c22a179794e';
 
+/** ARIMA frozen-tree manifest digests (src/m2/candidate.ts manifest) of pinned revisions, computed from the pinned commit's
+ * full tree. Reports use them only to disclose that a repair candidate restores a pinned tree exactly. */
+export const baselineManifests: Readonly<Record<string, string>> = Object.freeze({
+  'a4f4d815ea3cc7715e73e15a26852c22a179794e': 'f268a7cd476d331a26114dec716cce5d4bda95e33bbfe5ab1f7c90d33c2ad5d2',
+});
+
 // Each revision has independent pins for the commit, full tree and staged archive.
 export const baselinePins = {
   [upstreamBaselineSha]: {

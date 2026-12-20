@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
 import { MISSION_STATES } from '../ledger/store.js';
+import { baselineManifests } from '../contracts/baseline-pins.js';
+import { remoteGateRecordConsistent } from '../m3/repair-remote-gate.js';
 import { DISCOVERY_OUTCOMES, type DiscoveryOutcome } from '../m3/adjudication.js';
 import { count, digest, exact, hex, identifier, matches, sha } from '../m2/contracts.js';
 
@@ -733,10 +735,73 @@ export function readMorningVerdict(
       });
     }
 
-    const accepted = mappedStatus === 'accepted' ? 1 : 0;
-    const rejected = mappedStatus === 'rejected' ? 1 : 0;
-    const blocked = mappedStatus === 'blocked' ? 1 : 0;
-    const verifiedFindings = accepted;
+    const behavioralEvents = events.filter(ev => ev.kind === 'm3.repair-verdict');
+    const hasBehavioral = behavioralEvents.length > 0;
+    let accepted = mappedStatus === 'accepted' ? 1 : 0;
+    let rejected = mappedStatus === 'rejected' ? 1 : 0;
+    let blocked = mappedStatus === 'blocked' ? 1 : 0;
+    let verifiedFindings = accepted;
+    const behavioralLatest = new Map<string, { ev: Record<string, SQLOutputValue>; p: Record<string, unknown> }>();
+    for (const ev of behavioralEvents) {
+      const p = object(ev.payload);
+      if (typeof p.findingId !== 'string' || !count(p.attempt, 2) || !['blocked', 'rejected'].includes(String(p.decision)) || !matches(p.reason, eventName)) return invalid();
+      const prior = behavioralLatest.get(p.findingId);
+      if (!prior || Number(ev.seq) > Number(prior.ev.seq)) behavioralLatest.set(p.findingId, { ev, p });
+    }
+    const behavioralOutcomes = [...behavioralLatest.values()].map(({ ev, p }) => {
+      const gateEvent = events.filter(g => g.kind === 'm3.repair-remote-gate' && Number(g.seq) > Number(ev.seq))
+        .map(g => ({ ev: g, p: object(g.payload) })).filter(g => g.p.findingId === p.findingId && g.p.attempt === p.attempt).at(-1);
+      const gp = gateEvent?.p;
+      const status = gp?.decision === 'verified' ? 'accepted' : gp?.decision === 'rejected' ? 'rejected' :
+        p.reason === 'remote-gate-not-run' ? 'blocked' : mapVerdictStatus(String(p.decision));
+      return { ev, p, gateEvent, status };
+    });
+    const seededTree = (() => { const seededEvents = events.filter(e => e.kind === 'benchmark.seeded');
+      return seededEvents.length === 1 ? object(seededEvents[0]!.payload).seededTree : undefined; })();
+    for (const gateRecord of events.filter(e => e.kind === 'm3.repair-remote-gate')) {
+      // A gate record must gate a local pass recorded before it and re-verify against it; otherwise the ledger is invalid.
+      const g = object(gateRecord.payload);
+      const gated = behavioralEvents.filter(v => Number(v.seq) < Number(gateRecord.seq)).map(v => object(v.payload))
+        .filter(v => v.findingId === g.findingId && v.attempt === g.attempt).at(-1);
+      if (!gated || !remoteGateRecordConsistent(g, gated, seededTree)) return invalid();
+    }
+    if (hasBehavioral) {
+      for (const item of behavioralOutcomes) {
+        if (item.status === 'accepted') { accepted++; verifiedFindings++; }
+        else if (item.status === 'rejected') rejected++;
+        else blocked++;
+        const p = item.p;
+        const c = p.checks && typeof p.checks === 'object' ? p.checks as Record<string, unknown> : {};
+        const pair = (x: unknown) => x && typeof x === 'object' ? x as Record<string, unknown> : {};
+        const reg = pair(c.regression), challenge = pair(c.challenge);
+        const gate = item.gateEvent?.p;
+        const reason = typeof gate?.reason === 'string' ? gate.reason : String(p.reason);
+        const gateEvidence = item.gateEvent ? object(item.gateEvent.ev.payload) : null;
+        const evIds = [`event:${Number(item.ev.seq)}`];
+        if (item.gateEvent) evIds.push(`event:${Number(item.gateEvent.ev.seq)}`);
+        caseFiles.push({ id: `behavioural-repair-${String(p.findingId)}`, title: `Behavioural repair of ${String(p.findingId)}`,
+          category: 'current', verdict: item.status as ReportVerdictStatus, reason,
+          headSha: typeof gate?.candidateSha === 'string' ? gate.candidateSha : null, baselineSha: pins.baselineSha,
+          seeded: events.some(e => e.kind === 'benchmark.seeded'), evidenceChain: [
+            { stage: 'Local Judge', status: String(p.decision), detail: `${String(p.reason)}; baseline reproduced ${c.baselineReproduced === true ? 'yes' : 'no'}, candidate fixed ${c.candidateFixed === true ? 'yes' : 'no'}, scope ${c.scope === true ? 'yes' : 'no'}, integrity ${c.integrity === true ? 'yes' : 'no'}, pytest ${c.pytest === true ? 'yes' : 'no'}, regression ${String(reg.held ?? 0)}/${String(reg.total ?? 0)}, challenge ${String(challenge.held ?? 0)}/${String(challenge.total ?? 0)}` },
+            { stage: 'Repair author', status: typeof p.author === 'string' ? p.author : 'none', detail: `${String(p.author ?? 'none')}${p.author === 'tirion-runtime-blue' ? '; runtime Tirion Blue; Judge verified independently' : ''}` },
+            { stage: 'Exact-candidate remote gate', status: gate ? String(gate.decision) : 'not run', detail: gate ? `draft PR #${String(gate.pullRequest)} on ${String(gate.repository)}, candidate ${String(gate.candidateSha)}, Sonar analysis ${String(gate.sonarAnalysisId)}, gate ${String(gateEvidence?.evidence && typeof gateEvidence.evidence === 'object' ? (gateEvidence.evidence as Record<string, unknown>).sonar && ((gateEvidence.evidence as Record<string, unknown>).sonar as Record<string, unknown>).gateStatus : 'unknown')}` : 'Not run' },
+          ], evidenceIds: evIds, pendingDependencies: gate ? [] : ['Exact candidate SHA Sonar quality gate and draft PR'], safeLinks: [],
+          nextAction: item.status === 'accepted' ? 'Review the draft pull request; a human decides; never auto-merge.' : !gate ? 'Run the exact-candidate remote gate (separate authorization).' : 'Review the failed gate evidence.' });
+      }
+      const latestSeqs = new Set([...behavioralLatest.values()].map(value => Number(value.ev.seq)));
+      for (const ev of behavioralEvents) {
+        if (latestSeqs.has(Number(ev.seq))) continue;
+        const prior = object(ev.payload);
+        historicalAttempts++;
+        caseFiles.push({ id: `history-event-${Number(ev.seq)}`, title: `Historical behavioural repair attempt at event ${Number(ev.seq)}`,
+          category: 'historical', verdict: mapVerdictStatus(String(prior.decision)), reason: String(prior.reason), headSha: null,
+          baselineSha: pins.baselineSha, seeded: events.some(e => e.kind === 'benchmark.seeded'),
+          evidenceChain: [{ stage: 'Historical record', status: String(prior.decision), detail: `Event ${Number(ev.seq)} (m3.repair-verdict)` }],
+          evidenceIds: [`event:${Number(ev.seq)}`], pendingDependencies: [], safeLinks: [],
+          nextAction: 'Retained for audit history only; excluded from current candidate counts.' });
+      }
+    }
 
     const queueItems: Omit<HumanReviewItem, 'rank'>[] = [];
     if (opsUnresolved > 0) {
@@ -789,7 +854,7 @@ export function readMorningVerdict(
         nextAction: primaryAction,
         safeLink: null,
       });
-    } else {
+    } else if (!hasBehavioral) {
       queueItems.push({
         priority: 3,
         category: 'blocked-investigation',
@@ -801,6 +866,17 @@ export function readMorningVerdict(
         safeLink: null,
       });
     }
+    if (hasBehavioral) for (const item of behavioralOutcomes) {
+      const gate = item.gateEvent?.p;
+      queueItems.push(item.status === 'accepted' ? { priority: 2, category: 'verified-draft', id: `behavioral-review-${String(item.p.findingId)}`,
+        title: `Review verified draft PR #${String(gate?.pullRequest)}`,
+        reason: 'All local Judge checks and the exact-candidate Sonar gate passed. Draft only; human merges.',
+        evidenceIds: [`event:${Number(item.ev.seq)}`, `event:${Number(item.gateEvent!.ev.seq)}`],
+        nextAction: 'Review the draft pull request; a human decides; never auto-merge.', safeLink: null }
+        : { priority: 3, category: 'blocked-investigation', id: `behavioral-investigate-${String(item.p.findingId)}`,
+          title: 'Behavioural repair requires investigation', reason: item.gateEvent ? String(gate?.reason) : 'remote-gate-not-run',
+          evidenceIds: [`event:${Number(item.ev.seq)}`], nextAction: item.gateEvent ? 'Review the failed gate evidence.' : 'Run the exact-candidate remote gate (separate authorization).', safeLink: null });
+    }
     queueItems.sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const humanReviewQueue: HumanReviewItem[] = queueItems.map((item, idx) => ({ rank: idx + 1, ...item }));
 
@@ -810,11 +886,24 @@ export function readMorningVerdict(
     else unexploredScope.push('Baseline Docker test execution');
     if (scout) exploredScope.push(`Scoped Sonar MCP admission (event ${scout.event})`);
     else unexploredScope.push('Scoped Sonar MCP issue admission');
-    if (candidate) exploredScope.push(`Candidate sealing (${candidate.sha})`);
-    else unexploredScope.push('Candidate repair and sealing');
-    if (local) exploredScope.push(`Candidate local checks and challenge (${local.challenge})`);
-    else unexploredScope.push('Candidate static check, Docker regression, and independent challenge');
-    if (verdict?.decision === 'verified') exploredScope.push('Exact candidate SHA Sonar quality gate');
+    if (hasBehavioral) {
+      // Behavioural Judge evidence is projected below; suppress the unrelated M2 repair placeholders.
+    } else {
+      if (candidate) exploredScope.push(`Candidate sealing (${candidate.sha})`);
+      else unexploredScope.push('Candidate repair and sealing');
+      if (local) exploredScope.push(`Candidate local checks and challenge (${local.challenge})`);
+      else unexploredScope.push('Candidate static check, Docker regression, and independent challenge');
+    }
+    if (hasBehavioral) {
+      const latestRepair = behavioralOutcomes.at(-1)!;
+      const checks = latestRepair.p.checks && typeof latestRepair.p.checks === 'object' ? latestRepair.p.checks as Record<string, unknown> : {};
+      const reg = checks.regression && typeof checks.regression === 'object' ? checks.regression as Record<string, unknown> : {};
+      const chal = checks.challenge && typeof checks.challenge === 'object' ? checks.challenge as Record<string, unknown> : {};
+      exploredScope.push(`Behavioural repair: local Judge (regression ${String(reg.held ?? 0)}/${String(reg.total ?? 0)}, challenge ${String(chal.held ?? 0)}/${String(chal.total ?? 0)})`);
+      const gate = latestRepair.gateEvent?.p;
+      if (gate) exploredScope.push(`Exact candidate SHA Sonar quality gate and draft PR #${String(gate.pullRequest)}`);
+      else unexploredScope.push('Exact candidate SHA Sonar quality gate and draft PR');
+    } else if (verdict?.decision === 'verified') exploredScope.push('Exact candidate SHA Sonar quality gate');
     else unexploredScope.push('Exact candidate SHA Sonar quality gate and draft PR');
 
     const limitations = [
@@ -824,6 +913,14 @@ export function readMorningVerdict(
       'Continuous activity is never inferred between recorded ledger events.',
       'Hashes detect accidental inconsistency only, not host-administrator tampering.',
     ];
+    if (hasBehavioral && events.some(e => e.kind === 'benchmark.seeded')) {
+      const seededEvent = events.find(e => e.kind === 'benchmark.seeded')!;
+      const seeded = object(seededEvent.payload);
+      limitations.push(`Planted behavioural defect (seeded benchmark ${String(seeded.benchmark)}): not an upstream discovery.`);
+    }
+    if (hasBehavioral && behavioralOutcomes.some(x => x.p.candidateTree === baselineManifests[pins.baselineSha])) {
+      limitations.push('The repair candidate is byte-identical to the pinned pre-seed baseline (the exact reversal of the planted defect); the model may recall upstream source, so this is not evidence of novel repair ability.');
+    }
     if (baseline && baseline.skipped > 0) {
       limitations.push(`Baseline suite skipped ${baseline.skipped} tests; skip reasons require separate audit.`);
     }
@@ -972,6 +1069,9 @@ export function renderMorningVerdict(
     timing, counts, caseFiles, degradedPeriods, humanReviewQueue, scopeAndLimits, recovery,
   } = snapshot;
   const diag = snapshot.providerDiagnostic;
+  const hasBehavioral = caseFiles.some(item => item.id.startsWith('behavioural-repair-'));
+  const behavioralSummary = caseFiles.filter(item => item.id.startsWith('behavioural-repair-')).map(item =>
+    `${item.verdict}${item.reason === 'exact-candidate-gate-passed' ? ' (exact-candidate gate passed)' : item.verdict === 'blocked' ? ` (${item.reason})` : ''}`).join(', ');
   const repoLabel = redactReportText(options?.repository ?? 'not-recorded-in-ledger', 160);
   const topAction = humanReviewQueue[0]?.nextAction ?? recovery.instructions;
   const durationLabel = formatDuration(timing.wallElapsedMs);
@@ -1019,7 +1119,7 @@ export function renderMorningVerdict(
     `Timing (UTC): start=${timing.startUtc ?? 'unknown'}, end=${timing.endUtc ?? 'unknown'}, wall elapsed=${durationLabel} (active time not separately measured; planned max 7h).`,
     unattendedLine,
     finishLine,
-    verdict ? `Latest verdict: ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : 'Verdict pending.',
+    verdict ? `Latest verdict: ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : (hasBehavioral ? `Behavioural repair verdict: ${behavioralSummary}.` : 'Verdict pending.'),
     ...(candidate?.sealed && candidate.generator === 'tirion' ? ['Tirion generated the candidate and the broker sealed it locally.'] : []),
     baseline ? `Baseline Docker: ${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped. Proof ${baseline.evidenceSha256}.` :
       'Baseline Docker evidence unavailable.',

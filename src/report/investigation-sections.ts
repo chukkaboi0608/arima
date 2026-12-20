@@ -1,3 +1,4 @@
+import { remoteGateRecordConsistent } from '../m3/repair-remote-gate.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { parseReviewedContracts } from '../investigation/reviewed-contracts.js';
@@ -31,6 +32,7 @@ export interface RepairVerdictView {
   readonly author: string | null; readonly authorKind: 'deterministic-fixture' | 'recorded-author' | 'runtime-model' | 'none';
   readonly candidateTree: string | null; readonly changedPaths: readonly string[]; readonly checks: RepairChecksView | null;
   readonly planDigest: string | null; readonly evidenceProblem: string | null;
+  readonly remoteGate?: { readonly seq: number; readonly decision: string; readonly reason: string; readonly candidateSha: string; readonly pullRequest: number; readonly repository: string; readonly sonarAnalysisId: string; readonly gateStatus: string };
 }
 export interface RuntimeBlueView { readonly findingId: string; readonly attempt: number; readonly intentSeq: number; readonly operationId: string;
   readonly promptSha256: string; readonly maxRequests: number; readonly author: string; readonly frozen: null | { readonly seq: number;
@@ -104,7 +106,7 @@ const RECOVERY_KINDS = new Set(['mission.task-recovery', 'mission.task-reconcile
   'investigation-mission.container-reconciled',
   'mission.intervention', 'mission.held-resource-unreleased', 'mission.stage-deferred']);
 const PROJECTED_KINDS = new Set(['benchmark.seeded', 'm3.property-adjudicated', 'mission.discovery-adjudicated', 'm3.exploration-planned',
-  'm3.repair-planned', 'm3.repair-verdict', 'm3.repair-deferred', 'contract.experiment-planned', 'contract.experiment-result',
+  'm3.repair-planned', 'm3.repair-verdict', 'm3.repair-remote-gate', 'm3.repair-deferred', 'contract.experiment-planned', 'contract.experiment-result',
   'contract.experiment-exhausted', 'discovery.batch-settled', 'discovery.proposal', 'mission.discovery-image',
   'mission.property-approval', 'investigation-mission.configured', 'investigation-mission.contracts', 'investigation-mission.image',
   'investigation-mission.container-dispatched', 'investigation-mission.container', 'investigation-mission.container-reconciled',
@@ -184,6 +186,7 @@ class Projection {
   private readonly plannerDigests = new Set<string>();
   private readonly dossiers: FindingDossier[] = [];
   private readonly verdicts: RepairVerdictView[] = [];
+  private readonly remoteGates: { seq: number; findingId: string; attempt: number; decision: string; reason: string; candidateSha: string; pullRequest: number; repository: string; sonarAnalysisId: string; gateStatus: string }[] = [];
   private readonly plans: RepairPlanView[] = [];
   private readonly runtimeIntents: RuntimeBlueView[] = [];
   private readonly frozenByKey = new Map<string, RuntimeBlueView['frozen']>();
@@ -215,6 +218,7 @@ class Projection {
     if (p.seededDefect !== true || p.upstream !== false || !isString(p.benchmark) || !isString(p.seedSha256)) return false;
     this.benchmarks.add(p.benchmark);
     this.seeds.add(p.seedSha256);
+    this.seededTrees.push(p.seededTree);
     if (p.seededDefect === true && p.upstream === false) this.missionSeedClass = 'planted-behavioural-defect';
     return true;
   }
@@ -289,11 +293,28 @@ class Projection {
   private onRepairVerdict(row: Row, p: Obj): boolean {
     if (!isString(p.findingId) || !isCount(p.attempt) || !isString(p.decision) || !isString(p.reason) ||
         !Array.isArray(p.changedPaths) || !p.changedPaths.every(isString)) return false;
+    this.rawVerdicts.push(p);
     const author = text(p.author);
     this.verdicts.push({ seq: row.seq, findingId: redactReportText(p.findingId, 512), attempt: p.attempt, decision: p.decision,
       reason: redactReportText(p.reason, 512), author, authorKind: authorKind(author), candidateTree: text(p.candidateTree),
       changedPaths: p.changedPaths.map(path => redactReportText(path, 512)), checks: checksOf(p.checks),
       planDigest: text(p.planDigest), evidenceProblem: text(p.evidenceProblem) });
+    return true;
+  }
+  private readonly rawVerdicts: Obj[] = [];
+  private readonly seededTrees: unknown[] = [];
+  private onRepairRemoteGate(row: Row, p: Obj): boolean {
+    // Never trust the event alone: it must re-verify against the local pass it gates and the mission's seeded tree.
+    const gated = this.rawVerdicts.filter(v => v.findingId === p.findingId && v.attempt === p.attempt).at(-1);
+    if (this.seededTrees.length !== 1 || !remoteGateRecordConsistent(p, gated, this.seededTrees[0])) return false;
+    const evidence = isObject(p.evidence) ? p.evidence : null;
+    const sonar = evidence && isObject(evidence.sonar) ? evidence.sonar : null;
+    if (!isString(p.findingId) || !isCount(p.attempt) || !['verified', 'rejected'].includes(String(p.decision)) ||
+        !isString(p.reason) || !isString(p.candidateSha) || !isCount(p.pullRequest) || !isString(p.repository) ||
+        !isString(p.sonarAnalysisId) || !sonar || !isString(sonar.gateStatus)) return false;
+    this.remoteGates.push({ seq: row.seq, findingId: p.findingId, attempt: p.attempt, decision: p.decision as string,
+      reason: redactReportText(p.reason, 512), candidateSha: redactReportText(p.candidateSha, 512), pullRequest: p.pullRequest,
+      repository: redactReportText(p.repository, 512), sonarAnalysisId: redactReportText(p.sonarAnalysisId, 512), gateStatus: redactReportText(sonar.gateStatus, 512) });
     return true;
   }
   private onContractEvent(kind: string, p: Obj): boolean {
@@ -342,6 +363,7 @@ class Projection {
       case 'm3.exploration-planned': return this.onPlanned(p);
       case 'm3.repair-planned': return this.onRepairPlanned(p);
       case 'm3.repair-verdict': return this.onRepairVerdict(row, p);
+      case 'm3.repair-remote-gate': return this.onRepairRemoteGate(row, p);
       case 'm3.repair-blue-intent': return this.onRuntimeIntent(row, p);
       case 'm3.repair-candidate-frozen': return this.onRuntimeFrozen(row, p);
       case 'repair-mission.configured':
@@ -459,7 +481,11 @@ class Projection {
         distinctDefects: seeded ? { value: this.seeds.size, basis: SEEDED_BASIS } : { value: null, basis: UNGROUPED_BASIS },
         recordedRuns: this.recordedRuns, dossiers: this.dossiers.slice(0, MAX_LISTED),
         dossiersOmitted: Math.max(0, this.dossiers.length - MAX_LISTED) },
-      repairs: { verdicts: this.verdicts, deferred: this.deferred,
+      repairs: { verdicts: this.verdicts.map(v => {
+          const gate = this.remoteGates.filter(g => g.findingId === v.findingId && g.attempt === v.attempt && g.seq > v.seq).at(-1);
+          return gate ? { ...v, remoteGate: { seq: gate.seq, decision: gate.decision, reason: gate.reason, candidateSha: gate.candidateSha,
+            pullRequest: gate.pullRequest, repository: gate.repository, sonarAnalysisId: gate.sonarAnalysisId, gateStatus: gate.gateStatus } } : v;
+        }), deferred: this.deferred,
         ...(this.runtimeIntents.length ? { runtimeBlue: this.runtimeIntents } : {}),
         ...(this.missionConfigured ? { mission: { benchmark: this.missionConfigured.benchmark, classification: this.missionSeedClass,
           limits: this.missionConfigured.limits,

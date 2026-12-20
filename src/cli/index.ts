@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
-  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima run-mission --config ABS --approval ABS --ledger ABS --mission-id ID --baseline-workspace ABS --report-dir ABS [--role-root ABS --omega ABS --tirion ABS --model-auth-root ABS --scratch ABS] [--red-rounds N] [--hypotheses ABS --black-red-root ABS] [--readiness ABS]\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS [--report-mode live|fixture]] [--provider-diagnostic ABS] | arima report edition [verify] ...\n       arima investigate --profile ID --workspace ABS --ledger ABS --mission-id ID --reviewed-contracts ABS --operator-root ABS --seed N --max-experiments N --max-containers N --report-dir ABS [--image SHA256]');
+  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima run-mission --config ABS --approval ABS --ledger ABS --mission-id ID --baseline-workspace ABS --report-dir ABS [--role-root ABS --omega ABS --tirion ABS --model-auth-root ABS --scratch ABS] [--red-rounds N] [--hypotheses ABS --black-red-root ABS] [--readiness ABS]\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS [--report-mode live|fixture]] [--provider-diagnostic ABS] | arima report edition [verify] ...\n       arima repair-gate --ledger ABS --mission-id ID --finding ID --attempt N --repository OWNER/NAME --pr N --workflow-run N --sonar-project KEY --candidate-repo ABS [--exclude PATH]...\n       arima investigate --profile ID --workspace ABS --ledger ABS --mission-id ID --reviewed-contracts ABS --operator-root ABS --seed N --max-experiments N --max-containers N --report-dir ABS [--image SHA256]');
 } else if (args.length === 1 && args[0] === '--version') {
   try {
     const manifest = new URL('../../../package.json', import.meta.url);
@@ -86,6 +86,16 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
   } finally {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
+  }
+} else if (args[0] === 'repair-gate') {
+  try {
+    const { runRepairGateCli } = await import('./repair-gate.js');
+    const result = await runRepairGateCli(args.slice(1));
+    console.log(JSON.stringify(result.payload));
+    process.exitCode = result.ok ? 0 : 1;
+  } catch {
+    console.error('Repair remote gate failed.');
+    process.exitCode = 1;
   }
 } else if (args[0] === 'report') {
   try {
