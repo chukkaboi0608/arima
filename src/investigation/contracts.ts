@@ -153,6 +153,23 @@ function assertionHolds(a: Assertion, records: readonly StepRecord[], example: C
   const record = records[a.step];
   return record?.kind === 'exception' && record.type.endsWith(a.typeSuffix);
 }
+export async function evaluateExample(proposal: ContractProposal, example: ContractExample, index: number, run: ContractRunner): Promise<ExampleOutcome & { readonly steps: readonly StepRecord[] }> {
+  let first: Awaited<ReturnType<ContractRunner>>; let second: Awaited<ReturnType<ContractRunner>>;
+  try { const plan = instantiate(proposal, example); first = await run(plan, 0); second = await run(plan, 1); }
+  catch { return { index, cited: example.cited, status: 'infra', detail: 'Runner infrastructure failure.', steps: [] }; }
+  if (first.status !== 'pass' || second.status !== 'pass') return { index, cited: example.cited, status: 'infra', detail: 'Runner did not pass.', steps: first.steps };
+  if (!equal(first.steps, second.steps)) return { index, cited: example.cited, status: 'nondeterministic', detail: 'Runs differed.', steps: first.steps };
+  if (proposal.assertions.some(a => a.kind !== 'raises' && recordIsMissing(first.steps[a.kind === 'same-value' ? a.steps[0] : a.step]!))) {
+    return { index, cited: example.cited, status: 'unsupported', detail: 'Proposed callable is unavailable.', steps: first.steps };
+  }
+  let failed = -1;
+  for (let i = 0; i < proposal.assertions.length; i++) {
+    if (!assertionHolds(proposal.assertions[i]!, first.steps, example)) { failed = i; break; }
+  }
+  return { index, cited: example.cited, status: failed < 0 ? 'held' : 'violated',
+    detail: failed < 0 ? 'All assertions held.' : `First failing assertion index: ${failed}.`, steps: first.steps };
+}
+
 export async function validateContract(proposal: ContractProposal, run: ContractRunner): Promise<ContractValidation> {
   const base = { contractId: proposal.id, contractSha256: contractDigest(proposal), authoritative: false as const };
   const expectedPairs: { inputs: unknown; expected: unknown }[] = [];
@@ -163,23 +180,9 @@ export async function validateContract(proposal: ContractProposal, run: Contract
   }
   const outcomes: ExampleOutcome[] = [];
   for (let index = 0; index < proposal.examples.length; index++) {
-    const example = proposal.examples[index]!;
-    let first: Awaited<ReturnType<ContractRunner>>; let second: Awaited<ReturnType<ContractRunner>>;
-    try { const plan = instantiate(proposal, example); first = await run(plan, 0); second = await run(plan, 1); }
-    catch { outcomes.push({ index, cited: example.cited, status: 'infra', detail: 'Runner infrastructure failure.' }); continue; }
-    if (first.status !== 'pass' || second.status !== 'pass') { outcomes.push({ index, cited: example.cited, status: 'infra', detail: 'Runner did not pass.' }); continue; }
-    if (!equal(first.steps, second.steps)) { outcomes.push({ index, cited: example.cited, status: 'nondeterministic', detail: 'Runs differed.' }); continue; }
-    if (proposal.assertions.some(a => a.kind !== 'raises' && recordIsMissing(first.steps[a.kind === 'same-value' ? a.steps[0] : a.step]!))) {
-      outcomes.push({ index, cited: example.cited, status: 'unsupported', detail: 'Proposed callable is unavailable.' }); continue;
-    }
-    let failed = -1;
-    for (let i = 0; i < proposal.assertions.length; i++) {
-      const a = proposal.assertions[i]!;
-      const holds = assertionHolds(a, first.steps, example);
-      if (!holds) { failed = i; break; }
-    }
-    outcomes.push({ index, cited: example.cited, status: failed < 0 ? 'held' : 'violated',
-      detail: failed < 0 ? 'All assertions held.' : `First failing assertion index: ${failed}.` });
+    const result = await evaluateExample(proposal, proposal.examples[index]!, index, run);
+    const { steps: _steps, ...outcome } = result;
+    outcomes.push(outcome);
   }
   let classification: ContractClass = 'supported'; let reasons: string[] = [];
   if (outcomes.some(o => o.status === 'infra')) { classification = 'ambiguous-behaviour'; reasons = ['infrastructure']; }
