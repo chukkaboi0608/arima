@@ -115,7 +115,10 @@ export function preflightDiscoveryTirion(inst: DiscoveryTirionInstallation, expe
   }
   return { mcpServers: 0, strict: true, retries: 0, auth: expectedAuthSource };
 }
-export function productionDiscoveryInvoker(inst: DiscoveryTirionInstallation): DiscoveryInvoker {
+/** `retainRaw` receives the complete raw receipt (it contains the model's final text) for private operator evidence;
+ * it is never written to the ledger. */
+export function productionDiscoveryInvoker(inst: DiscoveryTirionInstallation,
+  retainRaw?: (raw: string) => void): DiscoveryInvoker {
   valid(inst);
   return (prompt, maxRequests, signal) => new Promise((resolve, reject) => {
     const workdir = mkdtempSync(join(inst.scratch, 'discovery-'));
@@ -148,6 +151,7 @@ export function productionDiscoveryInvoker(inst: DiscoveryTirionInstallation): D
     });
     child.stdin.on('error', () => undefined);
     child.on('error', error => finish(undefined, error));
+    child.on('close', () => { if (!overCap) retainRaw?.(stdout); });
     child.on('close', () => finish(overCap ? { outcome: 'invalid-receipt', text: '', sessionId: null, usage: null,
       toolCalls: null, failureKind: null, problems: [], evidenceSha256: createHash('sha256').update(stdout).digest('hex') } :
       parseDiscoveryReceipt(stdout, inst, maxRequests)));

@@ -70,3 +70,36 @@ test('retry settings are read from the provider\'s own section only', () => {
   // The dev-role layout: a service line before the retry keys.
   assert.throws(() => preflightDiscoveryTirion(inst, 'oauth', fake, () => own.replace('[mcp', '') + '\n[mcp_servers.x]\n'), /MCP settings/u);
 });
+
+test('the invoker spawns tool-free in an empty private directory, feeds the prompt on stdin and removes the directory', async () => {
+  const { mkdtempSync, chmodSync, writeFileSync, readdirSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { productionDiscoveryInvoker } = await import('../src/local/production-discovery-tirion.js');
+  const root = mkdtempSync(join(tmpdir(), 'arima-discovery-invoker-'));
+  chmodSync(root, 0o700);
+  try {
+    const scratch = join(root, 'scratch');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(scratch, { mode: 0o700 });
+    const observed = join(root, 'observed.txt');
+    const receipt = { ...goodReceipt(), final_text: '[{"echo":true}]' };
+    // A stand-in binary: records its argv, cwd listing and stdin, then prints a receipt.
+    const fakeTirion = join(root, 'tirion');
+    writeFileSync(fakeTirion, `#!/bin/sh\nprintf '%s\\n' "$@" > ${observed}\nprintf 'cwd=%s\\n' "$(ls -A | tr '\\n' ' ')" >> ${observed}\n` +
+      `printf 'stdin=%s\\n' "$(cat)" >> ${observed}\nprintf '%s' '${JSON.stringify(receipt)}'\n`, { mode: 0o700 });
+    let raw = '';
+    const invoke = productionDiscoveryInvoker({ ...inst, tirion: fakeTirion, home: root, scratch }, text => { raw = text; });
+    const result = await invoke('PROMPT-BODY', 2, new AbortController().signal);
+    assert.equal(result.outcome, 'completed');
+    assert.equal(result.text, '[{"echo":true}]');
+    assert.deepEqual(result.problems, []);
+    assert.equal(JSON.parse(raw).final_text, '[{"echo":true}]');
+    const lines = readFileSync(observed, 'utf8').split('\n');
+    assert.ok(lines.includes('--deny-tool') && lines[lines.indexOf('--deny-tool') + 1] === '*');
+    assert.equal(lines[lines.indexOf('--max-model-requests') + 1], '2');
+    assert.ok(lines.includes('cwd=sessions '), 'the working directory holds only the session store');
+    assert.ok(lines.includes('stdin=PROMPT-BODY'));
+    assert.deepEqual(readdirSync(scratch), [], 'the per-call directory is removed');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
