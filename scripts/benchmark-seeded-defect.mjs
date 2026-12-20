@@ -20,6 +20,9 @@
 // Property authority comes ONLY from the operator's benchmark-specific approval record. The mission approval is never used.
 // Usage: npm run build && node scripts/benchmark-seeded-defect.mjs --workspace <repo> --scratch <dir>
 //          --approval <abs path to benchmark property approval> [--max-instances N] [--out report.json]
+//          [--retain <absolute NEW private dir>]
+// --retain keeps the complete benchmark ledger (SQLite) and the report in a new private directory. The directory must not
+// exist, files are created exclusively, so earlier evidence is never overwritten. Without it, the scratch ledger is deleted.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -54,6 +57,12 @@ for (let i = 0; i < argv.length; i += 2) {
 const workspace = resolve(a.get('workspace') ?? '.');
 const approvalPath = resolve(a.get('approval') ?? '');
 const maxInstances = Number(a.get('max-instances') ?? '0');
+const retain = a.has('retain') ? resolve(a.get('retain')) : null;
+if (retain !== null) {
+  if (!a.get('retain').startsWith('/')) throw new Error('--retain must be absolute');
+  mkdirSync(dirname(retain), { recursive: true, mode: 0o700 });
+  mkdirSync(retain, { mode: 0o700 }); // throws if it exists: never write into earlier evidence
+}
 const ms = () => Number(process.hrtime.bigint() / 1_000_000n);
 const containers = () => execFileSync('docker', ['ps', '-aq'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean).length;
 const images = () => execFileSync('docker', ['images', '-q', '--filter', 'reference=arima-baseline'], { encoding: 'utf8' })
@@ -148,6 +157,13 @@ try {
     byClass[key] = (byClass[key] ?? 0) + 1;
   }
   report.exploration = { instances: executed.length, ms: ms() - exploreStart, authoritative: byClass, summary: source.summary() };
+  // Counting discipline: one planted seed is ONE distinct seeded defect, however many property instances violate.
+  // containerExecutions is DERIVED (two isolated runs per adjudicated instance), not counted from Docker, and excludes the
+  // Judge's repair containers; the ledger's recorded run pairs are the independent cross-check.
+  report.counts = { distinctSeededDefects: 1, violationInstances: findings.length,
+    distinctBehaviourKeys: new Set(findings.map(item => item.semanticKey)).size,
+    experimentsPlanned: executed.length, containerExecutions: executed.length * 2,
+    note: 'violation instances are property-instance observations of the single planted seed; they are not separate defects' };
   // 4. Repair the first verified finding with the production Judge on real candidate images.
   const target = findings.find(item => item.finding.classification === 'verified');
   if (target) {
@@ -191,5 +207,15 @@ report.containersLeaked = containers() - containersBefore;
 report.imagesLeaked = images() - imagesBefore;
 report.approvalFileUnchanged = fileSha(approvalPath) === approvalShaBefore && approvalShaBefore === approvalSha256;
 console.log(JSON.stringify(report, null, 2));
-if (a.has('out')) writeFileSync(a.get('out'), JSON.stringify(report, null, 2), { mode: 0o600 });
+if (a.has('out')) writeFileSync(a.get('out'), JSON.stringify(report, null, 2), { mode: 0o600, flag: 'wx' });
+if (retain !== null) {
+  // The store is closed, so the SQLite file is complete. Copy it and any WAL side files exclusively.
+  const { copyFileSync, constants, readdirSync } = await import('node:fs');
+  const ledgerFiles = readdirSync(dir).filter(name => name.startsWith('benchmark.sqlite'));
+  for (const name of ledgerFiles) copyFileSync(join(dir, name), join(retain, name), constants.COPYFILE_EXCL);
+  writeFileSync(join(retain, 'report.json'), JSON.stringify(report, null, 2), { mode: 0o600, flag: 'wx' });
+  writeFileSync(join(retain, 'retention.json'), JSON.stringify({ retainedUtc: new Date().toISOString(), missionId,
+    ledgerFiles: ledgerFiles.map(name => ({ name, sha256: fileSha(join(retain, name)) })),
+    note: 'complete private benchmark ledger; seeded benchmark, not upstream evidence' }, null, 2), { mode: 0o600, flag: 'wx' });
+}
 rmSync(dir, { recursive: true, force: true });
