@@ -29,7 +29,7 @@ const { approvedPropertyOracles } = await d('m3/property-approval.js');
 const { preflightDiscoveryTirion } = await d('local/production-discovery-tirion.js');
 const { runScheduledMissionWorkflow } = await d('adapters/omega.js');
 const { openMissionTaskJournal } = await d('adapters/omega-durable.js');
-const { devAccounting } = await import(join(root, 'scripts/tirion-dev.mjs'));
+const { devAccounting, runtimeSettlement } = await import(join(root, 'scripts/tirion-dev.mjs'));
 
 const BENCHMARK = 'sd-001', SEED_PATH = 'transitions/core.py';
 const SEED_FROM = '                event_data.result = True\n                break\n';
@@ -195,6 +195,18 @@ finally {
   clearTimeout(timer); process.removeListener('SIGINT',abort); process.removeListener('SIGTERM',abort);
   mission=store.getMission(missionId); const verdict=store.listEventsOfKinds(missionId,['m3.repair-verdict']).at(-1); const payload={terminalState:mission.state,verdict:verdict?JSON.parse(verdict.payload):null,usage:containerUsage(store,missionId),inference:store.listInferenceAttempts(missionId)};
   append(store,missionId,'repair-mission.stopped',payload);
+  if (!failure && terminal.includes(payload.terminalState)) {
+    // A held lane lock leaves the run outstanding (charged its whole reservation); a later resume settles it.
+    let lock; try { lock = openSync(LOCK, 'wx', 0o600); } catch { failure = new Error('development lane lock held: the runtime reservation stays outstanding'); }
+    if (lock !== undefined) try {
+      writeSync(lock, runId); fsyncSync(lock);
+      const records = existsSync(LEDGER) ? readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+      const frozen = store.listEventsOfKinds(missionId, ['m3.repair-candidate-frozen']).at(-1);
+      const settlement = runtimeSettlement(records, runId, { attempts: payload.inference, outcome: payload.verdict?.reason ?? null,
+        sessionId: frozen ? JSON.parse(frozen.payload).sessionId : null, utc: new Date().toISOString() });
+      if (settlement !== null) { const fd = openSync(LEDGER, 'a', 0o600); try { writeSync(fd, `${JSON.stringify(settlement)}\n`); fsyncSync(fd); } finally { closeSync(fd); } }
+    } finally { closeSync(lock); rmSync(LOCK); }
+  }
   if (!failure && payload.terminalState === 'COMPLETED' && seededImage) {
     // Owned-resource cleanup: the seeded image lifetime is resolved only by a verified removal.
     // The seeded image is removed through its owned lifetime (exact owned tag), which records the operation result.
@@ -202,10 +214,6 @@ finally {
     const final=await reconcileRepairMission(store,missionId,{ removeContainer:async()=>'absent', keepOperationIds:new Set() });
     const removed=ids.every(id=>final.operations.some(o=>o.id===id && o.result==='removed'));
     append(store,missionId,'repair-mission.seeded-image-removed',{ imageId:seededImage.imageId, removed, operations:final.operations });
-    const charged=payload.inference.reduce((n,a)=>n+(a.reportedRequests ?? a.reservedRequests),0);
-    const frozen=store.listEventsOfKinds(missionId,['m3.repair-candidate-frozen']).at(-1);
-    const fd=openSync(LEDGER,'a',0o600);
-    try { writeSync(fd,`${JSON.stringify({ event:'settled', id:runId, reportedRequests:charged, sessionId:frozen?JSON.parse(frozen.payload).sessionId:null, outcome:payload.verdict?.reason ?? null, problems:[], utc:new Date().toISOString() })}\n`); fsyncSync(fd); } finally { closeSync(fd); }
   }
   finalSummary={ missionId,terminalState:store.getMission(missionId).state,decision:payload.verdict?.decision??null,reason:payload.verdict?.reason??null,containers:payload.usage.containers,dockerMs:payload.usage.dockerMs,inferenceAttempts:payload.inference };
   try { await journal.close(); } catch {}

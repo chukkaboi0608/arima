@@ -99,43 +99,77 @@ function devLedger() {
   return readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-/** Exact accounting of one provider's development usage on one UTC day, from the durable ledger.
- * A run is settled when a valid receipt reported its attempts (it is charged those attempts),
- * uncertain when it settled without a valid receipt (charged its whole reservation) and
- * outstanding when no settlement exists, e.g. a crash or a run in progress (charged its whole
- * reservation). Records that cannot be matched are reported as anomalies, never silently dropped. */
+/** Accounting binds settlements to reservations by id across the full ledger. Reservation identity fixes the
+ * charged day/provider; malformed, mismatched, duplicate or conflicting records never refund reserved usage. */
 export function devAccounting(records, day, provider) {
-  const runs = new Map();
-  const anomalies = [];
+  const groups = new Map(), anomalies = [], corrections = [];
+  const anomaly = (id, problem) => { if (!anomalies.some(a => a.id === id && a.problem === problem)) anomalies.push({ id, problem }); };
   for (const e of records) {
-    if (e.day !== day || e.provider !== provider) continue;
-    if (e.event === 'reserved') {
-      if (runs.has(e.id)) anomalies.push({ id: e.id, problem: 'duplicate-reservation' });
-      runs.set(e.id, { id: e.id, label: e.label ?? null, model: e.model ?? null, reserved: e.reserved, state: 'outstanding',
-        charged: e.reserved, reportedRequests: null, sessionId: null, outcome: null, problems: [] });
-    } else if (e.event === 'settled') {
-      const run = runs.get(e.id);
-      if (!run) { anomalies.push({ id: e.id, problem: 'settlement-without-reservation' }); continue; }
-      if (run.state !== 'outstanding') anomalies.push({ id: e.id, problem: 'duplicate-settlement' });
-      // Only a valid receipt replaces the reservation; an uncertain run keeps its full reservation.
-      const valid = Number.isInteger(e.reportedRequests) && e.reportedRequests >= 0;
-      Object.assign(run, valid
-        ? { state: 'settled', charged: e.reportedRequests, reportedRequests: e.reportedRequests, sessionId: e.sessionId ?? null,
-            outcome: e.outcome ?? null, problems: e.problems ?? [] }
-        : { state: 'uncertain', charged: run.reserved, reportedRequests: null, uncertain: e.uncertain ?? null });
-    }
+    if (!['reserved', 'settled'].includes(e.event)) continue;
+    if (!groups.has(e.id)) groups.set(e.id, { reservations: [], settlements: [] });
+    groups.get(e.id)[e.event === 'reserved' ? 'reservations' : 'settlements'].push(e);
   }
-  const list = [...runs.values()];
-  const sum = (state, field) => list.filter(r => r.state === state).reduce((a, r) => a + r[field], 0);
-  const count = state => list.filter(r => r.state === state).length;
-  return {
-    day, provider, runs: list, anomalies,
-    settled: { runs: count('settled'), requests: sum('settled', 'charged') },
+  const list = [];
+  for (const [id, g] of groups) {
+    const { reservations, settlements } = g;
+    if (!reservations.length) {
+      if (settlements.some(e => (e.day === undefined || e.day === day) && (e.provider === undefined || e.provider === provider))) anomaly(id, 'settlement-without-reservation');
+      continue;
+    }
+    const r = reservations[0];
+    if (r.day !== day || r.provider !== provider) continue;
+    const reserved = reservations.reduce((n, e) => n + (Number.isFinite(e.reserved) ? e.reserved : 0), 0);
+    if (reservations.length > 1) anomaly(id, 'duplicate-reservation');
+    const legacy = settlements.filter(e => e.day === undefined || e.provider === undefined);
+    const good = settlements.filter(e => e.day !== undefined && e.provider !== undefined);
+    const superseded = new Set();
+    for (let i = 0; i < legacy.length; i++) for (const c of good) {
+      if (typeof c.correction !== 'string' || !c.correction.length) continue;
+      const a = legacy[i].reportedRequests, b = c.reportedRequests;
+      if ((a === null && b === null) || (Number.isInteger(a) && a === b)) { superseded.add(i); break; }
+      anomaly(id, 'conflicting-settlement');
+    }
+    if (superseded.size) corrections.push({ id, superseded: superseded.size });
+    if (legacy.some((_, i) => !superseded.has(i))) anomaly(id, 'settlement-missing-identity');
+    for (const e of good) if (e.day !== r.day || e.provider !== r.provider) anomaly(id, 'settlement-identity-mismatch');
+    const effective = [...good.filter(e => e.day === r.day && e.provider === r.provider), ...legacy.filter((_, i) => !superseded.has(i))];
+    const vals = effective.map(e => e.reportedRequests), ints = vals.filter(v => Number.isInteger(v) && v >= 0);
+    const uncertain = vals.some(v => !Number.isInteger(v) || v < 0);
+    let state = 'outstanding', charged = reserved, selected = null;
+    if (effective.length === 1) { selected = effective[0]; state = uncertain ? 'uncertain' : 'settled'; charged = uncertain ? reserved : ints[0]; }
+    else if (effective.length > 1) {
+      const same = vals.every(v => v === vals[0]); anomaly(id, same ? 'duplicate-settlement' : 'conflicting-settlement');
+      state = uncertain ? 'uncertain' : 'settled'; charged = same ? (ints.length ? ints[0] : reserved) : Math.max(reserved, ...ints);
+    }
+    if (legacy.some((_, i) => !superseded.has(i)) || good.some(e => e.day !== r.day || e.provider !== r.provider)) {
+      charged = Math.max(charged, reserved, ...settlements.filter(e => Number.isInteger(e.reportedRequests) && e.reportedRequests >= 0).map(e => e.reportedRequests));
+    }
+    // Two reservations under one id: the settlement cannot say which run it covers, so neither is refunded.
+    if (reservations.length > 1) charged = Math.max(charged, reserved);
+    if (settlements.length && anomalies.some(a => a.id === id)) {
+      state = effective.some(e => !Number.isInteger(e.reportedRequests) || e.reportedRequests < 0) ? 'uncertain' : 'settled';
+    }
+    list.push({ id, label: r.label ?? null, model: r.model ?? null, reserved, state, charged,
+      reportedRequests: selected?.reportedRequests ?? null, sessionId: selected?.sessionId ?? null, outcome: selected?.outcome ?? null, problems: selected?.problems ?? [] });
+  }
+  anomalies.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : a.problem < b.problem ? -1 : a.problem > b.problem ? 1 : 0);
+  corrections.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const sum = (s, f) => list.filter(x => x.state === s).reduce((a, x) => a + x[f], 0), count = s => list.filter(x => x.state === s).length;
+  return { day, provider, runs: list, anomalies, corrections, settled: { runs: count('settled'), requests: sum('settled', 'charged') },
     uncertain: { runs: count('uncertain'), chargedReservations: sum('uncertain', 'charged') },
-    outstanding: { runs: count('outstanding'), chargedReservations: sum('outstanding', 'charged') },
-    charged: list.reduce((a, r) => a + r.charged, 0),
-    providerLimitReported: records.some(e => e.event === 'provider-limit' && e.day === day && e.provider === provider),
-  };
+    outstanding: { runs: count('outstanding'), chargedReservations: sum('outstanding', 'charged') }, charged: list.reduce((a, x) => a + x.charged, 0),
+    providerLimitReported: records.some(e => e.event === 'provider-limit' && e.day === day && e.provider === provider) };
+}
+
+export function runtimeSettlement(records, runId, { attempts, outcome, sessionId, utc }) {
+  const reservations = records.filter(e => e.event === 'reserved' && e.id === runId);
+  if (reservations.length !== 1) throw new Error('exactly one reservation required');
+  if (records.some(e => e.event === 'settled' && e.id === runId && e.day !== undefined && e.provider !== undefined)) return null;
+  const reservation = reservations[0], unresolved = attempts.some(a => !Number.isInteger(a.reportedRequests) || a.reportedRequests < 0);
+  const reportedRequests = unresolved ? null : attempts.reduce((n, a) => n + a.reportedRequests, 0);
+  return { event: 'settled', id: runId, day: reservation.day, provider: reservation.provider, reportedRequests,
+    problems: unresolved ? [] : reportedRequests > reservation.reserved ? ['overrun'] : [],
+    ...(unresolved ? { uncertain: 'unresolved-inference-attempt' } : {}), sessionId, outcome, utc };
 }
 
 export function devUsage(records, day, provider) {
