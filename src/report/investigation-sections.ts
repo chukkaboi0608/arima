@@ -1,0 +1,323 @@
+import { DatabaseSync } from 'node:sqlite';
+import { identifier, matches } from '../m2/contracts.js';
+import { redactReportText } from './morning-verdict.js';
+
+/** Read-only investigation sections of the Morning Verdict, projected from the mission ledger up to an event cutoff.
+ * Nothing is invented: unknown values are null with a stated basis, and malformed payloads are counted, never guessed.
+ * Kept apart on purpose:
+ * - distinct defects vs violation instances;
+ * - planned experiments vs recorded runs;
+ * - proposed vs approved contracts;
+ * - planner exhaustion vs exhaustive coverage;
+ * - seeded vs upstream defects;
+ * - fixture vs autonomous repair authors. */
+export interface FindingDossier {
+  readonly seq: number; readonly timeUtc: string; readonly source: 'property-exploration' | 'red-hypothesis';
+  readonly findingId: string; readonly propertyId: string | null; readonly classification: string;
+  readonly semanticKey: string | null; readonly expected: string; readonly observed: string; readonly frequency: number | null;
+  readonly severity: string | null; readonly oracleRef: string | null; readonly runIds: readonly string[];
+  readonly exploratory: string | null; readonly uncertainty: string | null;
+}
+export interface RepairChecksView {
+  readonly baselineReproduced: boolean; readonly candidateFixed: boolean; readonly scope: boolean; readonly integrity: boolean;
+  readonly pytest: boolean; readonly regression: { readonly total: number; readonly held: number };
+  readonly challenge: { readonly total: number; readonly held: number };
+}
+export interface RepairVerdictView {
+  readonly seq: number; readonly findingId: string; readonly attempt: number; readonly decision: string; readonly reason: string;
+  readonly author: string | null; readonly authorKind: 'deterministic-fixture' | 'recorded-author' | 'none';
+  readonly candidateTree: string | null; readonly changedPaths: readonly string[]; readonly checks: RepairChecksView | null;
+  readonly planDigest: string | null; readonly evidenceProblem: string | null;
+}
+export interface PropertyCoverageRow {
+  readonly kind: 'property-based'; readonly propertyId: string; readonly planned: number; readonly plannerExhausted: boolean;
+  readonly adjudicated: number; readonly violations: number;
+}
+export interface ContractCoverageRow {
+  readonly kind: 'contract-based'; readonly contractId: string; readonly planned: number;
+  readonly results: Readonly<Record<string, number>>; readonly exhaustedBehaviourKeys: number;
+}
+export interface DiscoveryBatchView {
+  readonly batchId: string; readonly outcome: string; readonly reason: string | null; readonly accepted: number;
+  readonly rejected: number; readonly sessionId: string | null; readonly requests: number | null;
+}
+export interface RepairPlanView {
+  readonly findingId: string; readonly attempt: number; readonly baselineImageId: string | null; readonly baselineTree: string | null;
+  readonly evidenceMode: string | null;
+}
+export interface InvestigationSections {
+  readonly schemaVersion: 1; readonly missionId: string; readonly eventCutoff: number;
+  readonly seededBenchmark: { readonly benchmarks: readonly string[]; readonly seedSha256: readonly string[] } | null;
+  readonly findings: {
+    readonly adjudications: number; readonly byClassification: Readonly<Record<string, number>>; readonly violationInstances: number;
+    readonly distinctBehaviourKeys: number; readonly distinctDefects: { readonly value: number | null; readonly basis: string };
+    readonly recordedRuns: number; readonly dossiers: readonly FindingDossier[]; readonly dossiersOmitted: number;
+  };
+  readonly repairs: { readonly verdicts: readonly RepairVerdictView[]; readonly deferred: number };
+  readonly coverage: { readonly property: readonly PropertyCoverageRow[]; readonly contract: readonly ContractCoverageRow[] };
+  readonly contractDiscovery: {
+    readonly batches: readonly DiscoveryBatchView[]; readonly proposalsRecorded: number; readonly approvals: 'not-recorded-in-ledger';
+  };
+  readonly recoveryTimeline: readonly { readonly seq: number; readonly kind: string; readonly timeUtc: string }[];
+  readonly provenance: {
+    readonly discoveryImages: readonly string[]; readonly propertyApprovalSha256: readonly string[];
+    readonly explorationPlannerDigests: readonly string[]; readonly repairPlans: readonly RepairPlanView[];
+  };
+  readonly unreadable: Readonly<Record<string, number>>;
+}
+
+const PAGE = 500;
+const MAX_LISTED = 200;
+const VIOLATION = new Set(['verified', 'suspected']);
+const RECOVERY_KINDS = new Set(['mission.task-recovery', 'mission.task-reconciled', 'mission.task-uncertain', 'mission.degraded',
+  'mission.intervention', 'mission.held-resource-unreleased', 'mission.stage-deferred']);
+const PROJECTED_KINDS = new Set(['benchmark.seeded', 'm3.property-adjudicated', 'mission.discovery-adjudicated', 'm3.exploration-planned',
+  'm3.repair-planned', 'm3.repair-verdict', 'm3.repair-deferred', 'contract.experiment-planned', 'contract.experiment-result',
+  'contract.experiment-exhausted', 'discovery.batch-settled', 'discovery.proposal', 'mission.discovery-image',
+  'mission.property-approval']);
+const SEEDED_BASIS = 'seeded-benchmark: one planted defect per seed';
+const UNGROUPED_BASIS = 'not determined: grouping violation instances into defects requires human root-cause review';
+
+type Obj = Record<string, unknown>;
+function isObject(value: unknown): value is Obj { return !!value && typeof value === 'object' && !Array.isArray(value); }
+function isString(value: unknown): value is string { return typeof value === 'string'; }
+function isCount(value: unknown): value is number { return Number.isSafeInteger(value) && (value as number) >= 0; }
+function text(value: unknown): string | null { return isString(value) ? redactReportText(value, 512) : null; }
+const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+function sortedRecord(counts: ReadonlyMap<string, number>): Readonly<Record<string, number>> {
+  return Object.fromEntries([...counts.keys()].sort(byCodeUnit).map(key => [key, counts.get(key)!]));
+}
+function bump(counts: Map<string, number>, key: string): void { counts.set(key, (counts.get(key) ?? 0) + 1); }
+function isPair(value: unknown): value is { total: number; held: number } {
+  return isObject(value) && isCount(value.total) && isCount(value.held) && value.held <= value.total;
+}
+function checksOf(value: unknown): RepairChecksView | null {
+  if (!isObject(value)) return null;
+  const { baselineReproduced, candidateFixed, scope, integrity, pytest, regression, challenge } = value;
+  if (![baselineReproduced, candidateFixed, scope, integrity, pytest].every(v => typeof v === 'boolean') ||
+      !isPair(regression) || !isPair(challenge)) return null;
+  return { baselineReproduced: baselineReproduced as boolean, candidateFixed: candidateFixed as boolean, scope: scope as boolean,
+    integrity: integrity as boolean, pytest: pytest as boolean, regression: { total: regression.total, held: regression.held },
+    challenge: { total: challenge.total, held: challenge.held } };
+}
+function authorKind(author: string | null): RepairVerdictView['authorKind'] {
+  if (author === null) return 'none';
+  return author.startsWith('benchmark-fixture-') ? 'deterministic-fixture' : 'recorded-author';
+}
+
+interface Row { readonly seq: number; readonly kind: string; readonly timeUtc: string }
+interface PropertyTally { planned: number; exhausted: boolean; adjudicated: number; violations: number }
+interface ContractTally { planned: number; readonly results: Map<string, number>; exhausted: number }
+
+/** Accumulates the projection; each `on*` handler returns false for a payload it cannot read. */
+class Projection {
+  readonly unreadable = new Map<string, number>();
+  readonly timeline: Row[] = [];
+  private readonly classes = new Map<string, number>();
+  private readonly properties = new Map<string, PropertyTally>();
+  private readonly contracts = new Map<string, ContractTally>();
+  private readonly experimentContract = new Map<string, string>();
+  private readonly experimentResults: [string, string][] = [];
+  private readonly seeds = new Set<string>();
+  private readonly benchmarks = new Set<string>();
+  private readonly behaviourKeys = new Set<string>();
+  private readonly images = new Set<string>();
+  private readonly approvals = new Set<string>();
+  private readonly plannerDigests = new Set<string>();
+  private readonly dossiers: FindingDossier[] = [];
+  private readonly verdicts: RepairVerdictView[] = [];
+  private readonly plans: RepairPlanView[] = [];
+  private readonly batches: DiscoveryBatchView[] = [];
+  private adjudications = 0;
+  private violations = 0;
+  private recordedRuns = 0;
+  private deferred = 0;
+  private proposals = 0;
+  private manualDrills = 0;
+
+  private property(id: string): PropertyTally {
+    const entry = this.properties.get(id) ?? { planned: 0, exhausted: false, adjudicated: 0, violations: 0 };
+    this.properties.set(id, entry);
+    return entry;
+  }
+  private contract(id: string): ContractTally {
+    const entry = this.contracts.get(id) ?? { planned: 0, results: new Map<string, number>(), exhausted: 0 };
+    this.contracts.set(id, entry);
+    return entry;
+  }
+
+  private onSeeded(p: Obj): boolean {
+    if (p.seededDefect !== true || p.upstream !== false || !isString(p.benchmark) || !isString(p.seedSha256)) return false;
+    this.benchmarks.add(p.benchmark);
+    this.seeds.add(p.seedSha256);
+    return true;
+  }
+  private onAdjudicated(row: Row, p: Obj): boolean {
+    const property = row.kind === 'm3.property-adjudicated';
+    if (!property && p.isManualRestartDrill === true) { this.manualDrills++; return true; }
+    const f = p.finding;
+    let runIds: unknown = [];
+    if (property) runIds = p.runIds;
+    else if (Array.isArray(p.runs)) runIds = p.runs.filter(isObject).map(run => run.id);
+    if (!isString(p.findingId) || !isString(p.classification) || !isObject(f) || !isString(f.expected) || !isString(f.observed) ||
+        !Array.isArray(runIds) || !runIds.every(isString) || (property && !isString(p.propertyId))) return false;
+    const propertyId = property ? p.propertyId as string : null;
+    const violation = VIOLATION.has(p.classification);
+    this.adjudications++;
+    bump(this.classes, p.classification);
+    this.recordedRuns += runIds.length;
+    if (propertyId !== null) {
+      const tally = this.property(propertyId);
+      tally.adjudicated++;
+      if (violation) tally.violations++;
+    }
+    if (!violation) return true;
+    this.violations++;
+    const semanticKey = propertyId !== null && isString(p.semanticKey) ? p.semanticKey : null;
+    if (semanticKey !== null) this.behaviourKeys.add(semanticKey);
+    this.dossiers.push({ seq: row.seq, timeUtc: row.timeUtc, source: propertyId === null ? 'red-hypothesis' : 'property-exploration',
+      findingId: redactReportText(p.findingId, 512), propertyId, classification: p.classification, semanticKey,
+      expected: redactReportText(f.expected, 512), observed: redactReportText(f.observed, 512),
+      frequency: isCount(f.frequency) ? f.frequency : null, severity: text(f.severity), oracleRef: text(f.oracleRef),
+      runIds: runIds.map(id => redactReportText(id, 512)), exploratory: text(p.exploratory), uncertainty: text(f.uncertainty) });
+    return true;
+  }
+  private onPlanned(p: Obj): boolean {
+    if (!isString(p.propertyId) || (p.kind !== 'planned' && p.kind !== 'exhausted')) return false;
+    const tally = this.property(p.propertyId);
+    if (p.kind === 'planned') tally.planned++;
+    else tally.exhausted = true;
+    if (isString(p.plannerDigest)) this.plannerDigests.add(redactReportText(p.plannerDigest, 512));
+    return true;
+  }
+  private onRepairPlanned(p: Obj): boolean {
+    if (!isString(p.findingId) || !isCount(p.attempt)) return false;
+    this.plans.push({ findingId: redactReportText(p.findingId, 512), attempt: p.attempt, baselineImageId: text(p.baselineImageId),
+      baselineTree: text(p.baselineTree), evidenceMode: text(p.evidenceMode) });
+    return true;
+  }
+  private onRepairVerdict(row: Row, p: Obj): boolean {
+    if (!isString(p.findingId) || !isCount(p.attempt) || !isString(p.decision) || !isString(p.reason) ||
+        !Array.isArray(p.changedPaths) || !p.changedPaths.every(isString)) return false;
+    const author = text(p.author);
+    this.verdicts.push({ seq: row.seq, findingId: redactReportText(p.findingId, 512), attempt: p.attempt, decision: p.decision,
+      reason: redactReportText(p.reason, 512), author, authorKind: authorKind(author), candidateTree: text(p.candidateTree),
+      changedPaths: p.changedPaths.map(path => redactReportText(path, 512)), checks: checksOf(p.checks),
+      planDigest: text(p.planDigest), evidenceProblem: text(p.evidenceProblem) });
+    return true;
+  }
+  private onContractEvent(kind: string, p: Obj): boolean {
+    if (kind === 'contract.experiment-planned') {
+      if (!isString(p.contractId) || !isString(p.experimentId)) return false;
+      this.contract(p.contractId).planned++;
+      this.experimentContract.set(p.experimentId, p.contractId);
+      return true;
+    }
+    if (kind === 'contract.experiment-result') {
+      if (!isString(p.experimentId) || !isString(p.status)) return false;
+      this.experimentResults.push([p.experimentId, p.status]);
+      return true;
+    }
+    if (!isString(p.contractId)) return false;
+    this.contract(p.contractId).exhausted++;
+    return true;
+  }
+  private onBatchSettled(row: Row, p: Obj): boolean {
+    if (!isString(p.batchId) || !isString(p.outcome)) return false;
+    if (p.outcome === 'uncertain') this.timeline.push(row);
+    const usage = isObject(p.usage) ? p.usage : null;
+    this.batches.push({ batchId: redactReportText(p.batchId, 512), outcome: redactReportText(p.outcome, 512), reason: text(p.reason),
+      accepted: isCount(p.accepted) ? p.accepted : 0, rejected: Array.isArray(p.rejected) ? p.rejected.length : 0,
+      sessionId: text(p.sessionId), requests: usage && isCount(usage.providerAttempts) ? usage.providerAttempts : null });
+    return true;
+  }
+  private onIdentity(set: Set<string>, value: unknown): boolean {
+    if (!isString(value)) return false;
+    set.add(redactReportText(value, 512));
+    return true;
+  }
+
+  /** Dispatch one projected event; returns false when its payload cannot be read. */
+  apply(row: Row, p: Obj): boolean {
+    switch (row.kind) {
+      case 'benchmark.seeded': return this.onSeeded(p);
+      case 'm3.property-adjudicated':
+      case 'mission.discovery-adjudicated': return this.onAdjudicated(row, p);
+      case 'm3.exploration-planned': return this.onPlanned(p);
+      case 'm3.repair-planned': return this.onRepairPlanned(p);
+      case 'm3.repair-verdict': return this.onRepairVerdict(row, p);
+      case 'm3.repair-deferred': this.deferred++; return true;
+      case 'contract.experiment-planned':
+      case 'contract.experiment-result':
+      case 'contract.experiment-exhausted': return this.onContractEvent(row.kind, p);
+      case 'discovery.batch-settled': return this.onBatchSettled(row, p);
+      case 'discovery.proposal': this.proposals++; return true;
+      case 'mission.discovery-image': return this.onIdentity(this.images, p.imageId);
+      case 'mission.property-approval': return this.onIdentity(this.approvals, p.fileSha256);
+      default: return true;
+    }
+  }
+
+  result(missionId: string, eventCutoff: number): InvestigationSections {
+    for (const [experimentId, status] of this.experimentResults) {
+      const contractId = this.experimentContract.get(experimentId);
+      if (contractId !== undefined) bump(this.contract(contractId).results, status);
+    }
+    const unreadable = new Map(this.unreadable);
+    if (this.manualDrills) unreadable.set('manual-restart-drill', this.manualDrills);
+    const seeded = this.seeds.size > 0;
+    const property = [...this.properties.keys()].sort(byCodeUnit).map(propertyId => {
+      const t = this.properties.get(propertyId)!;
+      return { kind: 'property-based' as const, propertyId, planned: t.planned, plannerExhausted: t.exhausted,
+        adjudicated: t.adjudicated, violations: t.violations };
+    });
+    const contract = [...this.contracts.keys()].sort(byCodeUnit).map(contractId => {
+      const c = this.contracts.get(contractId)!;
+      return { kind: 'contract-based' as const, contractId, planned: c.planned, results: sortedRecord(c.results),
+        exhaustedBehaviourKeys: c.exhausted };
+    });
+    return {
+      schemaVersion: 1, missionId, eventCutoff,
+      seededBenchmark: seeded ? { benchmarks: [...this.benchmarks].sort(byCodeUnit), seedSha256: [...this.seeds].sort(byCodeUnit) } : null,
+      findings: { adjudications: this.adjudications, byClassification: sortedRecord(this.classes), violationInstances: this.violations,
+        distinctBehaviourKeys: this.behaviourKeys.size,
+        distinctDefects: seeded ? { value: this.seeds.size, basis: SEEDED_BASIS } : { value: null, basis: UNGROUPED_BASIS },
+        recordedRuns: this.recordedRuns, dossiers: this.dossiers.slice(0, MAX_LISTED),
+        dossiersOmitted: Math.max(0, this.dossiers.length - MAX_LISTED) },
+      repairs: { verdicts: this.verdicts, deferred: this.deferred },
+      coverage: { property, contract },
+      contractDiscovery: { batches: this.batches, proposalsRecorded: this.proposals, approvals: 'not-recorded-in-ledger' },
+      recoveryTimeline: this.timeline.slice(0, MAX_LISTED),
+      provenance: { discoveryImages: [...this.images], propertyApprovalSha256: [...this.approvals],
+        explorationPlannerDigests: [...this.plannerDigests].sort(byCodeUnit), repairPlans: this.plans },
+      unreadable: sortedRecord(unreadable),
+    };
+  }
+}
+
+export function readInvestigationSections(ledgerPath: string, missionId: string, eventCutoff: number): InvestigationSections {
+  if (!matches(missionId, identifier) || !Number.isSafeInteger(eventCutoff) || eventCutoff < 0) {
+    throw new Error('Invalid investigation sections arguments.');
+  }
+  const db = new DatabaseSync(ledgerPath, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const page = db.prepare('SELECT seq,kind,timestampUtc,payload FROM events WHERE missionId=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?');
+    const projection = new Projection();
+    let after = 0;
+    for (;;) {
+      const rows = page.all(missionId, after, eventCutoff, PAGE);
+      for (const raw of rows) {
+        const row: Row = { seq: Number(raw.seq), kind: String(raw.kind), timeUtc: String(raw.timestampUtc) };
+        after = row.seq;
+        if (RECOVERY_KINDS.has(row.kind)) projection.timeline.push(row);
+        if (!PROJECTED_KINDS.has(row.kind)) continue;
+        let payload: unknown;
+        try { payload = JSON.parse(isString(raw.payload) ? raw.payload : 'null'); } catch { payload = undefined; }
+        if (!isObject(payload) || !projection.apply(row, payload)) bump(projection.unreadable, row.kind);
+      }
+      if (rows.length < PAGE) break;
+    }
+    return projection.result(missionId, eventCutoff);
+  } finally { db.close(); }
+}
