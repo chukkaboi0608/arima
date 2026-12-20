@@ -238,7 +238,7 @@ test('Omega scheduled coordinator wires memory invalidation, simulated discovery
 
   // Attempting to run again on terminal mission is rejected.
   await assert.rejects(() => runScheduledMissionWorkflow(store, pins, config, {
-    origin: 'simulated', tasks: [], resources: () => HEALTHY_RESOURCES,
+    origin: 'simulated', clock: makeClock(), tasks: [], resources: () => HEALTHY_RESOURCES,
   }));
 });
 
@@ -376,6 +376,8 @@ test('Omega live black-box discovery enforces S03 isolation and invokes Docker r
   writeFileSync(join(badBr, 'sonar-mcp.toml'), '', { mode: 0o600 });
   await assert.rejects(() => runScheduledMissionWorkflow(second.store, second.pins, second.config, {
     origin: 'live',
+    // The fixture deadline is a fixed instant: without the injected clock this call depends on wall-clock time.
+    clock: makeClock(),
     resources: () => HEALTHY_RESOURCES,
     blackRedIsolation: {
       blackRedRoot: badBr,
