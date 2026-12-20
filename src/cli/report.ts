@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { verifyInvestigatorEdition, writeInvestigatorEdition } from '../report/edition.js';
 import { absoluteLocalPath } from '../local/files.js';
 import { identifier, matches } from '../m2/contracts.js';
 import {
@@ -110,7 +111,35 @@ export function writeMorningVerdictBundle(
   return { missionId, eventCutoff: snapshot.eventCutoff, outDir, hashes };
 }
 
+function artworkFlags(flags: Map<string, string>) {
+  const path = flags.get('--artwork'), alt = flags.get('--artwork-alt'), provenance = flags.get('--artwork-provenance');
+  return { ...(path ? { artworkPath: path } : {}), ...(alt ? { artworkAlt: alt } : {}), ...(provenance ? { artworkProvenance: provenance } : {}) };
+}
+
 export function runReportCli(args: string[]): { ok: boolean; payload: unknown } {
+  if (args[0] === 'edition') {
+    const verify = args[1] === 'verify';
+    const flags = parseFlags(args.slice(verify ? 2 : 1), verify
+      ? ['--ledger', '--mission-id', '--dir', '--artwork', '--artwork-alt', '--artwork-provenance']
+      : ['--ledger', '--mission-id', '--out', '--generated-at', '--repository', '--codename', '--artwork', '--artwork-alt', '--artwork-provenance']);
+    const ledger = flags.get('--ledger');
+    const missionId = flags.get('--mission-id');
+    if (!ledger || !missionId) throw new Error('Invalid edition arguments.');
+    if (verify) {
+      const dir = flags.get('--dir');
+      if (!dir) throw new Error('Invalid edition arguments.');
+      const payload = verifyInvestigatorEdition(ledger, missionId, dir, artworkFlags(flags));
+      return { ok: payload.ok, payload };
+    }
+    const out = flags.get('--out');
+    const generatedAtUtc = flags.get('--generated-at');
+    if (!out || !generatedAtUtc) throw new Error('Invalid edition arguments.');
+    const payload = writeInvestigatorEdition(ledger, missionId, out, { generatedAtUtc,
+      ...(flags.has('--repository') ? { repository: flags.get('--repository') } : {}),
+      ...(flags.has('--codename') ? { operationCodename: flags.get('--codename') } : {}),
+      ...artworkFlags(flags) });
+    return { ok: true, payload };
+  }
   const isVerify = args[0] === 'verify';
   const subArgs = isVerify ? args.slice(1) : args;
   const flags = parseFlags(
