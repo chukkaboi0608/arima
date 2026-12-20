@@ -7,6 +7,7 @@ import { buildProfileImage } from '../adapters/baseline-image.js';
 import { createProfileContractRunner } from '../investigation/contract-runner.js';
 import { contractExplorationSource } from '../investigation/contract-exploration.js';
 import type { ContractRunner } from '../investigation/contracts.js';
+import { execBaselineDocker } from '../adapters/baseline-docker-exec.js';
 import { LedgerStore } from '../ledger/store.js';
 import type { ResourceSnapshot } from '../m4/scheduler.js';
 import { absoluteLocalPath } from '../local/files.js';
@@ -20,8 +21,10 @@ export interface InvestigationDeps {
     Promise<{ readonly imageId: string; cleanup(): Promise<void> }>;
   readonly createRunner: (o: { profile: InvestigationTargetProfile; imageId: string;
     budget: { readonly maxContainers: number; used: number };
-    onDispatch: (e: { runIndex: 0 | 1 }) => void;
-    onExecution: (e: { runIndex: 0 | 1; status: string; runnerVersion: string }) => void }) => Promise<ContractRunner>;
+    onDispatch: (e: { runIndex: 0 | 1; owner: string }) => void;
+    onExecution: (e: { runIndex: 0 | 1; owner: string; status: string; runnerVersion: string }) => void }) => Promise<ContractRunner>;
+  /** Removes the named mission-owned container if it exists: 'removed', 'absent', or throws on any cleanup failure. */
+  readonly removeOwnedContainer?: (name: string) => Promise<'removed' | 'absent'>;
   readonly origin?: 'live' | 'simulated';
   /** Tests only: a resource snapshot in place of the host's (the production gate reads the ledger's real filesystem). */
   readonly resources?: () => ResourceSnapshot;
@@ -40,6 +43,20 @@ export interface InvestigationResult {
   readonly leads: number;
   readonly resumed: boolean;
   readonly reportPath: string;
+}
+const DOCKER_SMALL = { timeoutMs: 10_000, stdoutLimitBytes: 4096, stderrLimitBytes: 4096 } as const;
+/** Inspect, force-remove, inspect again: the container must be gone afterwards, or cleanup has failed (fail closed). */
+async function removeOwnedContainer(name: string): Promise<'removed' | 'absent'> {
+  if (!/^arima-invoke-[a-f0-9]{32}$/u.test(name)) throw new Error('Owned container cleanup failed.');
+  const before = await execBaselineDocker('inspect', ['--type', 'container', name], DOCKER_SMALL);
+  if (!before.ok) {
+    if (before.exitCode === 1 && before.stderr.bytes.toString('utf8').includes('No such')) return 'absent';
+    throw new Error('Owned container cleanup failed.');
+  }
+  await execBaselineDocker('rm', ['--force', name], DOCKER_SMALL);
+  const after = await execBaselineDocker('inspect', ['--type', 'container', name], DOCKER_SMALL);
+  if (after.ok || !after.stderr.bytes.toString('utf8').includes('No such')) throw new Error('Owned container cleanup failed.');
+  return 'removed';
 }
 const required = ['--profile', '--workspace', '--ledger', '--mission-id', '--reviewed-contracts', '--operator-root', '--seed',
   '--max-experiments', '--max-containers', '--report-dir'];
@@ -120,12 +137,27 @@ export async function runInvestigationCli(args: readonly string[], options: { si
     // container that crashed (or whose process died) before reporting still counts against the operator's cap on resume.
     const prior = store.listEventsOfKinds(mission.id, ['investigation-mission.container-dispatched']);
     const budget = { maxContainers: Number(get('--max-containers')), used: Math.min(prior.length, Number(get('--max-containers'))) };
-    const onDispatch = (event: { runIndex: 0 | 1 }): void => {
+    // Reconcile containers a crashed process left behind: every reservation with no recorded execution names a container
+    // (arima-invoke-<owner>) that may still exist. Remove each one before anything new is dispatched; it stays counted.
+    const executedOwners = new Set(store.listEventsOfKinds(mission.id, ['investigation-mission.container'])
+      .map(event => (JSON.parse(event.payload ?? '{}') as { owner?: unknown }).owner).filter(owner => typeof owner === 'string'));
+    const reconciled = new Set(store.listEventsOfKinds(mission.id, ['investigation-mission.container-reconciled'])
+      .map(event => (JSON.parse(event.payload ?? '{}') as { owner?: unknown }).owner));
+    for (const event of prior) {
+      const owner = (JSON.parse(event.payload ?? '{}') as { owner?: unknown }).owner;
+      if (typeof owner !== 'string' || !/^[a-f0-9]{32}$/u.test(owner) || executedOwners.has(owner) || reconciled.has(owner)) continue;
+      signal.throwIfAborted();
+      const result = await (deps.removeOwnedContainer ?? removeOwnedContainer)(`arima-invoke-${owner}`);
+      const current = store.getMission(mission.id)!;
+      store.appendEvent(current.id, current.seq, 'investigation-mission.container-reconciled', JSON.stringify({ owner, result }),
+        { state: current.state, checkpoint: current.checkpoint });
+    }
+    const onDispatch = (event: { runIndex: 0 | 1; owner: string }): void => {
       const current = store.getMission(mission!.id)!;
       store.appendEvent(current.id, current.seq, 'investigation-mission.container-dispatched', JSON.stringify(event),
         { state: current.state, checkpoint: current.checkpoint });
     };
-    const onExecution = (event: { runIndex: 0 | 1; status: string; runnerVersion: string }): void => {
+    const onExecution = (event: { runIndex: 0 | 1; owner: string; status: string; runnerVersion: string }): void => {
       const current = store.getMission(mission!.id)!;
       store.appendEvent(current.id, current.seq, 'investigation-mission.container', JSON.stringify(event),
         { state: current.state, checkpoint: current.checkpoint });

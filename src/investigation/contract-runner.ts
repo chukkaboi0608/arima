@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   runInvocationInDocker,
   type BlackBoxDockerExec,
@@ -16,8 +17,10 @@ export interface ProfileContractRunnerOptions {
   readonly docker?: BlackBoxDockerExec;
   /** Called SYNCHRONOUSLY after the budget is charged and BEFORE the container is dispatched, so a durable reservation exists
    * even if the container or the process then fails. Throwing here aborts the dispatch (the charge stays: fail closed). */
-  readonly onDispatch?: (event: { readonly runIndex: 0 | 1 }) => void;
-  readonly onExecution?: (event: { readonly runIndex: 0 | 1; readonly status: string; readonly runnerVersion: string }) => Promise<void> | void;
+  /** Called synchronously before the container is created. `owner` names the container (arima-invoke-<owner>), so a
+   * durable record of it lets a resumed mission find and remove a container its crashed process never cleaned up. */
+  readonly onDispatch?: (event: { readonly runIndex: 0 | 1; readonly owner: string }) => void;
+  readonly onExecution?: (event: { readonly runIndex: 0 | 1; readonly owner: string; readonly status: string; readonly runnerVersion: string }) => Promise<void> | void;
 }
 export class ContractBudgetExhausted extends Error {}
 
@@ -41,11 +44,12 @@ export async function createProfileContractRunner(options: ProfileContractRunner
   return async (plan, runIndex) => {
     if (budget.used >= budget.maxContainers) throw new ContractBudgetExhausted();
     budget.used += 1;
-    options.onDispatch?.({ runIndex });
-    const result = await runInvocationInDocker({ imageId: options.imageId, plan,
+    const owner = randomBytes(16).toString('hex');
+    options.onDispatch?.({ runIndex, owner });
+    const result = await runInvocationInDocker({ imageId: options.imageId, plan, owner,
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }), docker, importRoots: options.profile.importRoots });
-    await options.onExecution?.({ runIndex, status: result.status, runnerVersion: result.runnerVersion });
+    await options.onExecution?.({ runIndex, owner, status: result.status, runnerVersion: result.runnerVersion });
     return { status: result.status, steps: result.steps };
   };
 }

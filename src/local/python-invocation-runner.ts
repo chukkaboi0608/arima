@@ -262,9 +262,11 @@ function dockerPlan(imageId: string, plan: InvocationPlan, timeoutMs: number, ow
   const containerName = `arima-invoke-${owner}`;
   return { containerName, owner, timeoutMs, payloadBytes: Buffer.from(buildInvocationScript(plan, importRoots)), createArgs: ['create', '--name', containerName, '--label', `arima.invoke-owner=${owner}`, '--pull=never', '--network=none', '--read-only', '--ipc=none', '--user=65534:65534', '--workdir=/work', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=2', '--memory=2g', '--memory-swap=2g', '--pids-limit=128', '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,uid=65534,gid=65534,mode=0700', '--interactive', '--entrypoint=/usr/local/bin/python', imageId, '-I', '-B', '-S', '-'] };
 }
-export async function runInvocationInDocker(options: { imageId: string; plan: InvocationPlan; timeoutMs?: number; signal?: AbortSignal; docker?: BlackBoxDockerExec; importRoots?: readonly string[] }): Promise<{ readonly status: 'pass' | 'timeout' | 'infra_error'; readonly steps: readonly StepRecord[]; readonly runnerVersion: string }> {
+export async function runInvocationInDocker(options: { imageId: string; plan: InvocationPlan; timeoutMs?: number; signal?: AbortSignal; docker?: BlackBoxDockerExec; importRoots?: readonly string[]; owner?: string }): Promise<{ readonly status: 'pass' | 'timeout' | 'infra_error'; readonly steps: readonly StepRecord[]; readonly runnerVersion: string }> {
   const docker = options.docker ?? execBaselineDocker;
-  const plan = dockerPlan(options.imageId, options.plan, options.timeoutMs ?? 10_000, randomBytes(16).toString('hex'), options.importRoots);
+  // A caller may supply the owner so it can record the container's name durably BEFORE the container exists.
+  if (options.owner !== undefined && !/^[a-f0-9]{32}$/u.test(options.owner)) throw new Error('Invalid invocation Docker plan.');
+  const plan = dockerPlan(options.imageId, options.plan, options.timeoutMs ?? 10_000, options.owner ?? randomBytes(16).toString('hex'), options.importRoots);
   const runnerVersion = options.importRoots && options.importRoots.length > 0 ? INVOCATION_RUNNER_VERSION_ROOTS : INVOCATION_RUNNER_VERSION;
   const created = await docker('create', plan.createArgs.slice(1), { timeoutMs: 10_000, stdoutLimitBytes: 4096, stderrLimitBytes: 4096, signal: options.signal });
   if (!created.ok) return { status: created.timedOut ? 'timeout' : 'infra_error', steps: [], runnerVersion };

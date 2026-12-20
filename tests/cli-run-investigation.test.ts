@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +23,7 @@ const reviewed = JSON.stringify({ schemaVersion: 1, kind: 'arima-reviewed-contra
   reviewedUtc: '2025-01-02T03:04:05Z', contracts: [{ decision: 'approved', contractSha256: contractDigest(proposal), proposal, note: '' }] });
 const LEDGER_KINDS = ['investigation-mission.configured', 'investigation-mission.image', 'investigation-mission.container-dispatched',
   'investigation-mission.container', 'investigation-mission.stopped', 'contract.experiment-planned', 'mission.task-completed',
-  'mission.heartbeat', 'mission.task-recovery'];
+  'mission.heartbeat', 'mission.task-recovery', 'investigation-mission.container-reconciled'];
 
 // The workflow's real resource gate needs 20 GiB free; test ledgers live in a small tmpfs, so tests supply the snapshot.
 const HEALTHY = { activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024, freeDiskBytes: 64 * 1024 ** 3 };
@@ -49,14 +50,15 @@ function fixture(maxContainers: number, missionId: string, options: { abortOnCal
     createRunner: async ({ budget, onDispatch, onExecution }): Promise<ContractRunner> => async (plan, runIndex) => {
       if (budget.used >= budget.maxContainers) throw new ContractBudgetExhausted();
       budget.used++; state.dispatches++;
-      onDispatch({ runIndex });
+      const owner = randomBytes(16).toString('hex');
+      onDispatch({ runIndex, owner });
       // An interruption while the container runs: the dispatch is recorded, the result never arrives.
       if (options.abortOnCall !== undefined && state.dispatches === options.abortOnCall) {
         controller.abort();
         throw new Error('container interrupted');
       }
       state.calls++;
-      onExecution({ runIndex, status: 'pass', runnerVersion: 'fake' });
+      onExecution({ runIndex, owner, status: 'pass', runnerVersion: 'fake' });
       const value = plan.steps[0]!.args[0] as string;
       return { status: 'pass', steps: [{ kind: 'value', type: 'builtins.str', value }] };
     },
@@ -144,6 +146,7 @@ test('an operator abort stops the mission (terminal in the Omega model) without 
 const CHILD = String.raw`
 const { runInvestigationCli } = await import(process.env.ARIMA_RUN_INVESTIGATION);
 const { writeFileSync } = await import('node:fs');
+const { randomBytes } = await import('node:crypto');
 const args = JSON.parse(process.env.ARIMA_ARGS);
 let dispatches = 0;
 const deps = {
@@ -153,9 +156,10 @@ const deps = {
   buildImage: async () => ({ imageId: 'sha256:' + 'a'.repeat(64), cleanup: async () => {} }),
   createRunner: async ({ budget, onDispatch, onExecution }) => async (plan, runIndex) => {
     budget.used++; dispatches++;
-    onDispatch({ runIndex });
-    if (dispatches === 3) { writeFileSync(process.env.ARIMA_MARKER, 'running'); await new Promise(() => {}); }
-    onExecution({ runIndex, status: 'pass', runnerVersion: 'fake' });
+    const owner = randomBytes(16).toString('hex');
+    onDispatch({ runIndex, owner });
+    if (dispatches === 3) { writeFileSync(process.env.ARIMA_MARKER, owner); await new Promise(() => {}); }
+    onExecution({ runIndex, owner, status: 'pass', runnerVersion: 'fake' });
     return { status: 'pass', steps: [{ kind: 'value', type: 'builtins.str', value: plan.steps[0].args[0] }] };
   },
 };
@@ -176,8 +180,14 @@ test('a process killed while a container runs resumes through the Omega journal:
     await exited;
     let kinds = ledgerKinds(f.ledger, 'investigate-kill');
     assert.equal(count(kinds, 'investigation-mission.container-dispatched'), 3, 'the killed container was reserved before it ran');
+    const killedOwner = readFileSync(marker, 'utf8');
     const resumed = fixture(16, 'investigate-kill', { root: f.root });
-    const result = await runInvestigationCli(resumed.args, { deps: resumed.deps });
+    const removed: string[] = [];
+    const result = await runInvestigationCli(resumed.args, { deps: { ...resumed.deps,
+      removeOwnedContainer: async name => { removed.push(name); return 'removed'; } } });
+    // Exactly the killed container is reconciled (the two completed ones were cleaned up by their own process).
+    assert.deepEqual(removed, [`arima-invoke-${killedOwner}`]);
+    assert.equal(count(ledgerKinds(f.ledger, 'investigate-kill'), 'investigation-mission.container-reconciled'), 1);
     assert.equal(result.resumed, true);
     assert.ok(result.terminalState === 'COMPLETED' || result.terminalState === 'PARTIAL');
     kinds = ledgerKinds(f.ledger, 'investigate-kill');
@@ -281,4 +291,26 @@ test('the production resource gate applies: too little free disk ends the missio
     assert.equal(result.finalizeReason, 'disk-limit');
     assert.equal(f.state.dispatches, 0);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a resume whose leftover-container cleanup fails stops before dispatching anything', async () => {
+  const g = fixture(16, 'investigate-cleanup-fail2');
+  try {
+    let seen = 0;
+    const crashing: InvestigationDeps = { ...g.deps, boundaryProbe: boundary => {
+      if (boundary === 'before-step' && ++seen === 2) throw new Error('simulated crash');
+    } };
+    await assert.rejects(runInvestigationCli(g.args, { deps: crashing }), /simulated crash/u);
+    // Fabricate the only state a SIGKILL leaves: a reservation whose execution was never reported.
+    const store = new LedgerStore(g.ledger);
+    try {
+      const mission = store.getMission('investigate-cleanup-fail2')!;
+      store.appendEvent(mission.id, mission.seq, 'investigation-mission.container-dispatched',
+        JSON.stringify({ runIndex: 0, owner: 'f'.repeat(32) }), { state: mission.state, checkpoint: mission.checkpoint });
+    } finally { store.close(); }
+    const resumed = fixture(16, 'investigate-cleanup-fail2', { root: g.root });
+    await assert.rejects(runInvestigationCli(resumed.args, { deps: { ...resumed.deps,
+      removeOwnedContainer: async () => { throw new Error('Owned container cleanup failed.'); } } }), /cleanup failed/u);
+    assert.equal(resumed.state.dispatches, 0, 'nothing is dispatched while a mission-owned container may remain');
+  } finally { rmSync(g.root, { recursive: true, force: true }); }
 });
