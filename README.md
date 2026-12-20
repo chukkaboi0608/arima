@@ -1,5 +1,5 @@
 <div align="center">
-<img src="assets/brand/arima-banner.png" width="100%" alt="ARIMA — The White Reaper. You sleep. I investigate. Tokyo Ghoul inspired manga banner.">
+<img src="https://raw.githubusercontent.com/chukkaboi0608/arima/611925c0fc617ce29c2e1bd25902506f9af777cc/assets/brand/arima-banner.png" width="100%" alt="ARIMA — The White Reaper. You sleep. I investigate. Tokyo Ghoul inspired manga banner.">
 
 # A R I M A
 
