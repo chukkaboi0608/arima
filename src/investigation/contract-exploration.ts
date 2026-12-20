@@ -313,6 +313,10 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
   };
   const executedOf = (contractId: string): Planned[] =>
     [...planned.values()].filter(item => item.contractId === contractId && results.has(item.experimentId));
+  const examplesSettled = (): boolean => ids.every(id => contracts.get(id)!.examples.every(example => {
+    const experimentId = experimentIdFor(id, example.inputs);
+    return planned.has(experimentId) && results.has(experimentId);
+  }));
 
   /** Plans work for one choice; returns the new experiments, or null when the choice cannot make progress now. */
   const planChoice = (choice: { readonly strategy: string; readonly leadId: string | null }): Planned[] | null => {
@@ -384,6 +388,8 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
             continue;
           }
         }
+        // Policy 2: initial coverage barrier: every documented example has a durable result before any memory-driven choice (variants, leads, exhaustion).
+        if (selectionPolicy === 2 && !examplesSettled()) break;
         const choice = memory.next(options.seed + planned.size);
         if (!choice) break;
         const selectionSeed = options.seed + planned.size;

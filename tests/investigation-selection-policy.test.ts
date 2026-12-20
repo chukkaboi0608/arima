@@ -189,3 +189,55 @@ test('a ledger written under one policy cannot be replayed under the other (no s
     assert.doesNotThrow(() => make(1));
   });
 });
+
+// ---- Initial coverage barrier (policy 2): every documented example reaches a durable result before any variant. ----
+// Reproduces g1-acceptance-r2, where two variants were planned (and ran) while two examples were still pending.
+function barrierSource(store: LedgerStore, missionId: string, contracts: readonly ContractProposal[], maxExperiments = 80) {
+  return contractExplorationSource({ store, missionId, origin: 'simulated', contracts, run: runner({}).run, policy, seed: 11,
+    maxExperiments, selectionPolicy: 2 });
+}
+const ctx = { mode: 'normal' as const, origin: 'simulated' as const, omegaRunId: 'test', activeInvariants: [] };
+const kindsOf = (store: LedgerStore, id: string) => store.listEventsOfKinds(id, ['contract.experiment-planned'])
+  .map(e => JSON.parse(e.payload ?? '{}') as { parent: string | null; experimentId: string });
+
+test('policy 2 barrier: no variant is planned while any documented example lacks a durable result (delayed examples)', async () => {
+  await withLedger(async (store, id) => {
+    const current = barrierSource(store, id, [relational('alpha', 2), fixedExamples('fixed'), relational('beta', 1)]);
+    const first = current.refill(8);
+    assert.equal(first.length, 4, 'the four documented examples, round-robin');
+    // Two examples complete; two are delayed (still pending). Refill must wait rather than plan variants.
+    await first[0]!.execute!(ctx); await first[1]!.execute!(ctx);
+    assert.deepEqual(current.refill(8).map(t => t.id), []);
+    assert.ok(kindsOf(store, id).every(p => p.parent === null), 'no variant planned before the barrier');
+    await first[3]!.execute!(ctx);
+    assert.deepEqual(current.refill(8).map(t => t.id), []);
+    await first[2]!.execute!(ctx);
+    const after = current.refill(8);
+    assert.ok(after.length > 0, 'variants follow once every example has a durable result');
+    assert.ok(kindsOf(store, id).slice(4).every(p => p.parent !== null));
+  });
+});
+
+test('policy 2 barrier: a budget too small for every example never plans a variant and reports the shortfall', async () => {
+  await withLedger(async (store, id) => {
+    const current = barrierSource(store, id, [relational('alpha', 3), relational('beta', 2)], 3);
+    for (let i = 0; i < 10; i++) for (const t of current.refill(2)) await t.execute!(ctx);
+    assert.equal(kindsOf(store, id).length, 3); assert.ok(kindsOf(store, id).every(p => p.parent === null));
+    const by = current.summary().byContract;
+    assert.deepEqual([by.alpha!.examplesExecuted, by.beta!.examplesExecuted], [2, 1]);
+  });
+});
+
+test('policy 2 barrier: a restart during initial coverage keeps the barrier (derived from the ledger)', async () => {
+  await withLedger(async (store, id) => {
+    const contracts = [relational('alpha', 2), relational('beta', 2)];
+    const first = barrierSource(store, id, contracts).refill(8);
+    await first[0]!.execute!(ctx);
+    const reopened = barrierSource(store, id, contracts);
+    const recovered = reopened.refill(8);
+    assert.deepEqual(recovered.map(t => t.id).sort(), first.slice(1).map(t => t.id).sort(), 'only the pending examples are offered');
+    await recovered[0]!.execute!(ctx);
+    assert.deepEqual(reopened.refill(8).map(t => t.id), [], 'still waiting on the remaining examples');
+    assert.ok(kindsOf(store, id).every(p => p.parent === null));
+  });
+});

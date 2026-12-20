@@ -28,13 +28,13 @@ const LEDGER_KINDS = ['investigation-mission.configured', 'investigation-mission
 // The workflow's real resource gate needs 20 GiB free; test ledgers live in a small tmpfs, so tests supply the snapshot.
 const HEALTHY = { activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024, freeDiskBytes: 64 * 1024 ** 3 };
 
-function fixture(maxContainers: number, missionId: string, options: { abortOnCall?: number; root?: string } = {}) {
+function fixture(maxContainers: number, missionId: string, options: { abortOnCall?: number; root?: string; reviewed?: string } = {}) {
   const controller = new AbortController();
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'investigate-cli-'));
   chmodSync(root, 0o700);
   const operator = join(root, 'operator'); mkdirSync(operator, { recursive: true, mode: 0o700 });
   const reviewedPath = join(operator, 'reviewed.json');
-  if (!existsSync(reviewedPath)) writeFileSync(reviewedPath, reviewed, { mode: 0o600 });
+  if (!existsSync(reviewedPath)) writeFileSync(reviewedPath, options.reviewed ?? reviewed, { mode: 0o600 });
   const reportDir = join(root, 'reports');
   const ledger = join(root, 'ledger.sqlite');
   const args = ['--profile', 'python-semver', '--workspace', join(root, 'workspace'), '--ledger', ledger,
@@ -431,5 +431,40 @@ test('an existing policy-1 mission keeps its original rules on resume and is nev
       assert.ok(payloads.every(p => !('behaviourClass' in p) && !('selectionPolicy' in p)), 'policy-1 events, never migrated');
       assert.equal(after.listEventsOfKinds('investigate-legacy', ['investigation-mission.configured']).length, 1);
     } finally { after.close(); }
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// g1-acceptance-r2 shape: one relational contract with two examples and three examples-only contracts, under policy 2.
+// The r2 mission ended at 8 of 20 experiments (stop reason 'stopped', nothing saturated) because an empty refill while an
+// example was still queued closed exploration permanently. A legitimate stop is saturation or a budget/experiment cap.
+function r2Contracts(): string {
+  const make = (id: string, expected: unknown, examples: readonly string[]) => parseContractProposal(JSON.stringify({ schemaVersion: 1, id,
+    statement: 'Roundtrip preserves strings.', citations: [{ path: 'src/example.py', line: 1, quote: 'def roundtrip(x):' }],
+    modules: ['pkg'], steps: [{ call: `pkg.${id.replace(/-/gu, '_')}`, args: [{ input: 'v' }] }],
+    assertions: [{ kind: 'value-equals', step: 0, expected }], examples: examples.map(v => ({ inputs: { v }, cited: true })) }));
+  const proposals = [make('relational-contract', { input: 'v' }, ['1.2.3', '4.5.6']), make('fixed-one', '1.2.3', ['1.2.3']),
+    make('fixed-two', '1.2.3', ['1.2.3']), make('fixed-three', '1.2.3', ['1.2.3'])];
+  return JSON.stringify({ ...JSON.parse(reviewed) as object, contracts: proposals.map(p =>
+    ({ decision: 'approved', contractSha256: contractDigest(p), proposal: p, note: '' })) });
+}
+test('r2 shape: exploration continues past the initial examples and stops only for a legitimate reason', async () => {
+  const f = fixture(40, 'investigate-r2-shape', { reviewed: r2Contracts() });
+  try {
+    const args = [...f.args];
+    args[args.indexOf('--max-experiments') + 1] = '20';
+    const result = await runInvestigationCli(args, { deps: f.deps });
+    assert.equal(result.selectionPolicy, 2);
+    assert.ok(['saturated', 'max-experiments', 'container-budget-exhausted'].includes(result.stopReason), result.stopReason);
+    const store = new LedgerStore(f.ledger);
+    try {
+      const events = store.listEventsOfKinds('investigate-r2-shape', ['contract.experiment-planned', 'contract.experiment-result'])
+        .map(e => ({ kind: e.kind, p: JSON.parse(e.payload!) as { experimentId: string; parent?: string | null } }));
+      const examples = events.filter(e => e.kind === 'contract.experiment-planned' && e.p.parent === null).map(e => e.p.experimentId);
+      const firstVariant = events.findIndex(e => e.kind === 'contract.experiment-planned' && e.p.parent !== null);
+      assert.ok(firstVariant > 0, 'variants were explored');
+      const resultsBefore = new Set(events.slice(0, firstVariant).filter(e => e.kind === 'contract.experiment-result').map(e => e.p.experimentId));
+      assert.equal(examples.length, 5);
+      assert.ok(examples.every(id => resultsBefore.has(id)), 'every example result is durable before the first variant is planned');
+    } finally { store.close(); }
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

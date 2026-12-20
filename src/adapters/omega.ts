@@ -845,7 +845,11 @@ export async function runScheduledMissionWorkflow(
                 }).length;
                 if (outstanding < lowWater) {
                   const added = options.exploration.refill(lowWater * 2);
-                  if (added.length === 0) explorationDone = true;
+                  // available: the refill offered tasks. waiting: it offered none while exploration tasks are still outstanding; the source
+                  // may depend on their results, so it is asked again once fewer than lowWater are outstanding (no event, no heartbeat, no
+                  // useful-work accounting). exhausted: it offered none with nothing outstanding; nothing can change, so exploration closes.
+                  const state: 'available' | 'waiting' | 'exhausted' = added.length > 0 ? 'available' : outstanding > 0 ? 'waiting' : 'exhausted';
+                  if (state === 'exhausted') explorationDone = true;
                   for (const task of added) {
                     if (task.kind !== 'discovery' || task.deterministic !== true || !task.execute || task.blackBox || task.requiresAi || taskById.has(task.id)) {
                       throw new Error('Invalid exploration task.');
