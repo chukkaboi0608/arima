@@ -76,7 +76,7 @@ This runs the development test suite, not a live overnight mission.
 | Full mission | `run-mission` | Approved scope, baseline, private ledger and configured role tools |
 | Evidence rendering | `report edition` | Existing mission ledger |
 
-ARIMA is currently an operator-configured research prototype. It does not yet offer a zero-configuration investigation of arbitrary repositories. See the [operator runbook](docs/OPERATIONS.md) for production commands, prerequisites, recovery and reporting. A complete fresh-machine mission walkthrough is still pending validation.
+ARIMA is currently an operator-configured research prototype. It does not yet offer a zero-configuration investigation of arbitrary repositories. See the [operator runbook](docs/OPERATIONS.md) for production commands, prerequisites, recovery and reporting. Start with the [developer onboarding guide](docs/QUICKSTART.md) for command templates, prerequisites and troubleshooting. A complete fresh-machine mission walkthrough is still pending validation.
 
 ## Architecture
 
@@ -133,6 +133,7 @@ Investigation profiles include PyTransitions and python-semver. Development and 
 
 | Guide | Contents |
 | --- | --- |
+| [Developer quick start](docs/QUICKSTART.md) | Installation, workflow selection, investigation inputs and troubleshooting |
 | [Operator runbook](docs/OPERATIONS.md) | Production missions, recovery drills, reports and transport restrictions |
 | [Development verification](docs/OPERATIONS.md#development-verification) | Type checking, tests and pre-push checks |
 
