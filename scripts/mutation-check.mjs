@@ -14,6 +14,26 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SUITES = {
+  'repair-lifecycle': [
+    { id: "scheduler-accepts-unbaselined", file: "src/adapters/omega.ts",
+      from: "  if (current.state === 'CREATED' || current.state === 'PREFLIGHT') {\n    throw new Error('Mission has no durable baseline; refusing to schedule.');\n  }\n",
+      to: "", tests: ["repair-mission-lifecycle"] },
+    { id: "baseline-without-pytest-evidence", file: "src/m3/repair-mission-lifecycle.ts",
+      from: "if (!image || !pytest) throw new Error('Repair mission baseline evidence missing.');",
+      to: "if (!image || !pytest) { if (!image) throw new Error('Repair mission baseline evidence missing.'); return mission.state; }", tests: ["repair-mission-lifecycle"] },
+    { id: "baseline-skips-preflight", file: "src/m3/repair-mission-lifecycle.ts",
+      from: "  if (mission.state === 'CREATED') {",
+      to: "  if (mission.state === 'PREFLIGHT') {", tests: ["repair-mission-lifecycle"] },
+    { id: "rebaselines-later-states", file: "src/m3/repair-mission-lifecycle.ts",
+      from: "if (TERMINAL_STATES.has(mission.state) || (mission.state !== 'CREATED' && mission.state !== 'PREFLIGHT')) return mission.state;",
+      to: "if (TERMINAL_STATES.has(mission.state)) return mission.state;", tests: ["repair-mission-lifecycle"] },
+    { id: "unfinished-left-open", file: "src/m3/repair-mission-lifecycle.ts",
+      from: "  store.appendEvent(missionId, mission.seq, REPAIR_UNFINISHED_EVENT,",
+      to: "  if (missionId) return mission.state;\n  store.appendEvent(missionId, mission.seq, REPAIR_UNFINISHED_EVENT,", tests: ["repair-mission-lifecycle"] },
+    { id: "terminal-refinished", file: "src/m3/repair-mission-lifecycle.ts",
+      from: "  if (TERMINAL_STATES.has(mission.state)) return mission.state;\n  if (!canTransitionMissionState",
+      to: "  if (!canTransitionMissionState", tests: ["repair-mission-lifecycle"] },
+  ],
   'dev-accounting': [
     { id: "duplicate-reservation-refunded", file: "scripts/tirion-dev.mjs",
       from: "    if (reservations.length > 1) charged = Math.max(charged, reserved);\n",

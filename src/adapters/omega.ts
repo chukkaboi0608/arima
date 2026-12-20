@@ -510,6 +510,9 @@ export async function runScheduledMissionWorkflow(
   }
 
   let current = requirePinnedMission();
+  if (current.state === 'CREATED' || current.state === 'PREFLIGHT') {
+    throw new Error('Mission has no durable baseline; refusing to schedule.');
+  }
   if (TERMINAL_STATES.has(current.state)) {
     throw new Error(`Mission ${id} is already in terminal state ${current.state}.`);
   }

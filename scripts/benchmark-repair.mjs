@@ -28,6 +28,7 @@ const { loadPropertyApproval } = await d('m3/property-adjudication.js');
 const { approvedPropertyOracles } = await d('m3/property-approval.js');
 const { preflightDiscoveryTirion } = await d('local/production-discovery-tirion.js');
 const { runScheduledMissionWorkflow } = await d('adapters/omega.js');
+const { baselineRepairMission, finishRepairMission } = await d('m3/repair-mission-lifecycle.js');
 const { openMissionTaskJournal } = await d('adapters/omega-durable.js');
 const { devAccounting, runtimeSettlement } = await import(join(root, 'scripts/tirion-dev.mjs'));
 
@@ -180,6 +181,7 @@ try {
   const pools=approvedIds.map(id=>[...enumerateInstances(id,7,400)].slice(0,8).filter(i=>i.signature!==confirmed.instance.signature));
   const regression=[]; for (let k=0; regression.length<8 && k<8; k++) for (const pool of pools) if (regression.length<8 && pool[k]) regression.push(pool[k]);
   const images=new Map();
+  baselineRepairMission(store,missionId);
   const tasks=repairSource({ store,missionId,approval,oracles,evidenceMode:'production',confirmed:()=>[{...confirmed}],context:async()=>({ ports:{
     durableBlue:{ author:'tirion-runtime-blue',maxRequests:1,maxOutputTokens:16384,limits:{requestsPerMinute:6,tokensPerMinute:2000000,requestsPerDay:6},invoke:productionRepairBlue(inst,raw=>writePrivate(`raw-blue-receipt-${Date.now()}.json`,raw)) },
     buildImage:async(snapshot,s)=>{ requireContainerBudget(store,missionId,limits,1); const t=Date.now(),im=await buildCandidateTestImage(workspace,snapshot,s,binding); recordDockerTime(store,missionId,'image-build',Date.now()-t); images.set(im.imageId,im); return im; },
@@ -190,6 +192,7 @@ try {
   // exploration (the run-mission stage order). There is no exploration in this mission, so it closes at once.
   const scheduled=await runScheduledMissionWorkflow(store,{id:missionId,configSha256:mission.configSha256,baselineSha:mission.baselineSha,deadlineUtc:mission.deadlineUtc},{requestLimit:6,deadlineUtc:schedulerDeadlineUtc,dataClassification:'private'},{origin:'live',tasks:[],taskJournal:journal,signal:controller.signal,exploration:{refill:()=>[],afterExploration:()=>tasks.refill(4)},resources:()=>{ const disk=statfsSync(out); const bytes=['ledger.sqlite','ledger.sqlite-wal','ledger.omega-journal.sqlite'].reduce((n,f)=>{ try { return n+statSync(join(out,f)).size; } catch { return n; } },0); return {activeExperimentContainers:0,activeRepairWorkers:0,missionStorageBytes:bytes,freeDiskBytes:Number(disk.bavail)*Number(disk.bsize)}; }});
   void scheduled;
+  finishRepairMission(store,missionId);
 } catch(e) { failure=e; }
 finally {
   clearTimeout(timer); process.removeListener('SIGINT',abort); process.removeListener('SIGTERM',abort);
@@ -207,7 +210,7 @@ finally {
       if (settlement !== null) { const fd = openSync(LEDGER, 'a', 0o600); try { writeSync(fd, `${JSON.stringify(settlement)}\n`); fsyncSync(fd); } finally { closeSync(fd); } }
     } finally { closeSync(lock); rmSync(LOCK); }
   }
-  if (!failure && payload.terminalState === 'COMPLETED' && seededImage) {
+  if (!failure && terminal.includes(payload.terminalState) && seededImage) {
     // Owned-resource cleanup: the seeded image lifetime is resolved only by a verified removal.
     // The seeded image is removed through its owned lifetime (exact owned tag), which records the operation result.
     const ids=JSON.parse(store.listEventsOfKinds(missionId,['repair-mission.seeded-image']).at(-1).payload).operationIds;
