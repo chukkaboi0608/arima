@@ -4,7 +4,7 @@ import type { Finding, Invariant } from './contracts.js';
 import type { EvidenceMode, PropertyApproval } from './property-adjudication.js';
 import type { PropertyInstance } from './property-generator.js';
 import {
-  LOCAL_PASS_REASON, MAX_REPAIR_ATTEMPTS, REPAIR_PLANNED_EVENT, REPAIR_VERDICT_EVENT, repairBehavioralFinding,
+  DURABLE_BLUE_MODE, LOCAL_PASS_REASON, MAX_REPAIR_ATTEMPTS, REPAIR_PLANNED_EVENT, REPAIR_VERDICT_EVENT, repairBehavioralFinding,
   type BehavioralRepairInput, type BehavioralRepairPorts,
 } from './behavioral-repair.js';
 
@@ -66,7 +66,12 @@ export function repairSource(options: RepairSourceOptions): { refill(limit: numb
             try { return (JSON.parse(event.payload ?? 'null') as { findingId?: unknown } | null)?.findingId === finding.id; }
             catch { return false; }
           });
-          return plans.length === verdicts(finding.id).length ? 'not-started' : 'uncertain';
+          if (plans.length === verdicts(finding.id).length) return 'not-started';
+          // A durable-Blue attempt is safe to re-execute: the Judge resumes from its frozen candidate, or records
+          // blue-uncertain for an unresolved dispatch, and never calls Blue twice. Legacy attempts stay uncertain.
+          let latest: { blue?: unknown } | null = null;
+          try { latest = JSON.parse(plans.at(-1)?.payload ?? 'null') as { blue?: unknown } | null; } catch { latest = null; }
+          return latest?.blue === DURABLE_BLUE_MODE ? 'not-started' : 'uncertain';
         };
         const execute: NonNullable<ScheduledMissionTask['execute']> = async ({ signal }) => {
           const activeSignal = signal ?? new AbortController().signal;

@@ -201,7 +201,7 @@ test('the Judge generates its own challenge set, disjoint from regression and re
     assert.deepEqual(repairChallengeSet(f.input.finding, f.input.approval, exclude), challenge); // deterministic per finding
     let blueInput = '';
     f.setBlue(worktree => writeFileSync(join(worktree, 'transitions/core.py'), 'FIXED'));
-    const blue = f.ports.blue;
+    const blue = f.ports.blue!;
     f.ports.blue = async (input, s) => { blueInput = JSON.stringify(input); return blue(input, s); };
     await repairBehavioralFinding(f.input, f.ports, signal());
     const [planned] = [...eventsOfKinds(f.input.store, f.input.missionId, [REPAIR_PLANNED_EVENT])];

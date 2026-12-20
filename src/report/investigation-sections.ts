@@ -28,10 +28,18 @@ export interface RepairChecksView {
 }
 export interface RepairVerdictView {
   readonly seq: number; readonly findingId: string; readonly attempt: number; readonly decision: string; readonly reason: string;
-  readonly author: string | null; readonly authorKind: 'deterministic-fixture' | 'recorded-author' | 'none';
+  readonly author: string | null; readonly authorKind: 'deterministic-fixture' | 'recorded-author' | 'runtime-model' | 'none';
   readonly candidateTree: string | null; readonly changedPaths: readonly string[]; readonly checks: RepairChecksView | null;
   readonly planDigest: string | null; readonly evidenceProblem: string | null;
 }
+export interface RuntimeBlueView { readonly findingId: string; readonly attempt: number; readonly intentSeq: number; readonly operationId: string;
+  readonly promptSha256: string; readonly maxRequests: number; readonly author: string; readonly frozen: null | { readonly seq: number;
+    readonly sessionId: string | null; readonly receiptSha256: string; readonly editsDigest: string; readonly edits: number;
+    readonly candidateTree: string; readonly changedPaths: readonly string[]; readonly usage: null | { readonly providerAttempts: number; readonly inputTokens: number; readonly outputTokens: number } } }
+export interface RepairMissionView { readonly benchmark: string; readonly classification: 'planted-behavioural-defect' | 'unknown';
+  readonly limits: { readonly maxContainers: number; readonly maxDockerMs: number; readonly maxWallMs: number };
+  readonly containers: { readonly dispatched: number; readonly executed: number; readonly reconciled: readonly { readonly seq: number; readonly timeUtc: string; readonly owner: string; readonly result: string }[] };
+  readonly dockerMs: number; readonly reconciliationRuns: number; readonly stops: number; readonly seededImageRemoved: boolean | null }
 export interface PropertyCoverageRow {
   readonly kind: 'property-based'; readonly propertyId: string; readonly planned: number; readonly plannerExhausted: boolean;
   readonly adjudicated: number; readonly violations: number;
@@ -58,7 +66,9 @@ export interface InvestigationSections {
     readonly distinctBehaviourKeys: number; readonly distinctDefects: { readonly value: number | null; readonly basis: string };
     readonly recordedRuns: number; readonly dossiers: readonly FindingDossier[]; readonly dossiersOmitted: number;
   };
-  readonly repairs: { readonly verdicts: readonly RepairVerdictView[]; readonly deferred: number };
+  readonly repairs: { readonly verdicts: readonly RepairVerdictView[]; readonly deferred: number;
+    readonly runtimeBlue?: readonly RuntimeBlueView[]; readonly mission?: RepairMissionView };
+
   readonly coverage: { readonly property: readonly PropertyCoverageRow[]; readonly contract: readonly ContractCoverageRow[] };
   readonly contractDiscovery: {
     readonly batches: readonly DiscoveryBatchView[]; readonly proposalsRecorded: number; readonly approvals: 'not-recorded-in-ledger';
@@ -90,6 +100,7 @@ const PAGE = 500;
 const MAX_LISTED = 200;
 const VIOLATION = new Set(['verified', 'suspected']);
 const RECOVERY_KINDS = new Set(['mission.task-recovery', 'mission.task-reconciled', 'mission.task-uncertain', 'mission.degraded',
+  'repair-mission.container-reconciled', 'repair-mission.reconciled',
   'investigation-mission.container-reconciled',
   'mission.intervention', 'mission.held-resource-unreleased', 'mission.stage-deferred']);
 const PROJECTED_KINDS = new Set(['benchmark.seeded', 'm3.property-adjudicated', 'mission.discovery-adjudicated', 'm3.exploration-planned',
@@ -97,7 +108,9 @@ const PROJECTED_KINDS = new Set(['benchmark.seeded', 'm3.property-adjudicated', 
   'contract.experiment-exhausted', 'discovery.batch-settled', 'discovery.proposal', 'mission.discovery-image',
   'mission.property-approval', 'investigation-mission.configured', 'investigation-mission.contracts', 'investigation-mission.image',
   'investigation-mission.container-dispatched', 'investigation-mission.container', 'investigation-mission.container-reconciled',
-  'investigation-mission.stopped', 'contract.selection']);
+  'investigation-mission.stopped', 'contract.selection', 'm3.repair-blue-intent', 'm3.repair-candidate-frozen',
+  'repair-mission.configured', 'repair-mission.container-dispatched', 'repair-mission.container', 'repair-mission.container-reconciled',
+  'repair-mission.docker-time', 'repair-mission.reconciled', 'repair-mission.stopped', 'repair-mission.seeded-image-removed']);
 const SEEDED_BASIS = 'seeded-benchmark: one planted defect per seed';
 const UNGROUPED_BASIS = 'not determined: grouping violation instances into defects requires human root-cause review';
 
@@ -125,7 +138,7 @@ function checksOf(value: unknown): RepairChecksView | null {
 }
 function authorKind(author: string | null): RepairVerdictView['authorKind'] {
   if (author === null) return 'none';
-  return author.startsWith('benchmark-fixture-') ? 'deterministic-fixture' : 'recorded-author';
+  return author === 'tirion-runtime-blue' ? 'runtime-model' : author.startsWith('benchmark-fixture-') ? 'deterministic-fixture' : 'recorded-author';
 }
 
 interface Row { readonly seq: number; readonly kind: string; readonly timeUtc: string }
@@ -172,6 +185,13 @@ class Projection {
   private readonly dossiers: FindingDossier[] = [];
   private readonly verdicts: RepairVerdictView[] = [];
   private readonly plans: RepairPlanView[] = [];
+  private readonly runtimeIntents: RuntimeBlueView[] = [];
+  private readonly frozenByKey = new Map<string, RuntimeBlueView['frozen']>();
+  private missionConfigured: { benchmark: string; limits: RepairMissionView['limits'] } | null = null;
+  private missionSeedClass: RepairMissionView['classification'] = 'unknown';
+  private missionDispatched = 0; private missionExecuted = 0; private missionDockerMs = 0; private missionReconciliationRuns = 0; private missionStops = 0;
+  private missionReconciled: RepairMissionView['containers']['reconciled'][number][] = [];
+  private missionImageRemoved: boolean | null = null;
   private readonly batches: DiscoveryBatchView[] = [];
   private adjudications = 0;
   private violations = 0;
@@ -195,6 +215,7 @@ class Projection {
     if (p.seededDefect !== true || p.upstream !== false || !isString(p.benchmark) || !isString(p.seedSha256)) return false;
     this.benchmarks.add(p.benchmark);
     this.seeds.add(p.seedSha256);
+    if (p.seededDefect === true && p.upstream === false) this.missionSeedClass = 'planted-behavioural-defect';
     return true;
   }
   private onAdjudicated(row: Row, p: Obj): boolean {
@@ -233,6 +254,30 @@ class Projection {
     if (p.kind === 'planned') tally.planned++;
     else tally.exhausted = true;
     if (isString(p.plannerDigest)) this.plannerDigests.add(redactReportText(p.plannerDigest, 512));
+    return true;
+  }
+  private onRuntimeIntent(row: Row, p: Obj): boolean {
+    if (!isString(p.findingId) || !isCount(p.attempt) || !isString(p.operationId) || !/^[0-9a-f]{64}$/u.test(String(p.promptSha256)) ||
+        !isCount(p.maxRequests) || !isString(p.author)) return false;
+    this.runtimeIntents.push({ findingId: redactReportText(p.findingId, 512), attempt: p.attempt, intentSeq: row.seq,
+      operationId: redactReportText(p.operationId, 512), promptSha256: redactReportText(p.promptSha256 as string, 512),
+      maxRequests: p.maxRequests, author: redactReportText(p.author, 512), frozen: null }); return true;
+  }
+  private onRuntimeFrozen(row: Row, p: Obj): boolean {
+    if (!isString(p.findingId) || !isCount(p.attempt) || !isString(p.operationId) || !isString(p.sessionId) && p.sessionId !== null ||
+        !/^[0-9a-f]{64}$/u.test(String(p.receiptSha256)) || !/^[0-9a-f]{64}$/u.test(String(p.editsDigest)) ||
+        !Array.isArray(p.edits) || !isString(p.candidateTree) || !/^[0-9a-f]{64}$/u.test(p.candidateTree) ||
+        !Array.isArray(p.changedPaths) || !p.changedPaths.every(isString)) return false;
+    let usage: RuntimeBlueView['frozen'] extends infer F ? (F extends { usage: infer U } ? U : never) : never = null;
+    if (p.usage !== null) {
+      if (!isObject(p.usage) || !isCount(p.usage.providerAttempts) || !isCount(p.usage.inputTokens) || !isCount(p.usage.outputTokens)) return false;
+      usage = { providerAttempts: p.usage.providerAttempts, inputTokens: p.usage.inputTokens, outputTokens: p.usage.outputTokens };
+    }
+    const frozen = { seq: row.seq, sessionId: p.sessionId === null ? null : redactReportText(p.sessionId, 512),
+      receiptSha256: redactReportText(p.receiptSha256 as string, 512), editsDigest: redactReportText(p.editsDigest as string, 512), edits: p.edits.length,
+      candidateTree: redactReportText(p.candidateTree, 512), changedPaths: p.changedPaths.map(x => redactReportText(x, 512)), usage };
+    const intent = this.runtimeIntents.find(x => x.findingId === redactReportText(p.findingId as string, 512) && x.attempt === p.attempt && x.operationId === redactReportText(p.operationId as string, 512));
+    if (intent) (intent as { frozen: typeof frozen | null }).frozen = frozen;
     return true;
   }
   private onRepairPlanned(p: Obj): boolean {
@@ -297,6 +342,23 @@ class Projection {
       case 'm3.exploration-planned': return this.onPlanned(p);
       case 'm3.repair-planned': return this.onRepairPlanned(p);
       case 'm3.repair-verdict': return this.onRepairVerdict(row, p);
+      case 'm3.repair-blue-intent': return this.onRuntimeIntent(row, p);
+      case 'm3.repair-candidate-frozen': return this.onRuntimeFrozen(row, p);
+      case 'repair-mission.configured':
+        if (!isString(p.benchmark) || !isObject(p.limits) || !isCount(p.limits.maxContainers) || !isCount(p.limits.maxDockerMs) || !isCount(p.limits.maxWallMs)) return false;
+        this.missionConfigured = { benchmark: redactReportText(p.benchmark, 512), limits: { maxContainers: p.limits.maxContainers,
+          maxDockerMs: p.limits.maxDockerMs, maxWallMs: p.limits.maxWallMs } }; return true;
+      case 'repair-mission.container-dispatched': this.missionDispatched++; return true;
+      case 'repair-mission.container': this.missionExecuted++; if (isCount(p.ms)) this.missionDockerMs += p.ms; return true;
+      case 'repair-mission.docker-time': if (!isCount(p.ms)) return false; this.missionDockerMs += p.ms; return true;
+      case 'repair-mission.container-reconciled':
+        if (!isString(p.owner) || !isString(p.result)) return false;
+        this.missionReconciled.push({ seq: row.seq, timeUtc: row.timeUtc, owner: redactReportText(p.owner.slice(0, 12), 512), result: redactReportText(p.result, 512) }); return true;
+      case 'repair-mission.reconciled':
+        if (!isObject(p) || !Array.isArray(p.containers) || !p.containers.every(item => isObject(item) && isString(item.owner) && isString(item.result))) return false;
+        this.missionReconciliationRuns++; return true;
+      case 'repair-mission.stopped': this.missionStops++; return true;
+      case 'repair-mission.seeded-image-removed': if (typeof p.removed !== 'boolean') return false; this.missionImageRemoved = p.removed; return true;
       case 'm3.repair-deferred': this.deferred++; return true;
       case 'contract.experiment-planned':
       case 'contract.experiment-result':
@@ -397,7 +459,12 @@ class Projection {
         distinctDefects: seeded ? { value: this.seeds.size, basis: SEEDED_BASIS } : { value: null, basis: UNGROUPED_BASIS },
         recordedRuns: this.recordedRuns, dossiers: this.dossiers.slice(0, MAX_LISTED),
         dossiersOmitted: Math.max(0, this.dossiers.length - MAX_LISTED) },
-      repairs: { verdicts: this.verdicts, deferred: this.deferred },
+      repairs: { verdicts: this.verdicts, deferred: this.deferred,
+        ...(this.runtimeIntents.length ? { runtimeBlue: this.runtimeIntents } : {}),
+        ...(this.missionConfigured ? { mission: { benchmark: this.missionConfigured.benchmark, classification: this.missionSeedClass,
+          limits: this.missionConfigured.limits,
+          containers: { dispatched: this.missionDispatched, executed: this.missionExecuted, reconciled: this.missionReconciled }, dockerMs: this.missionDockerMs,
+          reconciliationRuns: this.missionReconciliationRuns, stops: this.missionStops, seededImageRemoved: this.missionImageRemoved } } : {}) },
       coverage: { property, contract },
       contractDiscovery: { batches: this.batches, proposalsRecorded: this.proposals, approvals: 'not-recorded-in-ledger' },
       contractExploration: { experiments: [...this.contracts.values()].reduce((total, c) => total + c.planned, 0),

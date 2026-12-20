@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { EMPTY_SHA256 } from '../adapters/baseline-pytest-plan.js';
-import { eventsOfKinds, type LedgerStore } from '../ledger/store.js';
+import { eventsOfKinds, intentDescriptorSha256, type InferenceAttempt, type InferenceBudgetLimits, type InferenceUsage, type LedgerStore } from '../ledger/store.js';
+import { reserveTokenUpperBound } from '../adapters/inference.js';
+import { applyRepairEdits, buildRepairPrompt, parseRepairEdits, RepairEditError, repairEditsDigest, type RepairEdit } from './repair-edits.js';
+import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import type { CapturedSnapshot } from '../local/snapshot-baseline.js';
 import { buildCandidate, integrityFailure } from '../m2/candidate.js';
 import { digest } from '../m2/contracts.js';
@@ -11,6 +15,17 @@ import { enumerateInstances, INSTANCE_PROPERTY_IDS, type InstancePropertyId, typ
 
 export const REPAIR_PLANNED_EVENT = 'm3.repair-planned';
 export const REPAIR_VERDICT_EVENT = 'm3.repair-verdict';
+export const REPAIR_BLUE_INTENT_EVENT = 'm3.repair-blue-intent';
+export const REPAIR_CANDIDATE_FROZEN_EVENT = 'm3.repair-candidate-frozen';
+export const DURABLE_BLUE_MODE = 'durable-edits-v1';
+export interface BlueReceipt { readonly outcome: 'completed' | 'provider-failure' | 'invalid-receipt'; readonly text: string;
+  readonly sessionId: string | null; readonly usage: InferenceUsage | null; readonly problems: readonly string[];
+  readonly evidenceSha256: string }
+export interface DurableBlue {
+  readonly author: string; readonly maxRequests: number; readonly maxOutputTokens: number; readonly limits: InferenceBudgetLimits;
+  invoke(prompt: string, maxRequests: number, signal: AbortSignal): Promise<BlueReceipt>;
+  nowMs?(): number;
+}
 export const MAX_REPAIR_ATTEMPTS = 2;
 /** A candidate that passes every local check still has no remote gate: it is never `verified` here. */
 export const LOCAL_PASS_REASON = 'remote-gate-not-run';
@@ -26,8 +41,9 @@ export interface PytestOutcome {
 }
 export interface BehavioralRepairPorts {
   /** Blue edits files inside `worktree` only. Its output is untrusted; the Judge checks everything. */
-  blue(input: Readonly<{ worktree: string; finding: Finding; propertyStatement: string; reproduction: string;
+  blue?(input: Readonly<{ worktree: string; finding: Finding; propertyStatement: string; reproduction: string;
     editable: readonly string[]; attempt: number }>, signal: AbortSignal): Promise<{ readonly author: string }>;
+  readonly durableBlue?: DurableBlue;
   /** Builds an image from frozen files; returns its ID and a cleanup that is safe to retry. */
   buildImage(snapshot: CapturedSnapshot, signal: AbortSignal): Promise<{ readonly imageId: string; cleanup(): Promise<void> }>;
   runPair(imageId: string, instance: PropertyInstance, seeds: readonly [number, number], signal: AbortSignal):
@@ -65,7 +81,7 @@ export interface BehavioralRepairResult {
 
 /** Every reason the Judge can record, with the only decision it may carry. */
 const REASONS: Readonly<Record<string, RepairDecision>> = {
-  'not-reproduced': 'blocked', 'invalid-evidence': 'blocked', 'blue-failed': 'blocked', [LOCAL_PASS_REASON]: 'blocked',
+  'not-reproduced': 'blocked', 'invalid-evidence': 'blocked', 'blue-failed': 'blocked', 'blue-uncertain': 'blocked', [LOCAL_PASS_REASON]: 'blocked',
   'candidate-integrity': 'rejected', 'protected-files-changed': 'rejected', 'out-of-scope-edit': 'rejected', 'not-fixed': 'rejected',
   'regression-suite': 'rejected', 'behavioural-regression': 'rejected', 'challenge-failed': 'rejected',
 };
@@ -154,6 +170,7 @@ function repairHistory(store: LedgerStore, missionId: string, findingId: string,
 export async function repairBehavioralFinding(input: BehavioralRepairInput, ports: BehavioralRepairPorts,
   signal: AbortSignal): Promise<BehavioralRepairResult> {
   const { store, missionId, finding, instance } = input;
+  if ((ports.blue === undefined) === (ports.durableBlue === undefined)) throw new Error('Exactly one Blue port is required.');
   const noChecks: RepairChecks = { baselineReproduced: false, candidateFixed: false, scope: false, integrity: false, pytest: false,
     regression: { total: 0, held: 0 }, challenge: { total: 0, held: 0 } };
   const unplanned = (reason: string) => freeze({ findingId: finding.id, attempt: 0, decision: 'blocked', reason, author: null,
@@ -194,7 +211,8 @@ export async function repairBehavioralFinding(input: BehavioralRepairInput, port
   const plan = { findingId: finding.id, attempt, reproductionKey, regressionKeys,
     challengeSeed: challenge.seed, challengeKeys: challenge.instances.map(i => i.signature), seeds: [...input.seeds],
     evidenceMode: input.evidenceMode, baselineTree: input.baseline.treeDigest, baselineImageId: input.baselineImageId,
-    baselinePytest: { passedSha256: base.passedSha256, skippedSha256: base.skippedSha256 } };
+    baselinePytest: { passedSha256: base.passedSha256, skippedSha256: base.skippedSha256 },
+    ...(ports.durableBlue ? { blue: DURABLE_BLUE_MODE } : {}) };
   const prior = history.plans.find(p => p.attempt === attempt);
   if (prior && canonicalJson(prior.body) !== canonicalJson(plan)) throw new Error('Repair plan differs from the recorded plan.');
   signal.throwIfAborted();
@@ -237,15 +255,124 @@ export async function repairBehavioralFinding(input: BehavioralRepairInput, port
 
   // 2. Blue authors an isolated candidate; scope and protected-file integrity are checked on the captured tree.
   let candidate: Awaited<ReturnType<typeof buildCandidate>>;
-  try {
-    candidate = await buildCandidate(input.scratch, input.baseline, input.editable, input.contractPaths, async worktree => {
-      author = (await ports.blue({ worktree, finding, propertyStatement: input.oracle.statement,
-        reproduction: canonicalJson({ spec: instance.spec, opIndex: instance.opIndex, expected: derived }),
-        editable: input.editable, attempt }, signal)).author;
-    });
-  } catch (error) {
-    signal.throwIfAborted(); // an abort propagates; it is not a verdict
-    return integrityFailure(error) ? decide('rejected', 'candidate-integrity') : decide('blocked', 'blue-failed');
+  const reproduction = canonicalJson({ spec: instance.spec, opIndex: instance.opIndex, expected: derived });
+  if (!ports.durableBlue) {
+    try {
+      candidate = await buildCandidate(input.scratch, input.baseline, input.editable, input.contractPaths, async worktree => {
+        author = (await ports.blue!({ worktree, finding, propertyStatement: input.oracle.statement,
+          reproduction, editable: input.editable, attempt }, signal)).author;
+      });
+    } catch (error) {
+      signal.throwIfAborted(); // an abort propagates; it is not a verdict
+      return integrityFailure(error) ? decide('rejected', 'candidate-integrity') : decide('blocked', 'blue-failed');
+    }
+  } else {
+    // Durable runtime Blue. Ledger problems (invalidRecord) and aborts propagate; they are never verdicts.
+    const blue = ports.durableBlue;
+    const opId = `repair-blue-${sha256(`${finding.id}:${attempt}`).slice(0, 32)}`;
+    const sources = new Map<string, string>();
+    for (const path of input.editable) {
+      const file = input.baseline.files.find(f => f.path === path);
+      if (file) sources.set(path, file.readBytes().toString('utf8'));
+    }
+    let intent: Record<string, unknown> | undefined, frozen: Record<string, unknown> | undefined;
+    let intentSeq = 0, frozenSeq = 0;
+    for (const event of eventsOfKinds(store, missionId, [REPAIR_BLUE_INTENT_EVENT, REPAIR_CANDIDATE_FROZEN_EVENT])) {
+      let raw: unknown;
+      try { raw = JSON.parse(event.payload ?? 'null'); } catch { invalidRecord(); }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalidRecord();
+      const v = raw as Record<string, unknown>;
+      if (v.findingId !== finding.id || v.attempt !== attempt) continue;
+      if (v.planDigest !== planDigest || v.reproductionKey !== reproductionKey || v.operationId !== opId ||
+          typeof v.author !== 'string') invalidRecord();
+      if (event.kind === REPAIR_BLUE_INTENT_EVENT) {
+        if (intent || !hex64(v.promptSha256) || !Number.isInteger(v.maxRequests)) invalidRecord();
+        intent = v; intentSeq = event.seq;
+      } else {
+        if (frozen || !Array.isArray(v.edits) || !hex64(v.editsDigest) || !hex64(v.candidateTree)) invalidRecord();
+        frozen = v; frozenSeq = event.seq;
+      }
+    }
+    if (frozen && (!intent || intentSeq >= frozenSeq)) invalidRecord();
+    /** Validates the whole edit set, then writes it into an isolated workspace; the tree digest is computed independently. */
+    const materialize = (edits: readonly RepairEdit[]) => {
+      const changed = applyRepairEdits(sources, edits);
+      return buildCandidate(input.scratch, input.baseline, input.editable, input.contractPaths, async worktree => {
+        for (const [path, text] of changed) writeFileSync(join(worktree, path), text, 'utf8');
+      });
+    };
+    if (frozen) {
+      // Resume: the frozen candidate is rebuilt from its recorded edits and must reproduce the recorded tree exactly.
+      author = frozen.author as string;
+      try {
+        const edits = parseRepairEdits(JSON.stringify({ edits: frozen.edits }), input.editable);
+        if (repairEditsDigest(edits) !== frozen.editsDigest) throw new Error('edits digest');
+        candidate = await materialize(edits);
+        if (candidate.tree !== frozen.candidateTree) throw new Error('candidate tree');
+      } catch {
+        evidenceProblem = 'frozen-candidate-mismatch';
+        return decide('rejected', 'candidate-integrity');
+      }
+    } else if (intent) {
+      // Dispatched, outcome unknown: never call Blue again. A reservation still open stays charged as unknown.
+      if (store.listInferenceAttempts(missionId).some((a: InferenceAttempt) => a.id === opId && a.status === 'reserved')) {
+        store.settleInferenceAttempt(missionId, opId, 'unknown');
+      }
+      evidenceProblem = 'blue-outcome-unknown';
+      return decide('blocked', 'blue-uncertain');
+    } else {
+      const files = [...sources].map(([path, source]) => ({ path, source }));
+      const prompt = buildRepairPrompt({ findingId: finding.id, propertyId: instance.propertyId,
+        propertyStatement: input.oracle.statement, expected: finding.expected, observed: finding.observed, reproduction, attempt, files });
+      signal.throwIfAborted(); // nothing is reserved or recorded once the mission is stopping
+      try {
+        store.reserveInferenceAttempt(missionId, opId, reserveTokenUpperBound(prompt, blue.maxOutputTokens), blue.limits,
+          blue.nowMs?.() ?? Date.now(), blue.maxRequests);
+      } catch {
+        evidenceProblem = 'inference-budget';
+        return decide('blocked', 'blue-failed');
+      }
+      const promptSha256 = sha256(prompt);
+      append(REPAIR_BLUE_INTENT_EVENT, { findingId: finding.id, attempt, reproductionKey, planDigest, operationId: opId,
+        promptSha256, maxRequests: blue.maxRequests, author: blue.author });
+      const kind = 'repair.blue';
+      const descriptor = { findingId: finding.id, attempt, planDigest, promptSha256, maxRequests: blue.maxRequests };
+      store.recordIntent(missionId, store.getMission(missionId)!.seq,
+        { id: opId, kind, requestSha256: intentDescriptorSha256(missionId, { id: opId, kind }, descriptor) }, descriptor);
+      signal.throwIfAborted();
+      let receipt: BlueReceipt;
+      try { receipt = await blue.invoke(prompt, blue.maxRequests, signal); }
+      catch (error) { store.settleInferenceAttempt(missionId, opId, 'unknown'); throw error; }
+      store.settleInferenceAttempt(missionId, opId, receipt.outcome === 'completed' ? 'succeeded' : receipt.usage ? 'failed' : 'unknown',
+        receipt.usage ?? undefined);
+      store.recordResult(missionId, store.getMission(missionId)!.seq, opId, receipt.sessionId ?? `none-${receipt.outcome}`);
+      if (receipt.outcome !== 'completed' || receipt.problems.length > 0 ||
+          (receipt.usage !== null && receipt.usage.providerAttempts > blue.maxRequests)) {
+        evidenceProblem = `blue:${receipt.outcome}${receipt.problems.length ? `:${receipt.problems.join(',')}` : ''}`;
+        return decide('blocked', 'blue-failed');
+      }
+      let edits: readonly RepairEdit[];
+      try {
+        edits = parseRepairEdits(receipt.text, input.editable);
+        applyRepairEdits(sources, edits);
+      } catch (error) {
+        if (!(error instanceof RepairEditError)) throw error;
+        evidenceProblem = `edits:${error.problem}`;
+        return error.problem === 'out-of-scope' ? decide('rejected', 'out-of-scope-edit') : decide('rejected', 'candidate-integrity');
+      }
+      author = blue.author;
+      try { candidate = await materialize(edits); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (integrityFailure(error)) return decide('rejected', 'candidate-integrity');
+        throw error;
+      }
+      // Frozen before any verification: a resume rebuilds exactly this candidate and never calls Blue again.
+      append(REPAIR_CANDIDATE_FROZEN_EVENT, { findingId: finding.id, attempt, reproductionKey, planDigest, operationId: opId,
+        author, sessionId: receipt.sessionId, promptSha256, receiptSha256: receipt.evidenceSha256, usage: receipt.usage, edits,
+        editsDigest: repairEditsDigest(edits), candidateTree: candidate.tree, changedPaths: candidate.changedPaths,
+        integrity: candidate.integrity, scope: candidate.scope });
+    }
   }
   candidateTree = candidate.tree;
   changedPaths = candidate.changedPaths;
