@@ -21,6 +21,7 @@ export type StepRecord =
   | { readonly kind: 'exception'; readonly type: string; readonly message: string };
 export type BlackBoxDockerExec = (command: BaselineDockerCommand, args: readonly string[], options: BaselineDockerExecOptions) => Promise<BaselineDockerExecResult>;
 export const INVOCATION_RUNNER_VERSION = 'py-invoke-v1';
+export const INVOCATION_RUNNER_VERSION_ROOTS = 'py-invoke-v2';
 const IMAGE = /^sha256:[a-f0-9]{64}$/u;
 const MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/u;
 const IDENT = /^[A-Za-z][A-Za-z0-9_]*$/u;
@@ -182,11 +183,20 @@ export function parseInvocationPlan(raw: string): InvocationPlan {
   } catch { throw new Error('Invalid invocation plan.'); }
 }
 
-export function buildInvocationScript(plan: InvocationPlan): string {
+export function validImportRoots(roots: readonly string[]): void {
+  if (!Array.isArray(roots) || roots.length < 1 || roots.length > 4 || new Set(roots).size !== roots.length ||
+      roots.some(root => typeof root !== 'string' || !/^\/work(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){1,4}$/u.test(root) ||
+        root.split('/').some(segment => segment === '.' || segment === '..'))) throw new Error('Invalid import roots.');
+}
+
+export function buildInvocationScript(plan: InvocationPlan, importRoots: readonly string[] = []): string {
   const checked = parseInvocationPlan(JSON.stringify(plan));
   const data = Buffer.from(JSON.stringify(checked), 'utf8').toString('base64');
   if (!/^[A-Za-z0-9+/=]+$/u.test(data)) throw new Error('Invalid invocation plan.');
-  return SCRIPT.replace('__PAYLOAD__', data);
+  const script = SCRIPT.replace('__PAYLOAD__', data);
+  if (importRoots.length === 0) return script;
+  validImportRoots(importRoots);
+  return `import sys\nsys.path[:0] = ${JSON.stringify(importRoots)}\n${script}`;
 }
 
 export function parseInvocationOutput(stdout: string, steps: number): readonly StepRecord[] {
@@ -202,22 +212,23 @@ export function parseInvocationOutput(stdout: string, steps: number): readonly S
 }
 
 type DockerPlan = { containerName: string; owner: string; timeoutMs: number; createArgs: readonly string[]; payloadBytes: Uint8Array };
-function dockerPlan(imageId: string, plan: InvocationPlan, timeoutMs: number, owner: string): DockerPlan {
+function dockerPlan(imageId: string, plan: InvocationPlan, timeoutMs: number, owner: string, importRoots: readonly string[] = []): DockerPlan {
   if (!IMAGE.test(imageId) || !Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 30_000) throw new Error('Invalid invocation Docker plan.');
   const containerName = `arima-invoke-${owner}`;
-  return { containerName, owner, timeoutMs, payloadBytes: Buffer.from(buildInvocationScript(plan)), createArgs: ['create', '--name', containerName, '--label', `arima.invoke-owner=${owner}`, '--pull=never', '--network=none', '--read-only', '--ipc=none', '--user=65534:65534', '--workdir=/work', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,uid=65534,gid=65534,mode=0700', '--interactive', '--entrypoint=/usr/local/bin/python', imageId, '-I', '-B', '-S', '-'] };
+  return { containerName, owner, timeoutMs, payloadBytes: Buffer.from(buildInvocationScript(plan, importRoots)), createArgs: ['create', '--name', containerName, '--label', `arima.invoke-owner=${owner}`, '--pull=never', '--network=none', '--read-only', '--ipc=none', '--user=65534:65534', '--workdir=/work', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=2', '--memory=2g', '--memory-swap=2g', '--pids-limit=128', '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,uid=65534,gid=65534,mode=0700', '--interactive', '--entrypoint=/usr/local/bin/python', imageId, '-I', '-B', '-S', '-'] };
 }
-export async function runInvocationInDocker(options: { imageId: string; plan: InvocationPlan; timeoutMs?: number; signal?: AbortSignal; docker?: BlackBoxDockerExec }): Promise<{ readonly status: 'pass' | 'timeout' | 'infra_error'; readonly steps: readonly StepRecord[]; readonly runnerVersion: string }> {
+export async function runInvocationInDocker(options: { imageId: string; plan: InvocationPlan; timeoutMs?: number; signal?: AbortSignal; docker?: BlackBoxDockerExec; importRoots?: readonly string[] }): Promise<{ readonly status: 'pass' | 'timeout' | 'infra_error'; readonly steps: readonly StepRecord[]; readonly runnerVersion: string }> {
   const docker = options.docker ?? execBaselineDocker;
-  const plan = dockerPlan(options.imageId, options.plan, options.timeoutMs ?? 10_000, randomBytes(16).toString('hex'));
+  const plan = dockerPlan(options.imageId, options.plan, options.timeoutMs ?? 10_000, randomBytes(16).toString('hex'), options.importRoots);
+  const runnerVersion = options.importRoots && options.importRoots.length > 0 ? INVOCATION_RUNNER_VERSION_ROOTS : INVOCATION_RUNNER_VERSION;
   const created = await docker('create', plan.createArgs.slice(1), { timeoutMs: 10_000, stdoutLimitBytes: 4096, stderrLimitBytes: 4096, signal: options.signal });
-  if (!created.ok) return { status: created.timedOut ? 'timeout' : 'infra_error', steps: [], runnerVersion: INVOCATION_RUNNER_VERSION };
+  if (!created.ok) return { status: created.timedOut ? 'timeout' : 'infra_error', steps: [], runnerVersion };
   return withBaselineCleanup(async () => {
     const started = await docker('start', ['--attach', '--interactive', plan.containerName], { timeoutMs: plan.timeoutMs, stdin: plan.payloadBytes, stdoutLimitBytes: 64 * 1024, stderrLimitBytes: 4096, signal: options.signal });
-    if (started.timedOut || started.aborted) return { status: 'timeout', steps: [], runnerVersion: INVOCATION_RUNNER_VERSION };
-    if (!started.ok || started.stdout.truncated) return { status: 'infra_error', steps: [], runnerVersion: INVOCATION_RUNNER_VERSION };
-    try { return { status: 'pass', steps: parseInvocationOutput(started.stdout.bytes.toString('utf8'), options.plan.steps.length), runnerVersion: INVOCATION_RUNNER_VERSION }; }
-    catch { return { status: 'infra_error', steps: [], runnerVersion: INVOCATION_RUNNER_VERSION }; }
+    if (started.timedOut || started.aborted) return { status: 'timeout', steps: [], runnerVersion };
+    if (!started.ok || started.stdout.truncated) return { status: 'infra_error', steps: [], runnerVersion };
+    try { return { status: 'pass', steps: parseInvocationOutput(started.stdout.bytes.toString('utf8'), options.plan.steps.length), runnerVersion }; }
+    catch { return { status: 'infra_error', steps: [], runnerVersion }; }
   }, async () => {
     await docker('kill', [plan.containerName], { timeoutMs: 5000, stdoutLimitBytes: 1024, stderrLimitBytes: 1024 }).catch(() => undefined);
     await docker('rm', ['--force', plan.containerName], { timeoutMs: 5000, stdoutLimitBytes: 1024, stderrLimitBytes: 1024 }).catch(() => undefined);

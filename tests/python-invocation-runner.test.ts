@@ -91,3 +91,30 @@ test('the script re-validates the plan itself: a forbidden plan injected past Ty
     assert.doesNotMatch(result.stdout, /ARIMA_INVOKE_V1/u);
   }
 });
+
+test('supports validated optional import roots', () => {
+  assert.equal(buildInvocationScript(plan), buildInvocationScript(plan, []));
+  assert.equal(buildInvocationScript(plan).includes('sys.path'), false);
+  const rooted = buildInvocationScript(plan, ['/work/src']);
+  assert.ok(rooted.startsWith('import sys\nsys.path[:0] = ["/work/src"]\n'));
+  assert.ok(rooted.endsWith(buildInvocationScript(plan)));
+  for (const roots of [['/work'], ['/work/../etc'], ['/work/./x'], ['/tmp/x'], ['/work/src', '/work/src'],
+    ['/work/a', '/work/b', '/work/c', '/work/d', '/work/e']]) {
+    assert.throws(() => buildInvocationScript(plan, roots), /Invalid import roots/u);
+  }
+});
+
+test('adds container resource limits and reports rooted runner version', async () => {
+  const createArgs: string[] = [];
+  const docker: BlackBoxDockerExec = async (command, args) => {
+    if (command === 'create') createArgs.push(...args);
+    return { ok: true, exitCode: 0, exitSignal: null, timedOut: false, aborted: false,
+      stdout: { bytes: command === 'start' ? Buffer.from('ARIMA_INVOKE_V1 [{"kind":"value","type":"builtins.int","value":1}]\n') : Buffer.alloc(0), truncated: false },
+      stderr: { bytes: Buffer.alloc(0), truncated: false } };
+  };
+  const rooted = await runInvocationInDocker({ imageId: `sha256:${'a'.repeat(64)}`, plan: { schemaVersion: 1, modules: ['builtins'], steps: [{ call: 'builtins.int', args: [1] }] }, docker, importRoots: ['/work/src'] });
+  assert.equal(rooted.runnerVersion, 'py-invoke-v2');
+  for (const limit of ['--cpus=2', '--memory=2g', '--memory-swap=2g', '--pids-limit=128']) assert.ok(createArgs.includes(limit));
+  const plain = await runInvocationInDocker({ imageId: `sha256:${'a'.repeat(64)}`, plan: { schemaVersion: 1, modules: ['builtins'], steps: [{ call: 'builtins.int', args: [1] }] }, docker });
+  assert.equal(plain.runnerVersion, 'py-invoke-v1');
+});
