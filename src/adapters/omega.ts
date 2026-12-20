@@ -339,6 +339,9 @@ export interface ScheduledMissionOptions {
      * same admission path. */
     afterExploration?: () => readonly ScheduledMissionTask[];
   }>;
+  /** Adaptive (AI-proposed) investigation, offered only after exploration and every post-exploration stage are done and
+   * when none of its own tasks is outstanding. An empty batch ends the stage. */
+  readonly adaptive?: Readonly<{ next: () => readonly ScheduledMissionTask[] }>;
   readonly resources: () => ResourceSnapshot;
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
@@ -831,6 +834,8 @@ export async function runScheduledMissionWorkflow(
             let explorationDone = false;
             const afterIds = new Set<string>();
             let afterDone = false;
+            const adaptiveIds = new Set<string>();
+            let adaptiveDone = false;
             const outstandingOf = (ids: ReadonlySet<string>) => [...ids].filter(taskId => {
               const pendingTask = taskById.get(taskId);
               if (!pendingTask) return false;
@@ -871,6 +876,20 @@ export async function runScheduledMissionWorkflow(
                     throw new Error('Invalid post-exploration task.');
                   }
                   afterIds.add(task.id);
+                  await admitTask(task);
+                }
+              }
+              if (options.adaptive && !adaptiveDone && (options.exploration === undefined ||
+                  (explorationDone && (options.exploration.afterExploration === undefined || afterDone))) &&
+                  outstandingOf(explorationIds) === 0 && outstandingOf(afterIds) === 0 && outstandingOf(adaptiveIds) === 0) {
+                const batch = options.adaptive.next();
+                if (batch.length === 0) adaptiveDone = true;
+                for (const task of batch) {
+                  if (task.kind !== 'discovery' || task.requiresAi !== true || task.deterministic === true || !task.execute ||
+                      task.blackBox || !task.reconcileIndeterminate || taskById.has(task.id)) {
+                    throw new Error('Invalid adaptive task.');
+                  }
+                  adaptiveIds.add(task.id);
                   await admitTask(task);
                 }
               }

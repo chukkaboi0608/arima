@@ -38,11 +38,17 @@ import type { Verdict } from '../m2/judge.js';
 import { validateHypothesis, validateInvariant, type Hypothesis, type Invariant } from '../m3/contracts.js';
 import type { OvernightReadinessInput } from '../m4/overnight-readiness.js';
 import { FINALIZATION_RESERVE_MS, M1_WORKER_STATES } from '../m4/scheduler.js';
+import { execBaselineDocker } from '../adapters/baseline-docker-exec.js';
+import { loadApprovedProfile } from '../g2/approval.js';
+import { g2AdaptiveSource, type G2AdaptiveLimits } from '../g2/omega-source.js';
+import { preflightDiscoveryTirion, productionDiscoveryInvoker, type DiscoveryTirionInstallation } from '../local/production-discovery-tirion.js';
 import { writeMorningVerdictBundle } from './report.js';
 
+const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const requiredFlags = ['--config', '--approval', '--ledger', '--mission-id', '--baseline-workspace', '--report-dir'] as const;
 const m2Flags = ['--role-root', '--omega', '--tirion', '--model-auth-root', '--scratch'] as const;
-const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed', '--property-approval', '--explore-properties'] as const;
+const optionalFlags = ['--hypotheses', '--black-red-root', '--readiness', '--red-rounds', '--explore-seed', '--property-approval', '--explore-properties',
+  '--g2-profile', '--g2-approval', '--g2-operator-root', '--g2-repo', '--g2-tirion-installation', '--g2-auth-source', '--g2-limits'] as const;
 const allFlags: readonly string[] = [...requiredFlags, ...m2Flags, ...optionalFlags];
 const TERMINAL: ReadonlySet<MissionState> = new Set<MissionState>(['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED']);
 const READINESS_KEYS = ['scoutMcpVerified', 'providerAvailable', 'roleIsolationVerified', 'judgeGateVerified',
@@ -115,6 +121,9 @@ function parseArgs(args: readonly string[]) {
   if (values.has('--red-rounds') && m2Count === 0) invalidArgs();
   if (values.has('--property-approval') && !values.has('--explore-seed')) invalidArgs();
   if (values.has('--explore-properties') && !values.has('--explore-seed')) invalidArgs();
+  const g2Flags = ['--g2-profile', '--g2-approval', '--g2-operator-root', '--g2-repo', '--g2-tirion-installation', '--g2-auth-source', '--g2-limits'];
+  const g2Count = g2Flags.filter(flag => values.has(flag)).length;
+  if (g2Count !== 0 && g2Count !== g2Flags.length) invalidArgs();
   const chosen = values.get('--explore-properties');
   if (chosen !== undefined && (chosen.split(',').length < 1 || chosen.split(',').length > 32 || new Set(chosen.split(',')).size !== chosen.split(',').length ||
       chosen.split(',').some(id => !/^[A-Za-z0-9-]+$/u.test(id)))) invalidArgs();
@@ -222,6 +231,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
     throw error;
   }
   let image: BaselineImage | undefined;
+  let adaptive: ReturnType<typeof g2AdaptiveSource> | undefined;
   let repairVerdict: Verdict | null = null;
   try {
     await reconcileOwnedImageLifetimes(store, missionId, signal);
@@ -414,6 +424,39 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         plannerDigest: exploration.summary().plannerDigest, recovered: exploration.summary().recovered,
         approval: propertyApprovalFileSha256 ?? 'none', origin }), { state: m.state, checkpoint: m.checkpoint });
     }
+    if (!values.has('--g2-profile') && eventsOfKinds(store, missionId, ['g2.adaptive-configured']).next().done !== true) {
+      throw new Error('G2 adaptive configuration differs from the recorded mission.');
+    }
+    if (values.has('--g2-profile')) {
+      const loaded = loadApprovedProfile(get('--g2-profile'), get('--g2-approval'), get('--g2-operator-root'));
+      if (loaded.profile.source.commit !== pinnedSha) throw new Error('G2 profile is not pinned to the mission baseline.');
+      let raw: unknown;
+      try { raw = readPrivateJson(get('--g2-limits')).value; } catch { throw new Error('Invalid G2 limits file.'); }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid G2 limits file.');
+      const input = raw as Record<string, unknown>;
+      const keys = ['maxBatches', 'maxExperimentsPerBatch', 'maxContainers', 'maxDockerMs', 'requestsPerCall', 'batchEstimateMs', 'focus', 'contextPaths'];
+      if (Object.keys(input).sort(compareText).join('|') !== [...keys].sort(compareText).join('|') || typeof input.focus !== 'string' || !input.focus ||
+          !Array.isArray(input.contextPaths) || input.contextPaths.some(path => typeof path !== 'string' || path.startsWith('/') || path.split('/').includes('..')) ||
+          keys.slice(0, 6).some(key => typeof input[key] !== 'number' || !Number.isFinite(input[key]))) throw new Error('Invalid G2 limits file.');
+      const limits: G2AdaptiveLimits = { maxBatches: input.maxBatches as number, maxExperimentsPerBatch: input.maxExperimentsPerBatch as number,
+        maxContainers: input.maxContainers as number, maxDockerMs: input.maxDockerMs as number, requestsPerCall: input.requestsPerCall as number,
+        batchEstimateMs: input.batchEstimateMs as number };
+      let installationRaw: unknown;
+      try { installationRaw = JSON.parse(readFileSync(get('--g2-tirion-installation'), 'utf8')) as unknown; } catch { invalidArgs(); }
+      if (!installationRaw || typeof installationRaw !== 'object' || Array.isArray(installationRaw)) invalidArgs();
+      const installation = installationRaw as Record<string, unknown>;
+      const fields = ['tirion', 'home', 'configSet', 'providerProfile', 'receiptProvider', 'model', 'scratch', 'timeoutSeconds'];
+      if (Object.keys(installation).length !== fields.length || fields.some(key => !Object.hasOwn(installation, key)) ||
+          fields.slice(0, 7).some(key => typeof installation[key] !== 'string') || typeof installation.timeoutSeconds !== 'number') invalidArgs();
+      const inst = installation as unknown as DiscoveryTirionInstallation;
+      preflightDiscoveryTirion(inst, get('--g2-auth-source'));
+      adaptive = g2AdaptiveSource({ store, missionId, profile: loaded.profile, approval: loaded.approval,
+        repoPath: get('--g2-repo'), contextPaths: input.contextPaths as string[], focus: input.focus, limits,
+        deps: { docker: execBaselineDocker, investigator: productionDiscoveryInvoker(inst), judge: productionDiscoveryInvoker(inst),
+          signal: signal ?? new AbortController().signal }, deadlineMs: Date.parse(config.deadlineUtc), reserveMs: FINALIZATION_RESERVE_MS,
+        nowMs: Date.now });
+      await adaptive.prepare();
+    }
     const source = exploration;
     const confirmed = (): readonly ConfirmedFinding[] => source?.authoritativeFindings() ?? [];
     const repairs = source ? repairSource({ store, missionId, approval: propertyApproval, oracles: propertyOracles, confirmed,
@@ -428,6 +471,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         heldM2Task = undefined;
         return m2 ? [m2] : [];
       } } } : {}),
+      ...(adaptive ? { adaptive: { next: () => adaptive!.next() } } : {}),
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
@@ -442,8 +486,10 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       scheduled: { ...summary, adjudications: findings.length, readinessBlockers: scheduled.readiness?.blockers ?? [] },
       repairVerdict, report: report() };
   } finally {
-    try { await image?.cleanup(); } finally {
-      closeAll([() => taskJournal?.close(), () => store.close(), () => release?.()]);
+    try { await adaptive?.close(); } finally {
+      try { await image?.cleanup(); } finally {
+        closeAll([() => taskJournal?.close(), () => store.close(), () => release?.()]);
+      }
     }
   }
 }
