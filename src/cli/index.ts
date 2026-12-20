@@ -87,6 +87,24 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
   }
+} else if (args[0] === 'g2' && args[1] === 'investigate') {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const { runG2Cli } = await import('./g2.js');
+    const result = await runG2Cli(args.slice(2), controller.signal);
+    console.log(JSON.stringify(result));
+    process.exitCode = result.terminalState === 'FAILED' ? 1 : 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message.slice(0, 300) : '';
+    console.error(`G2 investigation failed: ${message}`);
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
 } else if (args[0] === 'repair-gate') {
   try {
     const { runRepairGateCli } = await import('./repair-gate.js');
