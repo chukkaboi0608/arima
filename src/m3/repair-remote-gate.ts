@@ -16,9 +16,10 @@ export interface RemoteGateEvidence {
     readonly headRef: string; readonly headSha: string; readonly headRepository: string; readonly baseRef: string;
     readonly baseSha: string; readonly changedPaths: readonly string[] };
   readonly workflowRun: { readonly id: number; readonly event: string; readonly headBranch: string; readonly headSha: string;
-    readonly status: string; readonly conclusion: string | null };
-  readonly sonar: { readonly projectKey: string; readonly pullRequest: string; readonly analysisId: string; readonly revision: string;
-    readonly gateStatus: string; readonly conditions: readonly (readonly [string, string, string | null])[] };
+    readonly status: string; readonly conclusion: string | null; readonly path: string; readonly attempt: number; readonly createdAt: string; readonly updatedAt: string; readonly workflowBlob: string };
+  readonly sonar: { readonly projectKey: string; readonly pullRequest: string; readonly branch: string; readonly base: string; readonly revision: string;
+    readonly analysisDate: string; readonly analysisId: string; readonly gateStatus: string; readonly conditions: readonly (readonly [string, string, string | null])[];
+    readonly verifier: { readonly v: 1; readonly project: string; readonly pullRequest: string; readonly sha: string; readonly runId: number; readonly runAttempt: number; readonly ceTaskId: string; readonly analysisId: string; readonly taskSubmittedAt: string; readonly taskExecutedAt: string; readonly gate: string; readonly conditions: readonly (readonly [string, string, string | null])[]; readonly prAnalysisDate: string; readonly prBranch: string; readonly prBase: string; readonly prCommit: string } };
 }
 const sha = /^[a-f0-9]{40}$/u, tree = /^[a-f0-9]{64}$/u;
 const repo = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u;
@@ -34,8 +35,8 @@ function valid(e: unknown): e is RemoteGateEvidence {
     typeof e.baseTree==='string'&&tree.test(e.baseTree)&&typeof e.candidateTree==='string'&&tree.test(e.candidateTree)&&stringArray(e.excludedPaths) &&
     keys(p,['number','state','draft','merged','headRef','headSha','headRepository','baseRef','baseSha','changedPaths']) && Number.isSafeInteger(p.number)&&(p.number as number)>0 &&
     ['state','headRef','headRepository','baseRef'].every(k=>typeof p[k]==='string') && typeof p.headSha==='string'&&sha.test(p.headSha)&&typeof p.baseSha==='string'&&sha.test(p.baseSha) && typeof p.draft==='boolean'&&typeof p.merged==='boolean'&&stringArray(p.changedPaths) &&
-    keys(w,['id','event','headBranch','headSha','status','conclusion'])&&Number.isSafeInteger(w.id)&&(w.id as number)>0&&['event','headBranch','status'].every(k=>typeof w[k]==='string')&&typeof w.headSha==='string'&&sha.test(w.headSha)&&(w.conclusion===null||typeof w.conclusion==='string') &&
-    keys(s,['projectKey','pullRequest','analysisId','revision','gateStatus','conditions'])&&['projectKey','pullRequest','analysisId','gateStatus'].every(k=>typeof s[k]==='string')&&typeof s.revision==='string'&&sha.test(s.revision)&&Array.isArray(s.conditions)&&s.conditions.every(c=>Array.isArray(c)&&c.length===3&&typeof c[0]==='string'&&typeof c[1]==='string'&&(c[2]===null||typeof c[2]==='string')) &&
+    keys(w,['id','event','headBranch','headSha','status','conclusion','path','attempt','createdAt','updatedAt','workflowBlob'])&&Number.isSafeInteger(w.id)&&(w.id as number)>0&&['event','headBranch','status','path','createdAt','updatedAt'].every(k=>typeof w[k]==='string')&&Number.isSafeInteger(w.attempt)&&(w.attempt as number)>0&&typeof w.workflowBlob==='string'&&sha.test(w.workflowBlob)&&typeof w.headSha==='string'&&sha.test(w.headSha)&&(w.conclusion===null||typeof w.conclusion==='string') &&
+    keys(s,['projectKey','pullRequest','branch','base','revision','analysisDate','analysisId','gateStatus','conditions','verifier'])&&['projectKey','pullRequest','branch','base','analysisId','gateStatus','analysisDate'].every(k=>typeof s[k]==='string')&&typeof s.revision==='string'&&sha.test(s.revision)&&Array.isArray(s.conditions)&&s.conditions.every(c=>Array.isArray(c)&&c.length===3&&typeof c[0]==='string'&&typeof c[1]==='string'&&(c[2]===null||typeof c[2]==='string'))&&s.conditions.every((c,i,a)=>!i||a[i-1]![0]<c[0])&&validVerifier(s.verifier)&&[w.createdAt,w.updatedAt,s.analysisDate,(s.verifier as Record<string, unknown>).taskSubmittedAt,(s.verifier as Record<string, unknown>).taskExecutedAt,(s.verifier as Record<string, unknown>).prAnalysisDate].every(x=>typeof x==='string'&&!Number.isNaN(Date.parse((x as string).replace(/([+-]\d{2})(\d{2})$/u,'$1:$2')))) &&
     [...e.excludedPaths].every((x,i,a)=>x.length>0&&(!i||a[i-1]!<x)) && [...p.changedPaths].every(x=>typeof x==='string');
 }
 const sortedUnique = (x: readonly string[]) => [...new Set(x)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
@@ -68,11 +69,11 @@ function identityHolds(evidence: RemoteGateEvidence, verdict: Record<string, unk
   return stringArray(verdict.changedPaths) && verdict.candidateTree === evidence.candidateTree &&
     canonicalJson(sortedUnique(verdict.changedPaths as string[])) === canonicalJson(sortedUnique(pr.changedPaths)) &&
     typeof seededTree === 'string' && seededTree === evidence.baseTree && evidence.baseSha === pr.baseSha &&
-    [evidence.candidateSha, evidence.workflowRun.headSha, evidence.sonar.revision].every(x => x === pr.headSha) &&
+    [evidence.candidateSha, evidence.workflowRun.headSha].every(x => x === pr.headSha) &&
     pr.headRepository === evidence.repository && pr.state === 'open' && pr.draft && !pr.merged && pr.headRef === evidence.workflowRun.headBranch &&
     evidence.workflowRun.event === 'workflow_dispatch' && evidence.workflowRun.status === 'completed' &&
     evidence.sonar.pullRequest === String(pr.number) && evidence.candidateTree !== evidence.baseTree &&
-    !evidence.excludedPaths.some(path => pr.changedPaths.includes(path));
+    !evidence.excludedPaths.some(path => pr.changedPaths.includes(path)) && (() => { const s=evidence.sonar,v=s.verifier,w=evidence.workflowRun; const ms=(x:string)=>Date.parse(x.replace(/([+-]\d{2})(\d{2})$/u,'$1:$2')); return v.project===s.projectKey&&v.pullRequest===s.pullRequest&&v.sha===evidence.candidateSha&&v.prCommit===evidence.candidateSha&&s.revision===evidence.candidateSha&&v.runId===w.id&&v.runAttempt===w.attempt&&v.analysisId===s.analysisId&&v.gate===s.gateStatus&&canonicalJson(v.conditions)===canonicalJson(s.conditions)&&v.prAnalysisDate===s.analysisDate&&s.branch===v.prBranch&&s.branch===pr.headRef&&s.base===v.prBase&&s.base===pr.baseRef&&evidence.excludedPaths.includes(w.path)&&ms(w.createdAt)<=ms(v.taskSubmittedAt)&&ms(v.taskSubmittedAt)<=ms(v.taskExecutedAt)&&ms(v.taskExecutedAt)<=ms(w.updatedAt)&&ms(w.createdAt)<=ms(s.analysisDate)&&ms(s.analysisDate)<=ms(w.updatedAt); })();
 }
 
 function gateOutcome(evidence: RemoteGateEvidence): { decision: 'verified' | 'rejected'; reason: string } | null {
@@ -96,4 +97,21 @@ export function remoteGateRecordConsistent(payload: unknown, verdict: unknown, s
     payload.repository === evidence.repository && payload.sonarAnalysisId === evidence.sonar.analysisId &&
     verdict.findingId === evidence.findingId && verdict.attempt === evidence.attempt && verdict.decision === 'blocked' &&
     verdict.reason === LOCAL_PASS_REASON && identityHolds(evidence, verdict, seededTree);
+}
+
+const stamp = (x: unknown) => typeof x === 'string' && !Number.isNaN(Date.parse(x.replace(/([+-]\d{2})(\d{2})$/u, '$1:$2')));
+const conditionList = (x: unknown) => Array.isArray(x) && x.every(c => Array.isArray(c) && c.length === 3 && typeof c[0] === 'string' &&
+  typeof c[1] === 'string' && (c[2] === null || typeof c[2] === 'string')) &&
+  (x as [string][]).every((c, i, a) => i === 0 || a[i - 1]![0] < c[0]);
+/** verifier v1: the annotation the trusted workflow job publishes after its authenticated CE task lookup. */
+function validVerifier(v: unknown): boolean {
+  if (!object(v) || !keys(v, ['v', 'project', 'pullRequest', 'sha', 'runId', 'runAttempt', 'ceTaskId', 'analysisId', 'taskSubmittedAt',
+    'taskExecutedAt', 'gate', 'conditions', 'prAnalysisDate', 'prBranch', 'prBase', 'prCommit'])) return false;
+  const id = /^[A-Za-z0-9_-]{1,128}$/u;
+  return v.v === 1 && ['project', 'gate', 'prBranch', 'prBase'].every(k => typeof v[k] === 'string' && (v[k] as string).length > 0) &&
+    typeof v.pullRequest === 'string' && /^[1-9][0-9]{0,5}$/u.test(v.pullRequest) &&
+    typeof v.sha === 'string' && sha.test(v.sha) && typeof v.prCommit === 'string' && sha.test(v.prCommit) &&
+    Number.isSafeInteger(v.runId) && (v.runId as number) > 0 && Number.isSafeInteger(v.runAttempt) && (v.runAttempt as number) > 0 &&
+    typeof v.ceTaskId === 'string' && id.test(v.ceTaskId) && typeof v.analysisId === 'string' && id.test(v.analysisId) &&
+    stamp(v.taskSubmittedAt) && stamp(v.taskExecutedAt) && stamp(v.prAnalysisDate) && conditionList(v.conditions);
 }

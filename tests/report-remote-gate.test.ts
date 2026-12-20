@@ -9,6 +9,7 @@ import { recordRepairRemoteGate, remoteGateRecordConsistent, REPAIR_REMOTE_GATE_
 import { readMorningVerdict, renderMorningVerdict } from '../src/report/morning-verdict.js';
 import { readInvestigationSections } from '../src/report/investigation-sections.js';
 import { renderInvestigationSectionsHtml } from '../src/report/investigation-html.js';
+import { gateEvidence } from './remote-gate-fixture.js';
 
 const SEEDED = 'b'.repeat(64), PINNED = 'f268a7cd476d331a26114dec716cce5d4bda95e33bbfe5ab1f7c90d33c2ad5d2';
 const BASE_SHA = '1'.repeat(40), CAND_SHA = '2'.repeat(40), M = 'gate-report', F = 'prop-find-0001';
@@ -30,14 +31,8 @@ function ledger() {
   append(REPAIR_VERDICT_EVENT, VERDICT);
   return { store, path, append, close: () => { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
-const evidence = (o: Record<string, unknown> = {}): RemoteGateEvidence => ({
-  findingId: F, attempt: 1, repository: 'owner/bench', baseSha: BASE_SHA, baseTree: SEEDED, candidateSha: CAND_SHA, candidateTree: PINNED,
-  excludedPaths: ['BENCHMARK-DISCLOSURE.md'],
-  pullRequest: { number: 1, state: 'open', draft: true, merged: false, headRef: 'cand', headSha: CAND_SHA, headRepository: 'owner/bench',
-    baseRef: 'main', baseSha: BASE_SHA, changedPaths: ['transitions/core.py'] },
-  workflowRun: { id: 5, event: 'workflow_dispatch', headBranch: 'cand', headSha: CAND_SHA, status: 'completed', conclusion: 'success' },
-  sonar: { projectKey: 'owner_bench', pullRequest: '1', analysisId: 'an-1', revision: CAND_SHA, gateStatus: 'OK', conditions: [] }, ...o,
-} as RemoteGateEvidence);
+const evidence = (o: Record<string, unknown> = {}): RemoteGateEvidence => gateEvidence({ findingId: F, baseSha: BASE_SHA, candidateSha: CAND_SHA,
+  baseTree: SEEDED, candidateTree: PINNED, number: 1, excludedPaths: ['.github/workflows/scan.yml', 'BENCHMARK-DISCLOSURE.md'] }, o);
 const md = (l: ReturnType<typeof ledger>) => renderMorningVerdict(readMorningVerdict(l.path, M)).markdown;
 const edition = (l: ReturnType<typeof ledger>) => readInvestigationSections(l.path, M, 1_000_000);
 
