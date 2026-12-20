@@ -8,7 +8,10 @@ function emptySections(): InvestigationSections {
     findings: { adjudications: 0, byClassification: {}, violationInstances: 0, distinctBehaviourKeys: 0,
       distinctDefects: { value: null, basis: 'review required' }, recordedRuns: 0, dossiers: [], dossiersOmitted: 0 },
     repairs: { verdicts: [], deferred: 0 }, coverage: { property: [], contract: [] },
-    contractDiscovery: { batches: [], proposalsRecorded: 0, approvals: 'not-recorded-in-ledger' }, recoveryTimeline: [],
+    contractDiscovery: { batches: [], proposalsRecorded: 0, approvals: 'not-recorded-in-ledger' },
+    contractExploration: { experiments: 0, results: 0, examples: 0, variants: 0, byOutcome: {}, distinctBehaviourKeys: 0,
+      approved: { source: 'unavailable', reviewedContractsSha256: null, ids: [], neverRun: [] }, stop: null,
+      selection: { recorded: 0, byMode: {}, byStrategy: {} }, processStarts: [], reconciliations: [], evidenceLimitations: [] }, recoveryTimeline: [],
     provenance: { discoveryImages: [], propertyApprovalSha256: [], explorationPlannerDigests: [], repairPlans: [] }, unreadable: {} };
 }
 const dossier = (observed: string, findingId = 'f') => ({ seq: 1, timeUtc: 'now', source: 'property-exploration' as const,
@@ -42,7 +45,7 @@ test('unknown defects and omitted dossier count render', () => {
 });
 test('scope note reflects overview and ledger adjudication counts', () => {
   const sections = { ...emptySections(), findings: { ...emptySections().findings, adjudications: 2 } };
-  const note = 'The overview above counts only Omega mission-workflow discovery events';
+  const note = 'The overview above counts only Omega mission-workflow discovery adjudications';
   assert.ok(renderInvestigationSectionsHtml(sections, { overviewRecorded: false }).includes(note));
   assert.ok(!renderInvestigationSectionsHtml(sections).includes(note));
   // A recorded overview, even one that counted zero, is a real result: no note excuses it.
@@ -76,5 +79,5 @@ test('run ids are abbreviated with full id in title', () => {
 test('section ids render in required order', () => {
   const html = renderInvestigationSectionsHtml(emptySections());
   const ids = [...html.matchAll(/<section aria-labelledby="([^"]+)"/gu)].map(match => match[1]);
-  assert.deepEqual(ids, ['at-a-glance', 'dossiers', 'repairs', 'coverage', 'contract-discovery', 'recovery', 'provenance']);
+  assert.deepEqual(ids, ['at-a-glance', 'dossiers', 'repairs', 'coverage', 'adaptive-selection', 'contract-discovery', 'recovery', 'provenance']);
 });

@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { parseReviewedContracts } from '../investigation/reviewed-contracts.js';
+import { INVESTIGATION_PROFILES } from '../targets/investigation-profiles.js';
 import { identifier, matches } from '../m2/contracts.js';
 import { redactReportText } from './morning-verdict.js';
 
@@ -35,6 +38,8 @@ export interface PropertyCoverageRow {
 }
 export interface ContractCoverageRow {
   readonly kind: 'contract-based'; readonly contractId: string; readonly planned: number;
+  readonly examples: number; readonly variants: number; readonly executed: number;
+  readonly outcomes: Readonly<Record<string, number>>; readonly distinctBehaviourKeys: number; readonly approved: boolean | null;
   readonly results: Readonly<Record<string, number>>; readonly exhaustedBehaviourKeys: number;
 }
 export interface DiscoveryBatchView {
@@ -58,6 +63,17 @@ export interface InvestigationSections {
   readonly contractDiscovery: {
     readonly batches: readonly DiscoveryBatchView[]; readonly proposalsRecorded: number; readonly approvals: 'not-recorded-in-ledger';
   };
+  readonly contractExploration: {
+    readonly experiments: number; readonly results: number; readonly examples: number; readonly variants: number;
+    readonly byOutcome: Readonly<Record<string, number>>; readonly distinctBehaviourKeys: number;
+    readonly approved: { readonly source: 'ledger' | 'reviewed-contracts-file' | 'unavailable'; readonly reviewedContractsSha256: string | null; readonly ids: readonly string[]; readonly neverRun: readonly string[] };
+    readonly stop: null | { readonly recordedLabel: string | null; readonly derivedReason: string; readonly labelCorrected: boolean;
+      readonly containersReserved: number; readonly containersExecuted: number; readonly containerCap: number; readonly experimentCap: number; readonly experimentsPlanned: number };
+    readonly selection: { readonly recorded: number; readonly byMode: Readonly<Record<string, number>>; readonly byStrategy: Readonly<Record<string, number>> };
+    readonly processStarts: readonly { readonly seq: number; readonly timeUtc: string; readonly progressEvents: number }[];
+    readonly reconciliations: readonly { readonly seq: number; readonly timeUtc: string; readonly owner: string; readonly result: string }[];
+    readonly evidenceLimitations: readonly string[];
+  };
   readonly recoveryTimeline: readonly { readonly seq: number; readonly kind: string; readonly timeUtc: string }[];
   readonly provenance: {
     readonly discoveryImages: readonly string[]; readonly propertyApprovalSha256: readonly string[];
@@ -70,11 +86,14 @@ const PAGE = 500;
 const MAX_LISTED = 200;
 const VIOLATION = new Set(['verified', 'suspected']);
 const RECOVERY_KINDS = new Set(['mission.task-recovery', 'mission.task-reconciled', 'mission.task-uncertain', 'mission.degraded',
+  'investigation-mission.container-reconciled',
   'mission.intervention', 'mission.held-resource-unreleased', 'mission.stage-deferred']);
 const PROJECTED_KINDS = new Set(['benchmark.seeded', 'm3.property-adjudicated', 'mission.discovery-adjudicated', 'm3.exploration-planned',
   'm3.repair-planned', 'm3.repair-verdict', 'm3.repair-deferred', 'contract.experiment-planned', 'contract.experiment-result',
   'contract.experiment-exhausted', 'discovery.batch-settled', 'discovery.proposal', 'mission.discovery-image',
-  'mission.property-approval']);
+  'mission.property-approval', 'investigation-mission.configured', 'investigation-mission.contracts', 'investigation-mission.image',
+  'investigation-mission.container-dispatched', 'investigation-mission.container', 'investigation-mission.container-reconciled',
+  'investigation-mission.stopped', 'contract.selection']);
 const SEEDED_BASIS = 'seeded-benchmark: one planted defect per seed';
 const UNGROUPED_BASIS = 'not determined: grouping violation instances into defects requires human root-cause review';
 
@@ -107,7 +126,8 @@ function authorKind(author: string | null): RepairVerdictView['authorKind'] {
 
 interface Row { readonly seq: number; readonly kind: string; readonly timeUtc: string }
 interface PropertyTally { planned: number; exhausted: boolean; adjudicated: number; violations: number }
-interface ContractTally { planned: number; readonly results: Map<string, number>; exhausted: number }
+interface Configured { readonly profile: string; readonly maxContainers: number; readonly maxExperiments: number; readonly reviewedContractsSha256: string }
+interface ContractTally { planned: number; examples: number; variants: number; readonly results: Map<string, number>; readonly outcomes: Map<string, number>; readonly keys: Set<string>; exhausted: number }
 
 /** Accumulates the projection; each `on*` handler returns false for a payload it cannot read. */
 class Projection {
@@ -117,7 +137,25 @@ class Projection {
   private readonly properties = new Map<string, PropertyTally>();
   private readonly contracts = new Map<string, ContractTally>();
   private readonly experimentContract = new Map<string, string>();
-  private readonly experimentResults: [string, string][] = [];
+  private readonly experimentResults: [string, string, string | null, string | null][] = [];
+  private readonly outcomeCounts = new Map<string, number>();
+  private readonly resultKeys = new Set<string>();
+  private configured: Configured | null = null;
+  private approvedIds: string[] | null = null;
+  private selectionsMode = new Map<string, number>();
+  private selectionsStrategy = new Map<string, number>();
+  private selectionCount = 0;
+  private starts: { seq: number; timeUtc: string; progressEvents: number }[] = [];
+  private reconciliations: { seq: number; timeUtc: string; owner: string; result: string }[] = [];
+  private dispatches = 0;
+  private containers = 0;
+  private stopped: string | null = null;
+  constructor(private readonly reviewedRaw: Buffer | undefined) {}
+  /** Counts every row after a process start (except heartbeats) as durable progress of that start. */
+  observeRow(row: Row): void {
+    if (row.kind === 'investigation-mission.image') this.starts.push({ seq: row.seq, timeUtc: row.timeUtc, progressEvents: 0 });
+    else if (row.kind !== 'mission.heartbeat' && this.starts.length) this.starts[this.starts.length - 1]!.progressEvents++;
+  }
   private readonly seeds = new Set<string>();
   private readonly benchmarks = new Set<string>();
   private readonly behaviourKeys = new Set<string>();
@@ -141,7 +179,7 @@ class Projection {
     return entry;
   }
   private contract(id: string): ContractTally {
-    const entry = this.contracts.get(id) ?? { planned: 0, results: new Map<string, number>(), exhausted: 0 };
+    const entry = this.contracts.get(id) ?? { planned: 0, examples: 0, variants: 0, results: new Map<string, number>(), outcomes: new Map<string, number>(), keys: new Set<string>(), exhausted: 0 };
     this.contracts.set(id, entry);
     return entry;
   }
@@ -209,13 +247,19 @@ class Projection {
   private onContractEvent(kind: string, p: Obj): boolean {
     if (kind === 'contract.experiment-planned') {
       if (!isString(p.contractId) || !isString(p.experimentId)) return false;
-      this.contract(p.contractId).planned++;
+      const contract = this.contract(p.contractId);
+      contract.planned++;
+      if (p.parent === null || p.parent === undefined) contract.examples++; else contract.variants++;
       this.experimentContract.set(p.experimentId, p.contractId);
       return true;
     }
     if (kind === 'contract.experiment-result') {
       if (!isString(p.experimentId) || !isString(p.status)) return false;
-      this.experimentResults.push([p.experimentId, p.status]);
+      const outcome = isString(p.outcome) ? p.outcome : null;
+      const key = isString(p.behaviourKey) ? p.behaviourKey : null;
+      this.experimentResults.push([p.experimentId, p.status, outcome, key]);
+      if (outcome !== null) bump(this.outcomeCounts, outcome);
+      if (key !== null) this.resultKeys.add(key);
       return true;
     }
     if (!isString(p.contractId)) return false;
@@ -254,14 +298,36 @@ class Projection {
       case 'discovery.proposal': this.proposals++; return true;
       case 'mission.discovery-image': return this.onIdentity(this.images, p.imageId);
       case 'mission.property-approval': return this.onIdentity(this.approvals, p.fileSha256);
+      case 'investigation-mission.configured':
+        if (!isString(p.profile) || !isCount(p.maxContainers) || !isCount(p.maxExperiments) || !isString(p.reviewedContractsSha256)) return false;
+        this.configured = { profile: p.profile, maxContainers: p.maxContainers, maxExperiments: p.maxExperiments,
+          reviewedContractsSha256: p.reviewedContractsSha256 };
+        return true;
+      case 'investigation-mission.contracts':
+        if (!Array.isArray(p.approved) || !p.approved.every(item => isObject(item) && isString(item.id))) return false;
+        this.approvedIds = p.approved.map(item => (item as Obj).id as string); return true;
+      case 'investigation-mission.image': return isString(p.imageId); // the process start itself is tracked by observeRow
+      case 'investigation-mission.container-dispatched': this.dispatches++; return isCount(p.runIndex);
+      case 'investigation-mission.container': this.containers++; return isCount(p.runIndex) && isString(p.status);
+      case 'investigation-mission.container-reconciled':
+        if (!isString(p.owner) || !isString(p.result)) return false;
+        this.reconciliations.push({ seq: row.seq, timeUtc: row.timeUtc, owner: p.owner.slice(0, 12), result: p.result }); return true;
+      case 'investigation-mission.stopped': this.stopped = isString(p.stopReason) ? p.stopReason : null; return isString(p.stopReason);
+      case 'contract.selection':
+        if (!isString(p.mode) || !isString(p.strategy)) return false;
+        this.selectionCount++; bump(this.selectionsMode, p.mode); bump(this.selectionsStrategy, p.strategy); return true;
       default: return true;
     }
   }
 
   result(missionId: string, eventCutoff: number): InvestigationSections {
-    for (const [experimentId, status] of this.experimentResults) {
+    for (const [experimentId, status, outcome, key] of this.experimentResults) {
       const contractId = this.experimentContract.get(experimentId);
-      if (contractId !== undefined) bump(this.contract(contractId).results, status);
+      if (contractId !== undefined) {
+        const c = this.contract(contractId); bump(c.results, status);
+        if (outcome !== null) bump(c.outcomes, outcome);
+        if (key !== null) c.keys.add(key);
+      }
     }
     const unreadable = new Map(this.unreadable);
     if (this.manualDrills) unreadable.set('manual-restart-drill', this.manualDrills);
@@ -271,11 +337,45 @@ class Projection {
       return { kind: 'property-based' as const, propertyId, planned: t.planned, plannerExhausted: t.exhausted,
         adjudicated: t.adjudicated, violations: t.violations };
     });
-    const contract = [...this.contracts.keys()].sort(byCodeUnit).map(contractId => {
-      const c = this.contracts.get(contractId)!;
-      return { kind: 'contract-based' as const, contractId, planned: c.planned, results: sortedRecord(c.results),
-        exhaustedBehaviourKeys: c.exhausted };
+    const configured = this.configured;
+    let approved: { source: 'ledger' | 'reviewed-contracts-file' | 'unavailable'; reviewedContractsSha256: string | null; ids: string[]; neverRun: string[] };
+    if (this.approvedIds !== null) approved = { source: 'ledger', reviewedContractsSha256: configured?.reviewedContractsSha256 ?? null, ids: this.approvedIds, neverRun: this.approvedIds.filter(id => (this.contracts.get(id)?.planned ?? 0) === 0) };
+    else if (configured && this.reviewedRaw) {
+      const digest = createHash('sha256').update(this.reviewedRaw).digest('hex');
+      const profile = INVESTIGATION_PROFILES.find(item => item.id === configured.profile);
+      if (digest !== configured.reviewedContractsSha256 || !profile) throw new Error('Reviewed contracts do not match this mission.');
+      try { const parsed = parseReviewedContracts(this.reviewedRaw.toString('utf8'), profile); const ids = parsed.approved.map(item => item.id); approved = { source: 'reviewed-contracts-file', reviewedContractsSha256: digest, ids, neverRun: ids.filter(id => (this.contracts.get(id)?.planned ?? 0) === 0) }; }
+      catch { throw new Error('Reviewed contracts do not match this mission.'); }
+    } else approved = { source: 'unavailable', reviewedContractsSha256: null, ids: [], neverRun: [] };
+    const contractIds = new Set(this.contracts.keys()); approved.ids.forEach(id => contractIds.add(id));
+    const contract = [...contractIds].sort(byCodeUnit).map(contractId => {
+      const c = this.contracts.get(contractId) ?? this.contract(contractId);
+      return { kind: 'contract-based' as const, contractId, planned: c.planned, examples: c.examples, variants: c.variants,
+        executed: Object.values(sortedRecord(c.results)).reduce((total, count) => total + count, 0), outcomes: sortedRecord(c.outcomes),
+        distinctBehaviourKeys: c.keys.size, approved: approved.source === 'unavailable' ? null : approved.ids.includes(contractId),
+        results: sortedRecord(c.results), exhaustedBehaviourKeys: c.exhausted };
     });
+    const limitations: string[] = [];
+    if (approved.source === 'unavailable' && configured) limitations.push('Approved contracts are not recorded in this ledger; contracts that never ran cannot be listed without the operator file bound to it.');
+    if (this.selectionCount === 0 && [...this.contracts.values()].some(c => c.planned > 0)) limitations.push('Per-choice selection reasons were not recorded in this ledger (they are recorded by ARIMA from commit d38e9f6 onward).');
+    const starts = this.starts;
+    for (let k = 0; k + 1 < starts.length; k++) {
+      if (starts[k]!.progressEvents === 0) limitations.push(`Process start at seq ${starts[k]!.seq} recorded no durable progress before the next start at seq ${starts[k + 1]!.seq}; the ledger does not record why that attempt ended.`);
+    }
+    const experimentsPlanned = [...this.contracts.values()].reduce((n, c) => n + c.planned, 0);
+    let stop: InvestigationSections['contractExploration']['stop'] = null;
+    if (configured) {
+      const derivedReason = this.stopped === 'aborted' ? 'aborted'
+        : configured.maxContainers - this.dispatches < 2 ? 'container-budget-exhausted'
+        : this.stopped === 'saturated' ? 'saturated'
+        : experimentsPlanned >= configured.maxExperiments ? 'max-experiments'
+        // A count-based label the counts above do not support is not echoed.
+        : this.stopped === null ? 'not-stopped'
+        : this.stopped === 'max-experiments' || this.stopped === 'container-budget-exhausted' ? 'stopped' : this.stopped;
+      stop = { recordedLabel: this.stopped, derivedReason, labelCorrected: this.stopped !== null && this.stopped !== derivedReason,
+        containersReserved: this.dispatches, containersExecuted: this.containers, containerCap: configured.maxContainers,
+        experimentCap: configured.maxExperiments, experimentsPlanned };
+    }
     return {
       schemaVersion: 1, missionId, eventCutoff,
       seededBenchmark: seeded ? { benchmarks: [...this.benchmarks].sort(byCodeUnit), seedSha256: [...this.seeds].sort(byCodeUnit) } : null,
@@ -287,6 +387,12 @@ class Projection {
       repairs: { verdicts: this.verdicts, deferred: this.deferred },
       coverage: { property, contract },
       contractDiscovery: { batches: this.batches, proposalsRecorded: this.proposals, approvals: 'not-recorded-in-ledger' },
+      contractExploration: { experiments: [...this.contracts.values()].reduce((total, c) => total + c.planned, 0),
+        results: this.experimentResults.length, examples: [...this.contracts.values()].reduce((total, c) => total + c.examples, 0),
+        variants: [...this.contracts.values()].reduce((total, c) => total + c.variants, 0), byOutcome: sortedRecord(this.outcomeCounts), distinctBehaviourKeys: this.resultKeys.size,
+        approved, stop,
+        selection: { recorded: this.selectionCount, byMode: sortedRecord(this.selectionsMode), byStrategy: sortedRecord(this.selectionsStrategy) },
+        processStarts: starts, reconciliations: this.reconciliations, evidenceLimitations: limitations },
       recoveryTimeline: this.timeline.slice(0, MAX_LISTED),
       provenance: { discoveryImages: [...this.images], propertyApprovalSha256: [...this.approvals],
         explorationPlannerDigests: [...this.plannerDigests].sort(byCodeUnit), repairPlans: this.plans },
@@ -295,7 +401,8 @@ class Projection {
   }
 }
 
-export function readInvestigationSections(ledgerPath: string, missionId: string, eventCutoff: number): InvestigationSections {
+export function readInvestigationSections(ledgerPath: string, missionId: string, eventCutoff: number,
+  options: { readonly reviewedContractsRaw?: Buffer } = {}): InvestigationSections {
   if (!matches(missionId, identifier) || !Number.isSafeInteger(eventCutoff) || eventCutoff < 0) {
     throw new Error('Invalid investigation sections arguments.');
   }
@@ -303,13 +410,14 @@ export function readInvestigationSections(ledgerPath: string, missionId: string,
   try {
     db.exec('BEGIN');
     const page = db.prepare('SELECT seq,kind,timestampUtc,payload FROM events WHERE missionId=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?');
-    const projection = new Projection();
+    const projection = new Projection(options.reviewedContractsRaw);
     let after = 0;
     for (;;) {
       const rows = page.all(missionId, after, eventCutoff, PAGE);
       for (const raw of rows) {
         const row: Row = { seq: Number(raw.seq), kind: String(raw.kind), timeUtc: String(raw.timestampUtc) };
         after = row.seq;
+        projection.observeRow(row);
         if (RECOVERY_KINDS.has(row.kind)) projection.timeline.push(row);
         if (!PROJECTED_KINDS.has(row.kind)) continue;
         let payload: unknown;

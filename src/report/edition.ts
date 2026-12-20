@@ -18,9 +18,10 @@ export interface EditionOptions {
   readonly artworkPath?: string;
   readonly artworkAlt?: string;
   readonly artworkProvenance?: string;
+  readonly reviewedContractsPath?: string;
 }
 
-export const EDITION_RENDERER = Object.freeze({ id: 'arima-investigator-edition', version: 2 });
+export const EDITION_RENDERER = Object.freeze({ id: 'arima-investigator-edition', version: 3 });
 
 export const EDITION_FILES = ['investigator-verdict.html', 'channels/discord.json', 'channels/google-chat.json',
   'channels/email.txt', 'channels/email.html', 'channels/webhook.json', 'investigation-sections.json'] as const;
@@ -38,7 +39,8 @@ function validOptions(ledgerPath: string, missionId: string, dir: string, option
     !Number.isNaN(Date.parse(options.generatedAtUtc)) &&
     new Date(options.generatedAtUtc).toISOString().replace('.000Z', 'Z') === options.generatedAtUtc &&
     (!options.operationCodename || /^[A-Z0-9][A-Z0-9 -]{0,39}$/u.test(options.operationCodename)) &&
-    (!options.artworkPath || (absoluteLocalPath(options.artworkPath) && !!options.artworkAlt && !!options.artworkProvenance));
+    (!options.artworkPath || (absoluteLocalPath(options.artworkPath) && !!options.artworkAlt && !!options.artworkProvenance)) &&
+    (!options.reviewedContractsPath || absoluteLocalPath(options.reviewedContractsPath));
 }
 
 type RenderOptions = { readonly generatedAtUtc: string; readonly repository?: string | null; readonly operationCodename?: string | null };
@@ -104,7 +106,8 @@ export function writeInvestigatorEdition(ledgerPath: string, missionId: string, 
   if (existsSync(join(outDir, 'edition-manifest.json'))) throw new Error('Edition directory already contains an edition; choose a new directory.');
   const snapshot = readMorningVerdict(ledgerPath, missionId);
   const artwork = loadArtwork(options);
-  const sections = readInvestigationSections(ledgerPath, missionId, snapshot.eventCutoff);
+  const sections = readInvestigationSections(ledgerPath, missionId, snapshot.eventCutoff,
+    options.reviewedContractsPath ? { reviewedContractsRaw: readFileSync(options.reviewedContractsPath) } : {});
   const { p, files } = render(snapshot, options, artwork, sections);
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
   const hashes: Record<string, string> = {};
@@ -127,8 +130,10 @@ export function writeInvestigatorEdition(ledgerPath: string, missionId: string, 
 /** Re-renders the edition from the ledger and compares every file byte-for-byte. An approved banner can be re-verified
  * only when the same artwork is supplied again: without it the HTML cannot be re-rendered, so verification fails closed
  * with 'artwork-not-reverifiable' instead of trusting the bundle's own manifest hash. */
-export function verifyInvestigatorEdition(ledgerPath: string, missionId: string, dir: string, artworkOptions: ArtworkOptions = {}) {
-  if (!absoluteLocalPath(ledgerPath) || !absoluteLocalPath(dir) || !matches(missionId, identifier)) {
+export type VerifyEditionOptions = ArtworkOptions & Pick<EditionOptions, 'reviewedContractsPath'>;
+export function verifyInvestigatorEdition(ledgerPath: string, missionId: string, dir: string, artworkOptions: VerifyEditionOptions = {}) {
+  if (!absoluteLocalPath(ledgerPath) || !absoluteLocalPath(dir) || !matches(missionId, identifier) ||
+      (artworkOptions.reviewedContractsPath !== undefined && !absoluteLocalPath(artworkOptions.reviewedContractsPath))) {
     throw new Error('Invalid edition arguments.');
   }
   let manifest: Manifest;
@@ -145,7 +150,20 @@ export function verifyInvestigatorEdition(ledgerPath: string, missionId: string,
     if (art.state !== 'approved' || art.sha256 !== manifest.artwork.sha256) mismatches.push('artwork-not-reverifiable');
   } else if (artworkOptions.artworkPath) mismatches.push('mismatch:artwork');
   const snapshot = readMorningVerdict(ledgerPath, missionId);
-  const sections = readInvestigationSections(ledgerPath, missionId, snapshot.eventCutoff);
+  const ownSections = JSON.parse(readFileSync(join(dir, 'investigation-sections.json'), 'utf8')) as InvestigationSections;
+  if (ownSections.contractExploration?.approved.source === 'reviewed-contracts-file' && !artworkOptions.reviewedContractsPath) {
+    const integrityMismatches: string[] = [];
+    for (const name of EDITION_FILES) {
+      const path = join(dir, name);
+      if (!existsSync(path)) integrityMismatches.push(`missing:${name}`);
+      else if (hash(readFileSync(path, 'utf8')) !== manifest.files[name]) integrityMismatches.push(`altered:${name}`);
+    }
+    return { ok: false, mismatches: ['reviewed-contracts-not-reverifiable', ...integrityMismatches],
+      integrity: integrityMismatches.length === 0 ? 'intact' : 'altered', reproduction: 'differs',
+      renderer: { recorded: manifest.renderer, current: EDITION_RENDERER } };
+  }
+  const sections = readInvestigationSections(ledgerPath, missionId, snapshot.eventCutoff,
+    artworkOptions.reviewedContractsPath ? { reviewedContractsRaw: readFileSync(artworkOptions.reviewedContractsPath) } : {});
   const { p, files } = render(snapshot, manifest, art, sections);
   const different: string[] = [];
   for (const name of EDITION_FILES) {

@@ -539,7 +539,8 @@ export function readMorningVerdict(
           event.kind === 'm3.hypotheses-submitted') recorded = true;
       if (event.kind === 'mission.task-completed') {
         const p = object(event.payload);
-        if (p.kind === 'discovery' && p.isManualRestartDrill !== true) recorded = true;
+        const taskId = typeof p.taskId === 'string' ? p.taskId : '';
+        if (p.kind === 'discovery' && p.isManualRestartDrill !== true && !/^contract-[0-9a-f]{32}$/u.test(taskId)) recorded = true;
       }
     }
     let legacyRejected = 0;

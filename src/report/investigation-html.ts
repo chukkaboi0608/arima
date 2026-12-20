@@ -6,18 +6,24 @@ const yesNo = (value: boolean): string => value ? 'yes' : 'no';
 
 function glance(s: InvestigationSections, context: { readonly overviewRecorded: boolean | null }): string {
   const f = s.findings;
-  // Shown only when the overview's discovery counts read "Not recorded" yet this ledger holds adjudications from another source.
-  const note = context.overviewRecorded === false && f.adjudications > 0
-    ? '<p class="scope-note">The overview above counts only Omega mission-workflow discovery events. This ledger records none, so those counts read "Not recorded" rather than zero. The investigation evidence in this ledger is summarized below.</p>'
+  const ce = s.contractExploration;
+  // Shown only when the overview's discovery counts read "Not recorded" yet this ledger holds evidence from another source.
+  const note = context.overviewRecorded === false && (f.adjudications > 0 || ce.experiments > 0)
+    ? '<p class="scope-note">The overview above counts only Omega mission-workflow discovery adjudications. This ledger records none, so those counts read "Not recorded" rather than zero. Contract-exploration experiments are counted separately below; they are leads, never findings.</p>'
     : '';
-  const contractPlanned = s.coverage.contract.reduce((total, row) => total + row.planned, 0);
-  const items: readonly [string, string | number, string][] = [
+  const contractPlanned = ce.experiments;
+  const items: readonly (readonly [string, string | number, string])[] = [
     ['Distinct defects', f.distinctDefects.value ?? 'not determined', f.distinctDefects.basis],
     ['Violation instances', f.violationInstances, 'property instances whose verified adjudication violated the property; many instances can share one defect'],
     ['Distinct behaviour keys', f.distinctBehaviourKeys, 'distinct observed behaviours among the violation instances'],
     ['Experiments adjudicated', f.adjudications, 'property experiments with a recorded adjudication'],
     ['Recorded runs', f.recordedRuns, 'isolated container runs recorded for those experiments (two per experiment)'],
-    ['Contract experiments', contractPlanned, 'contract-based experiments planned (leads only, never findings)'],
+    ['Contract experiments', contractPlanned, `${ce.examples} from documented examples, ${ce.variants} generated variants; leads only, never findings`],
+    ['Contract outcomes', ['held', 'ambiguous', 'violated', 'infra'].map(key => `${key}=${ce.byOutcome[key] ?? 0}`).join(', '), 'ambiguous: an exception the contract did not anticipate, often an input outside its stated applicability (not enforced by ARIMA); not a defect'],
+    ['Contract behaviour keys', ce.distinctBehaviourKeys, 'distinct exact observed results; differing values count separately, so this measures observation variety, not distinct behaviours or defects'],
+    ...(ce.stop ? [['Stop reason', ce.stop.derivedReason, ce.stop.labelCorrected
+      ? `recorded label "${ce.stop.recordedLabel}" corrected from durable counts: ${ce.stop.containersReserved} of ${ce.stop.containerCap} containers reserved, ${ce.stop.experimentsPlanned} of ${ce.stop.experimentCap} experiments planned`
+      : `${ce.stop.containersReserved} of ${ce.stop.containerCap} containers reserved, ${ce.stop.experimentsPlanned} of ${ce.stop.experimentCap} experiments planned`] as const] : []),
     ['Repair verdicts', s.repairs.verdicts.length, 'Judge decisions; see Behavioural repair verdicts'],
   ];
   const rows = items.map(([term, value, definition]) => `<dt>${esc(term)}</dt><dd>${esc(value)}<span class="def">${esc(definition)}</span></dd>`).join('');
@@ -49,8 +55,9 @@ function repairs(s: InvestigationSections): string {
 }
 function coverage(s: InvestigationSections): string {
   const property = s.coverage.property.map(x => `<tr><td>${esc(x.propertyId)}</td><td>${esc(x.planned)}</td><td>${esc(x.adjudicated)}</td><td>${esc(x.violations)}</td><td>${yesNo(x.plannerExhausted)}</td></tr>`).join('') || '<tr><td colspan="5">none recorded</td></tr>';
-  const contract = s.coverage.contract.map(x => `<tr><td>${esc(x.contractId)}</td><td>${esc(x.planned)}</td><td>${esc(Object.entries(x.results).map(([k, n]) => `${k}=${n}`).join(', '))}</td><td>${esc(x.exhaustedBehaviourKeys)}</td></tr>`).join('') || '<tr><td colspan="4">none recorded</td></tr>';
-  return `<section aria-labelledby="coverage"><h2 id="coverage">Exploration coverage</h2><table><caption>Property-based exploration</caption><thead><tr><th>property</th><th>planned</th><th>adjudicated</th><th>violations</th><th>planner exhausted (yes/no)</th></tr></thead><tbody>${property}</tbody></table><table><caption>Contract-based exploration</caption><thead><tr><th>contract</th><th>planned experiments</th><th>results</th><th>exhausted behaviour keys</th></tr></thead><tbody>${contract}</tbody></table><p class="note">Planner exhausted means the planner's enumerated space for that property was used up; it is not proof of exhaustive coverage.</p></section>`;
+  const contract = s.coverage.contract.map(x => `<tr><td>${esc(x.contractId)}</td><td>${esc(x.approved === null ? 'unknown' : yesNo(x.approved))}</td><td>${esc(x.planned)}</td><td>${esc(x.examples)}</td><td>${esc(x.variants)}</td><td>${esc(Object.entries(x.outcomes).map(([k, n]) => `${k}=${n}`).join(', '))}</td><td>${esc(x.distinctBehaviourKeys)}</td><td>${esc(x.exhaustedBehaviourKeys)}</td></tr>`).join('') || '<tr><td colspan="8">none recorded</td></tr>';
+  const caption = `Contract-based exploration${s.contractExploration.approved.source === 'unavailable' ? ' (approved contracts not recorded in this ledger)' : ''}`;
+  return `<section aria-labelledby="coverage"><h2 id="coverage">Exploration coverage</h2><table><caption>Property-based exploration</caption><thead><tr><th>property</th><th>planned</th><th>adjudicated</th><th>violations</th><th>planner exhausted (yes/no)</th></tr></thead><tbody>${property}</tbody></table><table><caption>${esc(caption)}</caption><thead><tr><th>contract</th><th>approved</th><th>planned</th><th>examples</th><th>variants</th><th>outcomes</th><th>behaviour keys</th><th>exhausted</th></tr></thead><tbody>${contract}</tbody></table><p class="note">Planner exhausted means the planner's enumerated space for that property was used up; it is not proof of exhaustive coverage.</p></section>`;
 }
 function discovery(s: InvestigationSections): string {
   const rows = s.contractDiscovery.batches.map(x => `<tr><td>${esc(x.batchId)}</td><td>${esc(x.outcome)}</td><td>${esc(x.reason ?? '—')}</td><td>${esc(x.accepted)}</td><td>${esc(x.rejected)}</td><td>${esc(x.requests ?? 'unknown')}</td></tr>`).join('') || '<tr><td colspan="6">none recorded</td></tr>';
@@ -58,7 +65,11 @@ function discovery(s: InvestigationSections): string {
 }
 function recovery(s: InvestigationSections): string {
   const rows = s.recoveryTimeline.map(x => `<li>${esc(x.seq)} · ${esc(x.kind)} · ${esc(x.timeUtc)}</li>`).join('');
-  return `<section aria-labelledby="recovery"><h2 id="recovery">Recovery timeline</h2>${rows ? `<ol>${rows}</ol>` : '<p>No recovery events.</p>'}</section>`;
+  const ce = s.contractExploration;
+  const starts = ce.processStarts.map(x => `<li>${esc(x.seq)} · ${esc(x.timeUtc)} · ${esc(x.progressEvents)}</li>`).join('');
+  const reconciled = ce.reconciliations.map(x => `<li>${esc(x.seq)} · ${esc(x.timeUtc)} · ${esc(x.owner)} · ${esc(x.result)}</li>`).join('');
+  const limits = ce.evidenceLimitations.map(x => `<li>${esc(x)}</li>`).join('');
+  return `<section aria-labelledby="recovery"><h2 id="recovery">Recovery timeline</h2>${rows ? `<ol>${rows}</ol>` : '<p>No recovery events.</p>'}<h3>Process starts</h3><ul>${starts}</ul><h3>Automated container reconciliation</h3><ul>${reconciled}</ul><h3>Evidence limitations</h3><ul>${limits}</ul></section>`;
 }
 function provenance(s: InvestigationSections): string {
   const p = s.provenance;
@@ -68,5 +79,9 @@ function provenance(s: InvestigationSections): string {
   return `<section aria-labelledby="provenance"><h2 id="provenance">Evidence provenance</h2><dl><dt>Discovery images</dt><dd>${list(p.discoveryImages)}</dd><dt>Property approval digests</dt><dd>${list(p.propertyApprovalSha256)}</dd><dt>Planner digests</dt><dd>${list(p.explorationPlannerDigests)}</dd><dt>Repair plans</dt><dd>${list(plans)}</dd></dl>${unreadable ? `<p class="warning">Unreadable ledger payloads: ${esc(unreadable)}</p>` : ''}</section>`;
 }
 export function renderInvestigationSectionsHtml(s: InvestigationSections, context: { readonly overviewRecorded: boolean | null } = { overviewRecorded: null }): string {
-  return [glance(s, context), dossiers(s), repairs(s), coverage(s), discovery(s), recovery(s), provenance(s)].join('');
+  const selection = s.contractExploration.selection;
+  const adaptive = selection.recorded > 0
+    ? `<p>By mode: ${esc(Object.entries(selection.byMode).map(([key, value]) => `${key}=${value}`).join(', '))}</p><p>By strategy: ${esc(Object.entries(selection.byStrategy).map(([key, value]) => `${key}=${value}`).join(', '))}</p>`
+    : `<p>${esc('Per-choice selection reasons were not recorded in this ledger (they are recorded by ARIMA from commit d38e9f6 onward).')}</p>`;
+  return [glance(s, context), dossiers(s), repairs(s), coverage(s), `<section aria-labelledby="adaptive-selection"><h2 id="adaptive-selection">Adaptive selection</h2>${adaptive}</section>`, discovery(s), recovery(s), provenance(s)].join('');
 }

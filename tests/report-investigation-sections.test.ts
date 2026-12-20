@@ -70,7 +70,8 @@ test('repair author provenance, checks, contract coverage and discovery are proj
   f.store.close(); const result = readInvestigationSections(f.path, 'mv-1', Number.MAX_SAFE_INTEGER);
   assert.equal(result.repairs.verdicts[0]!.authorKind, 'deterministic-fixture'); assert.deepEqual(result.repairs.verdicts[0]!.checks, checks);
   assert.equal(result.repairs.verdicts[1]!.authorKind, 'recorded-author'); assert.deepEqual(result.coverage.contract[0],
-    { kind: 'contract-based', contractId: 'c-1', planned: 2, results: { held: 1 }, exhaustedBehaviourKeys: 1 });
+    { kind: 'contract-based', contractId: 'c-1', planned: 2, examples: 2, variants: 0, executed: 1, outcomes: {},
+      distinctBehaviourKeys: 0, approved: null, results: { held: 1 }, exhaustedBehaviourKeys: 1 });
   assert.equal(result.contractDiscovery.batches[0]!.rejected, 3); assert.equal(result.contractDiscovery.batches[0]!.requests, 1);
   assert.equal(result.contractDiscovery.proposalsRecorded, 2); assert.equal(result.contractDiscovery.approvals, 'not-recorded-in-ledger');
 });

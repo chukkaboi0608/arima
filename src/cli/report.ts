@@ -120,15 +120,15 @@ export function runReportCli(args: string[]): { ok: boolean; payload: unknown } 
   if (args[0] === 'edition') {
     const verify = args[1] === 'verify';
     const flags = parseFlags(args.slice(verify ? 2 : 1), verify
-      ? ['--ledger', '--mission-id', '--dir', '--artwork', '--artwork-alt', '--artwork-provenance']
-      : ['--ledger', '--mission-id', '--out', '--generated-at', '--repository', '--codename', '--artwork', '--artwork-alt', '--artwork-provenance']);
+      ? ['--ledger', '--mission-id', '--dir', '--artwork', '--artwork-alt', '--artwork-provenance', '--reviewed-contracts']
+      : ['--ledger', '--mission-id', '--out', '--generated-at', '--repository', '--codename', '--artwork', '--artwork-alt', '--artwork-provenance', '--reviewed-contracts']);
     const ledger = flags.get('--ledger');
     const missionId = flags.get('--mission-id');
     if (!ledger || !missionId) throw new Error('Invalid edition arguments.');
     if (verify) {
       const dir = flags.get('--dir');
       if (!dir) throw new Error('Invalid edition arguments.');
-      const payload = verifyInvestigatorEdition(ledger, missionId, dir, artworkFlags(flags));
+      const payload = verifyInvestigatorEdition(ledger, missionId, dir, { ...artworkFlags(flags), ...(flags.has('--reviewed-contracts') ? { reviewedContractsPath: flags.get('--reviewed-contracts') } : {}) });
       return { ok: payload.ok, payload };
     }
     const out = flags.get('--out');
@@ -137,7 +137,7 @@ export function runReportCli(args: string[]): { ok: boolean; payload: unknown } 
     const payload = writeInvestigatorEdition(ledger, missionId, out, { generatedAtUtc,
       ...(flags.has('--repository') ? { repository: flags.get('--repository') } : {}),
       ...(flags.has('--codename') ? { operationCodename: flags.get('--codename') } : {}),
-      ...artworkFlags(flags) });
+      ...artworkFlags(flags), ...(flags.has('--reviewed-contracts') ? { reviewedContractsPath: flags.get('--reviewed-contracts') } : {}) });
     return { ok: true, payload };
   }
   const isVerify = args[0] === 'verify';
