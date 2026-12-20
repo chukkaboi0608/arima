@@ -31,7 +31,8 @@ function reviewedFile(ids: readonly string[]): string {
       proposal: proposal(id), note: '' })) });
 }
 const APPROVED = ['alpha-contract', 'beta-contract', 'gamma-contract'];
-function fixture(t: TestContext, options: { readonly contractsEvent?: boolean; readonly selection?: boolean; readonly maxContainers?: number } = {}) {
+function fixture(t: TestContext, options: { readonly contractsEvent?: boolean; readonly selection?: boolean; readonly maxContainers?: number;
+  readonly policy2?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'arima-ce-')); chmodSync(root, 0o700);
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const raw = reviewedFile(APPROVED);
@@ -44,9 +45,10 @@ function fixture(t: TestContext, options: { readonly contractsEvent?: boolean; r
     store.appendEvent(MISSION, mission.seq, kind, JSON.stringify(payload), { state, checkpoint: null });
   };
   append('investigation-mission.configured', { schemaVersion: 1, profile: PYTHON_SEMVER_PROFILE.id, commitSha: PYTHON_SEMVER_PROFILE.commitSha,
-    treeSha256: PYTHON_SEMVER_PROFILE.treeSha256, reviewedContractsSha256: sha, seed: 1, maxExperiments: 20, maxContainers: options.maxContainers ?? 40 });
+    treeSha256: PYTHON_SEMVER_PROFILE.treeSha256, reviewedContractsSha256: sha, seed: 1, maxExperiments: 20, maxContainers: options.maxContainers ?? 40, ...(options.policy2 ? { selectionPolicy: 2 } : {}) });
   if (options.contractsEvent) append('investigation-mission.contracts', { reviewedContractsSha256: sha,
-    approved: APPROVED.map(id => ({ id, contractSha256: contractDigest(proposal(id)) })), rejected: 0 });
+    approved: APPROVED.map((id, i) => ({ id, contractSha256: contractDigest(proposal(id)),
+      ...(options.policy2 ? { examples: [4, 1, 2][i] } : {}) })), rejected: 0 });
   append('investigation-mission.image', { imageId: 'sha256:' + '1'.repeat(64) });
   let run = 0;
   const experiment = (n: number): string => n.toString(16).padStart(64, '0');
@@ -146,4 +148,18 @@ test('a count-based stop label the durable counts do not support is reported as 
   const f = fixture(t, { maxContainers: 64 });
   const stop = readInvestigationSections(f.ledger, MISSION, Number.MAX_SAFE_INTEGER).contractExploration.stop!;
   assert.equal(stop.recordedLabel, 'max-experiments'); assert.equal(stop.derivedReason, 'stopped'); assert.equal(stop.labelCorrected, true);
+});
+
+test('a policy-2 mission reports its selection policy and the documented examples that could not run', t => {
+  const f = fixture(t, { contractsEvent: true, policy2: true });
+  const sections = readInvestigationSections(f.ledger, MISSION, Number.MAX_SAFE_INTEGER);
+  assert.equal(sections.contractExploration.selectionPolicy, 2);
+  assert.deepEqual(sections.contractExploration.examplesNotRun,
+    [{ contractId: 'beta-contract', documented: 1, executed: 0 }, { contractId: 'gamma-contract', documented: 2, executed: 0 }]);
+  const html = renderInvestigationSectionsHtml(sections, { overviewRecorded: false });
+  assert.ok(html.includes('beta-contract 1 of 1, gamma-contract 2 of 2'));
+  assert.ok(html.includes('not exhaustive semantic coverage'));
+  // A ledger without a bound policy (every mission before policy 2) renders without either field: historical editions reproduce.
+  const legacy = readInvestigationSections(fixture(t).ledger, MISSION, Number.MAX_SAFE_INTEGER).contractExploration;
+  assert.ok(!('selectionPolicy' in legacy) && !('examplesNotRun' in legacy));
 });

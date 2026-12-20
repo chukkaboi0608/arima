@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -94,7 +94,7 @@ test('fresh investigation persists configuration, image, dispatch reservations, 
       const configured = ledger.listEventsOfKinds(result.missionId, ['investigation-mission.configured']);
       assert.ok(contractEvents[0]!.seq > configured[0]!.seq);
       assert.deepEqual((JSON.parse(contractEvents[0]!.payload ?? '{}') as { approved: unknown[] }).approved,
-        [{ id: proposal.id, contractSha256: contractDigest(proposal) }]);
+        [{ id: proposal.id, contractSha256: contractDigest(proposal), examples: proposal.examples.length }]);
       const stopped = ledger.listEventsOfKinds(result.missionId, ['investigation-mission.stopped']).at(-1)!;
       assert.equal((JSON.parse(stopped.payload ?? '{}') as { containersRemaining: number }).containersRemaining,
         Number(f.args[f.args.indexOf('--max-containers') + 1]) - result.containerExecutions);
@@ -377,4 +377,59 @@ test('owned-container cleanup: removed, absent, failed removal and an unreadable
   // The failure seen in the first acceptance resume: inspect output truncated at the limit (ok false, exit 0).
   await assert.rejects(removeOwnedContainer(name, script([result(false, 0, '[{', '', true)]).docker), /cleanup failed/u);
   await assert.rejects(removeOwnedContainer('not-an-owned-name', script([]).docker), /cleanup failed/u);
+});
+
+test('a new mission binds selection policy 2 into its durable configuration identity', async () => {
+  const f = fixture(64, 'investigate-policy2');
+  try {
+    const result = await runInvestigationCli(f.args, { deps: f.deps });
+    assert.equal(result.selectionPolicy, 2);
+    const store = new LedgerStore(f.ledger);
+    try {
+      const configured = store.listEventsOfKinds('investigate-policy2', ['investigation-mission.configured'])[0]!.payload!;
+      assert.equal((JSON.parse(configured) as { selectionPolicy: number }).selectionPolicy, 2);
+      assert.equal(store.getMission('investigate-policy2')!.configSha256, createHash('sha256').update(configured).digest('hex'));
+      const results = store.listEventsOfKinds('investigate-policy2', ['contract.experiment-result']).map(e => JSON.parse(e.payload!) as object);
+      assert.ok(results.length > 0 && results.every(r => 'behaviourClass' in r));
+      const stopped = JSON.parse(store.listEventsOfKinds('investigate-policy2', ['investigation-mission.stopped']).at(-1)!.payload!) as
+        { selectionPolicy: number };
+      assert.equal(stopped.selectionPolicy, 2);
+    } finally { store.close(); }
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('an existing policy-1 mission keeps its original rules on resume and is never migrated', async () => {
+  // Learn the exact configuration of this fixture from a fresh mission, then create a legacy mission bound to the policy-1
+  // identity (the configuration without selectionPolicy), as missions created before policy 2 are.
+  const probe = fixture(64, 'investigate-probe');
+  let legacy: Record<string, unknown>;
+  try {
+    await runInvestigationCli(probe.args, { deps: probe.deps });
+    const store = new LedgerStore(probe.ledger);
+    try {
+      legacy = JSON.parse(store.listEventsOfKinds('investigate-probe', ['investigation-mission.configured'])[0]!.payload!) as Record<string, unknown>;
+    } finally { store.close(); }
+  } finally { rmSync(probe.root, { recursive: true, force: true }); }
+  delete legacy.selectionPolicy;
+  const f = fixture(64, 'investigate-legacy');
+  try {
+    const store = new LedgerStore(f.ledger);
+    try {
+      const text = JSON.stringify(legacy);
+      store.createMission({ id: 'investigate-legacy', configSha256: createHash('sha256').update(text).digest('hex'),
+        baselineSha: String(legacy.commitSha), deadlineUtc: '2099-01-01T00:00:00Z' });
+      store.appendEvent('investigate-legacy', store.getMission('investigate-legacy')!.seq, 'investigation-mission.configured', text,
+        { state: 'BASELINED', checkpoint: null });
+    } finally { store.close(); }
+    const result = await runInvestigationCli(f.args, { deps: f.deps });
+    assert.equal(result.selectionPolicy, 1); assert.equal(result.resumed, true);
+    const after = new LedgerStore(f.ledger);
+    try {
+      const payloads = after.listEventsOfKinds('investigate-legacy', ['contract.experiment-result', 'contract.selection'])
+        .map(e => JSON.parse(e.payload!) as object);
+      assert.ok(payloads.length > 0);
+      assert.ok(payloads.every(p => !('behaviourClass' in p) && !('selectionPolicy' in p)), 'policy-1 events, never migrated');
+      assert.equal(after.listEventsOfKinds('investigate-legacy', ['investigation-mission.configured']).length, 1);
+    } finally { after.close(); }
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

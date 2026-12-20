@@ -8,11 +8,11 @@ export interface StrategyStats {
   readonly violations: number;
   readonly saturated: boolean;
 }
-export interface InvestigationPolicy { readonly saturationMisses: number; readonly explorationFloor: number }
+export interface InvestigationPolicy { readonly saturationMisses: number; readonly explorationFloor: number; readonly version?: 1 | 2; readonly maxAmbiguityLeads?: number }
 export interface SelectionScore { readonly strategy: string; readonly attempts: number; readonly novel: number;
   readonly consecutiveMisses: number; readonly score: number; readonly saturated: boolean }
 export interface SelectionBasis {
-  readonly mode: 'lead' | 'exploration-floor' | 'ranked';
+  readonly mode: 'lead' | 'exploration-floor' | 'ranked' | 'example-round-robin';
   readonly leadReason: string | null;
   readonly scores: readonly SelectionScore[];
 }
@@ -50,7 +50,10 @@ export class InvestigationMemory {
             typeof row.behaviourKey !== 'string' || !KEY.test(row.behaviourKey) || typeof row.novel !== 'boolean' ||
             !['held', 'violated', 'ambiguous', 'infra'].includes(String(row.outcome))) fail();
           const stats = this.#stats.get(row.strategy as string)!;
-          const novel = !this.#seen.has(row.behaviourKey as string);
+          // Policy 2 counts only held and violated outcomes as novel.
+          const novel = this.#policy.version === 2
+            ? (row.outcome === 'held' || row.outcome === 'violated') && !this.#seen.has(row.behaviourKey as string)
+            : !this.#seen.has(row.behaviourKey as string);
           if (row.novel !== novel) fail();
           this.#seen.add(row.behaviourKey as string);
           const reason = row.outcome === 'violated' ? 'neighbourhood-of-violation' :
@@ -84,7 +87,11 @@ export class InvestigationMemory {
   static open(store: LedgerStore, missionId: string, strategies: readonly string[], policy: InvestigationPolicy): InvestigationMemory {
     if (!Array.isArray(strategies) || strategies.length === 0 || strategies.some(s => !STRATEGY.test(s)) ||
       new Set(strategies).size !== strategies.length || !Number.isInteger(policy.saturationMisses) ||
-      policy.saturationMisses < 1 || policy.saturationMisses > 1000 || !Number.isFinite(policy.explorationFloor) ||
+      policy.saturationMisses < 1 || policy.saturationMisses > 1000 ||
+      (policy.version !== undefined && policy.version !== 1 && policy.version !== 2) ||
+      (policy.version === 2 && policy.maxAmbiguityLeads !== undefined &&
+        (!Number.isInteger(policy.maxAmbiguityLeads) || policy.maxAmbiguityLeads < 0 || policy.maxAmbiguityLeads > 100)) ||
+      !Number.isFinite(policy.explorationFloor) ||
       policy.explorationFloor < 0 || policy.explorationFloor > 1) fail();
     return new InvestigationMemory(store, missionId, strategies, policy);
   }
@@ -100,7 +107,10 @@ export class InvestigationMemory {
   recordAttempt(strategy: string, behaviourKey: string, outcome: Outcome): { novel: boolean; leads: readonly string[] } {
     this.#unknown(strategy);
     if (!KEY.test(behaviourKey) || !['held', 'violated', 'ambiguous', 'infra'].includes(outcome)) fail();
-    const novel = !this.#seen.has(behaviourKey);
+    // Policy 2 counts only held and violated outcomes as novel.
+    const novel = this.#policy.version === 2
+      ? (outcome === 'held' || outcome === 'violated') && !this.#seen.has(behaviourKey)
+      : !this.#seen.has(behaviourKey);
     this.#append('investigation.attempt', { strategy, behaviourKey, novel, outcome });
     this.#seen.add(behaviourKey);
     const stats = this.#stats.get(strategy)!;
@@ -111,7 +121,11 @@ export class InvestigationMemory {
     const leads: string[] = [];
     const reason = outcome === 'violated' ? 'neighbourhood-of-violation' : outcome === 'ambiguous' ? 'resolve-ambiguity' : null;
     const attemptKey = reason ? `${strategy}\n${behaviourKey}\n${reason}` : '';
-    if (reason && !this.#attemptLeads.has(attemptKey) && this.openLeads().length < 10_000) {
+    // Policy 2 bounds ambiguity leads over their full recorded lifetime, not just while open.
+    const ambiguityCount = [...this.#leads.values()].filter(lead => lead.strategy === strategy && lead.reason === 'resolve-ambiguity').length;
+    const ambiguityAllowed = this.#policy.version !== 2 || outcome !== 'ambiguous' ||
+      ambiguityCount < (this.#policy.maxAmbiguityLeads ?? 2);
+    if (reason && ambiguityAllowed && !this.#attemptLeads.has(attemptKey) && this.openLeads().length < 10_000) {
       const priority = outcome === 'violated' ? 1 : 2;
       const leadId = `lead-${createHash('sha256').update(`${strategy}\n${behaviourKey}\n${reason}`).digest('hex').slice(0, 16)}`;
       this.#attemptLeads.add(attemptKey);

@@ -24,6 +24,11 @@ function glance(s: InvestigationSections, context: { readonly overviewRecorded: 
     ...(ce.stop ? [['Stop reason', ce.stop.derivedReason, ce.stop.labelCorrected
       ? `recorded label "${ce.stop.recordedLabel}" corrected from durable counts: ${ce.stop.containersReserved} of ${ce.stop.containerCap} containers reserved, ${ce.stop.experimentsPlanned} of ${ce.stop.experimentCap} experiments planned`
       : `${ce.stop.containersReserved} of ${ce.stop.containerCap} containers reserved, ${ce.stop.experimentsPlanned} of ${ce.stop.experimentCap} experiments planned`] as const] : []),
+    ...(ce.selectionPolicy !== undefined ? [['Selection policy', ce.selectionPolicy,
+      'bound into this mission\'s configuration identity: documented examples round-robin first; novelty by outcome class, not values (not exhaustive semantic coverage); ambiguity bounded'] as const] : []),
+    ...(ce.examplesNotRun !== undefined ? [['Documented examples not run', ce.examplesNotRun.length === 0 ? 'none'
+      : ce.examplesNotRun.map(x => `${x.contractId} ${x.documented - x.executed} of ${x.documented}`).join(', '),
+      'documented examples of approved contracts without a recorded result when the mission stopped'] as const] : []),
     ['Repair verdicts', s.repairs.verdicts.length, 'Judge decisions; see Behavioural repair verdicts'],
   ];
   const rows = items.map(([term, value, definition]) => `<dt>${esc(term)}</dt><dd>${esc(value)}<span class="def">${esc(definition)}</span></dd>`).join('');

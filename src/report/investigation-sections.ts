@@ -73,6 +73,10 @@ export interface InvestigationSections {
     readonly processStarts: readonly { readonly seq: number; readonly timeUtc: string; readonly progressEvents: number }[];
     readonly reconciliations: readonly { readonly seq: number; readonly timeUtc: string; readonly owner: string; readonly result: string }[];
     readonly evidenceLimitations: readonly string[];
+    /** Present only for missions whose configuration binds a selection policy (policy 2 onward). */
+    readonly selectionPolicy?: number;
+    /** Present only when the ledger records each approved contract's documented example count (policy-2 missions). */
+    readonly examplesNotRun?: readonly { readonly contractId: string; readonly documented: number; readonly executed: number }[];
   };
   readonly recoveryTimeline: readonly { readonly seq: number; readonly kind: string; readonly timeUtc: string }[];
   readonly provenance: {
@@ -126,7 +130,7 @@ function authorKind(author: string | null): RepairVerdictView['authorKind'] {
 
 interface Row { readonly seq: number; readonly kind: string; readonly timeUtc: string }
 interface PropertyTally { planned: number; exhausted: boolean; adjudicated: number; violations: number }
-interface Configured { readonly profile: string; readonly maxContainers: number; readonly maxExperiments: number; readonly reviewedContractsSha256: string }
+interface Configured { readonly selectionPolicy: number | null; readonly profile: string; readonly maxContainers: number; readonly maxExperiments: number; readonly reviewedContractsSha256: string }
 interface ContractTally { planned: number; examples: number; variants: number; readonly results: Map<string, number>; readonly outcomes: Map<string, number>; readonly keys: Set<string>; exhausted: number }
 
 /** Accumulates the projection; each `on*` handler returns false for a payload it cannot read. */
@@ -142,6 +146,9 @@ class Projection {
   private readonly resultKeys = new Set<string>();
   private configured: Configured | null = null;
   private approvedIds: string[] | null = null;
+  private documentedExamples: Map<string, number> | null = null;
+  private readonly exampleExperiments = new Set<string>();
+  private readonly executedExamples = new Map<string, number>();
   private selectionsMode = new Map<string, number>();
   private selectionsStrategy = new Map<string, number>();
   private selectionCount = 0;
@@ -249,7 +256,7 @@ class Projection {
       if (!isString(p.contractId) || !isString(p.experimentId)) return false;
       const contract = this.contract(p.contractId);
       contract.planned++;
-      if (p.parent === null || p.parent === undefined) contract.examples++; else contract.variants++;
+      if (p.parent === null || p.parent === undefined) { contract.examples++; this.exampleExperiments.add(p.experimentId); } else contract.variants++;
       this.experimentContract.set(p.experimentId, p.contractId);
       return true;
     }
@@ -300,12 +307,17 @@ class Projection {
       case 'mission.property-approval': return this.onIdentity(this.approvals, p.fileSha256);
       case 'investigation-mission.configured':
         if (!isString(p.profile) || !isCount(p.maxContainers) || !isCount(p.maxExperiments) || !isString(p.reviewedContractsSha256)) return false;
-        this.configured = { profile: p.profile, maxContainers: p.maxContainers, maxExperiments: p.maxExperiments,
+        if (p.selectionPolicy !== undefined && p.selectionPolicy !== 2) return false;
+        this.configured = { selectionPolicy: p.selectionPolicy === 2 ? 2 : null, profile: p.profile, maxContainers: p.maxContainers, maxExperiments: p.maxExperiments,
           reviewedContractsSha256: p.reviewedContractsSha256 };
         return true;
       case 'investigation-mission.contracts':
         if (!Array.isArray(p.approved) || !p.approved.every(item => isObject(item) && isString(item.id))) return false;
-        this.approvedIds = p.approved.map(item => (item as Obj).id as string); return true;
+        this.approvedIds = p.approved.map(item => (item as Obj).id as string);
+        if (p.approved.every(item => isCount((item as Obj).examples))) {
+          this.documentedExamples = new Map(p.approved.map(item => [(item as Obj).id as string, (item as Obj).examples as number]));
+        }
+        return true;
       case 'investigation-mission.image': return isString(p.imageId); // the process start itself is tracked by observeRow
       case 'investigation-mission.container-dispatched': this.dispatches++; return isCount(p.runIndex);
       case 'investigation-mission.container': this.containers++; return isCount(p.runIndex) && isString(p.status);
@@ -324,6 +336,7 @@ class Projection {
     for (const [experimentId, status, outcome, key] of this.experimentResults) {
       const contractId = this.experimentContract.get(experimentId);
       if (contractId !== undefined) {
+        if (this.exampleExperiments.has(experimentId)) bump(this.executedExamples, contractId);
         const c = this.contract(contractId); bump(c.results, status);
         if (outcome !== null) bump(c.outcomes, outcome);
         if (key !== null) c.keys.add(key);
@@ -392,7 +405,11 @@ class Projection {
         variants: [...this.contracts.values()].reduce((total, c) => total + c.variants, 0), byOutcome: sortedRecord(this.outcomeCounts), distinctBehaviourKeys: this.resultKeys.size,
         approved, stop,
         selection: { recorded: this.selectionCount, byMode: sortedRecord(this.selectionsMode), byStrategy: sortedRecord(this.selectionsStrategy) },
-        processStarts: starts, reconciliations: this.reconciliations, evidenceLimitations: limitations },
+        processStarts: starts, reconciliations: this.reconciliations, evidenceLimitations: limitations,
+        ...(configured?.selectionPolicy ? { selectionPolicy: configured.selectionPolicy } : {}),
+        ...(this.documentedExamples ? { examplesNotRun: [...this.documentedExamples].map(([contractId, documented]) =>
+          ({ contractId, documented, executed: this.executedExamples.get(contractId) ?? 0 }))
+          .filter(row => row.executed < row.documented).sort((a, b) => byCodeUnit(a.contractId, b.contractId)) } : {}) },
       recoveryTimeline: this.timeline.slice(0, MAX_LISTED),
       provenance: { discoveryImages: [...this.images], propertyApprovalSha256: [...this.approvals],
         explorationPlannerDigests: [...this.plannerDigests].sort(byCodeUnit), repairPlans: this.plans },

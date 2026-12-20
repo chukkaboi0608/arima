@@ -18,6 +18,7 @@ export interface ContractExplorationOptions {
   readonly seed: number;
   /** Hard ceiling 1..10000 on planned experiments for the mission. */
   readonly maxExperiments: number;
+  readonly selectionPolicy?: 1 | 2;
 }
 export interface ContractLead {
   readonly experimentId: string; readonly contractId: string; readonly inputs: Readonly<Record<string, InvocationValue>>;
@@ -31,7 +32,8 @@ export interface ContractExplorationSource {
   leads(): readonly ContractLead[];
   summary(): {
     readonly planned: number; readonly executed: number; readonly saturated: boolean;
-    readonly byContract: Readonly<Record<string, { readonly planned: number; readonly executed: number }>>;
+    readonly byContract: Readonly<Record<string, { readonly planned: number; readonly executed: number; readonly examples: number;
+      readonly examplesPlanned: number; readonly examplesExecuted: number }>>;
   };
 }
 
@@ -42,7 +44,7 @@ interface Planned {
 }
 interface Result {
   readonly experimentId: string; readonly status: ExampleOutcome['status']; readonly detail: string;
-  readonly behaviourKey: string; readonly outcome: MemoryOutcome;
+  readonly behaviourKey: string; readonly behaviourClass?: string; readonly outcome: MemoryOutcome;
 }
 
 // Not under 'investigation.*': InvestigationMemory owns that namespace and refuses kinds it does not know.
@@ -128,8 +130,11 @@ function parsePlanned(row: Record<string, unknown>, contracts: ReadonlyMap<strin
       known.has(row.experimentId) || !(row.parent === null || (typeof row.parent === 'string' && known.has(row.parent)))) invalid();
   return row as unknown as Planned;
 }
-function parseResult(row: Record<string, unknown>, known: ReadonlyMap<string, Planned>, results: ReadonlyMap<string, Result>): Result {
-  if (!exactKeys(row, ['experimentId', 'status', 'detail', 'behaviourKey', 'outcome']) || typeof row.experimentId !== 'string' ||
+function parseResult(row: Record<string, unknown>, known: ReadonlyMap<string, Planned>, results: ReadonlyMap<string, Result>, policy: 1 | 2): Result {
+  const keys = policy === 2 ? ['experimentId', 'status', 'detail', 'behaviourKey', 'behaviourClass', 'outcome'] :
+    ['experimentId', 'status', 'detail', 'behaviourKey', 'outcome'];
+  if (!exactKeys(row, keys) || (policy === 2 && (typeof row.behaviourClass !== 'string' || !HEX64.test(row.behaviourClass))) ||
+      typeof row.experimentId !== 'string' ||
       !known.has(row.experimentId) || results.has(row.experimentId) || !STATUSES.includes(row.status as ExampleOutcome['status']) ||
       typeof row.detail !== 'string' || row.detail.length > 500 || typeof row.behaviourKey !== 'string' ||
       !HEX64.test(row.behaviourKey) || !OUTCOMES.includes(row.outcome as MemoryOutcome)) invalid();
@@ -139,11 +144,14 @@ function parseResult(row: Record<string, unknown>, known: ReadonlyMap<string, Pl
 export function contractExplorationSource(options: ContractExplorationOptions): ContractExplorationSource {
   const ids = options.contracts.map(contract => contract.id);
   if (!Number.isInteger(options.seed) || options.seed < 0 || options.seed > 0x7fffffff || !Number.isInteger(options.maxExperiments) ||
-      options.maxExperiments < 1 || options.maxExperiments > 10_000 || ids.length < 1 || ids.length > 32 || new Set(ids).size !== ids.length) {
+      options.maxExperiments < 1 || options.maxExperiments > 10_000 ||
+      (options.selectionPolicy !== undefined && options.selectionPolicy !== 1 && options.selectionPolicy !== 2) || ids.length < 1 || ids.length > 32 || new Set(ids).size !== ids.length) {
     throw new Error('Invalid contract exploration options.');
   }
   const contracts = new Map(options.contracts.map(contract => [contract.id, contract]));
-  const memory = InvestigationMemory.open(options.store, options.missionId, ids, options.policy);
+  const selectionPolicy = options.selectionPolicy ?? 1;
+  const memory = InvestigationMemory.open(options.store, options.missionId, ids,
+    selectionPolicy === 2 ? { ...options.policy, version: selectionPolicy } : options.policy);
   const append = (kind: string, value: unknown): void => {
     const mission = options.store.getMission(options.missionId);
     if (!mission) invalid();
@@ -164,9 +172,10 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
         const value = parsePlanned(row, contracts, planned);
         planned.set(value.experimentId, value);
       } else if (event.kind === RESULT) {
-        const value = parseResult(row, planned, results);
+        const value = parseResult(row, planned, results, selectionPolicy);
         results.set(value.experimentId, value);
-        attemptSources.push({ contractId: planned.get(value.experimentId)!.contractId, behaviourKey: value.behaviourKey, outcome: value.outcome });
+        attemptSources.push({ contractId: planned.get(value.experimentId)!.contractId,
+          behaviourKey: selectionPolicy === 2 ? value.behaviourClass! : value.behaviourKey, outcome: value.outcome });
       } else {
         if (!exactKeys(row, ['contractId', 'behaviourKey']) || typeof row.contractId !== 'string' || !contracts.has(row.contractId) ||
             typeof row.behaviourKey !== 'string' || !HEX64.test(row.behaviourKey)) invalid();
@@ -185,11 +194,12 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
   // Interrupted experiments are offered again exactly once; anything planned later is returned by the refill that plans it.
   const recovered = [...planned.values()].filter(item => !results.has(item.experimentId));
 
+  const memoryKey = (result: Result): string => selectionPolicy === 2 ? result.behaviourClass! : result.behaviourKey;
   const latestBehaviour = (contractId: string): string | null => {
     let key: string | null = null;
     for (const item of planned.values()) {
       const result = results.get(item.experimentId);
-      if (item.contractId === contractId && result) key = result.behaviourKey;
+      if (item.contractId === contractId && result) key = memoryKey(result);
     }
     return key;
   };
@@ -225,12 +235,17 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
       if (refused !== null) throw refused;
       if (context.signal?.aborted) throw new Error('Contract experiment aborted before its result was recorded.');
       if (results.has(item.experimentId)) return { status: 'completed' };
-      const result: Result = { experimentId: item.experimentId, status, detail,
-        behaviourKey: hash(`${item.contractId}\n${json(steps)}`), outcome: memoryOutcome(proposal, status, steps) };
+      const behaviourKey = hash(`${item.contractId}\n${json(steps)}`);
+      const outcome = memoryOutcome(proposal, status, steps);
+      // Policy 2 groups by observable behaviour shape, excluding values and exception messages.
+      const behaviourClass = hash(['class-v2', item.contractId, outcome, status, detail,
+        ...steps.map(step => `${step.kind}:${step.type}`)].join('\n'));
+      const result: Result = { experimentId: item.experimentId, status, detail, behaviourKey,
+        ...(selectionPolicy === 2 ? { behaviourClass } : {}), outcome };
       // Same synchronous block: the result and its memory attempt are appended together.
       append(RESULT, result);
       results.set(item.experimentId, result);
-      memory.recordAttempt(item.contractId, result.behaviourKey, result.outcome);
+      memory.recordAttempt(item.contractId, memoryKey(result), result.outcome);
       return { status: 'completed' };
     };
     const op = `contract-${item.experimentId.slice(0, 32)}`;
@@ -247,12 +262,45 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
     planned.set(experimentId, item);
     return item;
   };
+  const triedKinds = (contractId: string): Set<string> => {
+    const tried = new Set<string>();
+    for (const item of planned.values()) {
+      if (item.contractId !== contractId || item.parent === null) continue;
+      const parent = planned.get(item.parent);
+      if (!parent) continue;
+      for (const key of Object.keys(parent.inputs)) {
+        const parentValue = parent.inputs[key]!;
+        const childValue = item.inputs[key]!;
+        if (json(parentValue) === json(childValue)) continue;
+        const index = mutationCandidates(parentValue).findIndex(candidate => json(candidate) === json(childValue));
+        if (index >= 0) tried.add(`${key}\n${index}`);
+      }
+    }
+    return tried;
+  };
   /** One new relational variant of `source`, or null after GENERATION_TRIES duplicates or invalid instantiations. */
   const variant = (source: Planned): Planned | null => {
     const proposal = contracts.get(source.contractId)!;
     if (!contractAllowsVariants(proposal)) return null;
     const keys = Object.keys(source.inputs).sort(byCodeUnit);
     if (keys.length === 0) return null;
+    if (selectionPolicy === 2) {
+      // Input novelty only orders variant generation; it is never counted as behavioural novelty.
+      const tried = triedKinds(source.contractId);
+      const kinds = keys.flatMap(key => mutationCandidates(source.inputs[key]!).map((_, index) => ({ key, index })))
+        .filter(kind => !tried.has(`${kind.key}\n${kind.index}`));
+      if (kinds.length > 0) {
+        const rotate = Math.floor(mulberry32(options.seed + planned.size)() * kinds.length);
+        const ordered = [...kinds.slice(rotate), ...kinds.slice(0, rotate)];
+        for (const kind of ordered) {
+          const candidates = mutationCandidates(source.inputs[kind.key]!);
+          const inputs = { ...source.inputs, [kind.key]: candidates[kind.index]! };
+          if (planned.has(experimentIdFor(source.contractId, inputs))) continue;
+          try { instantiate(proposal, { inputs, cited: false }); } catch { continue; }
+          return plan(source.contractId, inputs, false, source.experimentId);
+        }
+      }
+    }
     for (let attempt = 0; attempt < GENERATION_TRIES; attempt++) {
       const random = mulberry32(options.seed + planned.size + attempt);
       const key = keys[Math.floor(random() * keys.length)]!;
@@ -271,9 +319,22 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
     const proposal = contracts.get(choice.strategy)!;
     if (choice.leadId !== null) {
       const lead = memory.openLeads().find(item => item.leadId === choice.leadId)!;
-      const source = executedOf(lead.strategy).find(item => results.get(item.experimentId)!.behaviourKey === lead.sourceKey);
+      const matches = executedOf(lead.strategy).filter(item => memoryKey(results.get(item.experimentId)!) === lead.sourceKey);
+      let source: Planned | undefined = matches[0];
+      if (selectionPolicy === 2 && lead.reason === 'resolve-ambiguity') {
+        // Policy 2 resolves ambiguity from the last matching experiment's first eligible ancestor.
+        let ancestor: Planned | undefined = matches.at(-1);
+        source = undefined;
+        while (ancestor?.parent) {
+          ancestor = planned.get(ancestor.parent);
+          if (ancestor && ['held', 'violated'].includes(results.get(ancestor.experimentId)?.outcome ?? '')) {
+            source = ancestor;
+            break;
+          }
+        }
+      }
       const fresh: Planned[] = [];
-      for (let i = 0; source && i < VARIANTS_PER_LEAD; i++) {
+      for (let i = 0; source && i < (selectionPolicy === 2 && lead.reason === 'resolve-ambiguity' ? 1 : VARIANTS_PER_LEAD); i++) {
         const next = variant(source);
         if (next) fresh.push(next);
       }
@@ -286,9 +347,13 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
       return item ? [item] : null;
     }
     const executed = executedOf(proposal.id);
-    if (executed.length > 0) {
+    const eligible = selectionPolicy === 2 ? executed.filter(item => {
+      const outcome = results.get(item.experimentId)!.outcome;
+      return outcome === 'held' || outcome === 'violated';
+    }) : executed;
+    if (eligible.length > 0) {
       const random = mulberry32(options.seed + planned.size);
-      const next = variant(executed[Math.floor(random() * executed.length)]!);
+      const next = variant(eligible[Math.floor(random() * eligible.length)]!);
       if (next) return [next];
     }
     // Nothing new to try for this contract: count a miss so saturation progresses, or wait for its pending results.
@@ -300,13 +365,33 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
       if (!Number.isInteger(limit) || limit < 1) return [];
       const out = recovered.splice(0, limit).filter(item => !results.has(item.experimentId)).map(task);
       for (let guard = 0; out.length < limit && planned.size < options.maxExperiments && guard < limit * 64; guard++) {
+        // Policy 2 schedules documented examples round-robin before consulting memory selection.
+        if (selectionPolicy === 2) {
+          const candidates = ids.map((id, index) => ({ id, index,
+            examples: contracts.get(id)!.examples.filter(example => !planned.has(experimentIdFor(id, example.inputs))) }));
+          const available = candidates.filter(item => item.examples.length > 0);
+          if (available.length > 0) {
+            const chosen = available.sort((a, b) => [...planned.values()].filter(item => item.contractId === a.id && item.parent === null).length -
+              [...planned.values()].filter(item => item.contractId === b.id && item.parent === null).length || a.index - b.index)[0]!;
+            const example = chosen.examples[0]!;
+            const selectionSeed = options.seed + planned.size;
+            const item = plan(chosen.id, example.inputs, example.cited, null);
+            if (item) {
+              append(SELECTION, { selectionSeed, strategy: chosen.id, leadId: null, mode: 'example-round-robin',
+                leadReason: null, scores: [], outcome: 'planned', experimentIds: [item.experimentId], selectionPolicy: 2 });
+              out.push(task(item));
+            }
+            continue;
+          }
+        }
         const choice = memory.next(options.seed + planned.size);
         if (!choice) break;
         const selectionSeed = options.seed + planned.size;
         const fresh = planChoice(choice);
         if (fresh === null) break; // its pending experiments must finish first
         append(SELECTION, { selectionSeed, strategy: choice.strategy, leadId: choice.leadId, ...choice.basis,
-          outcome: fresh.length > 0 ? 'planned' : 'exhausted', experimentIds: fresh.map(item => item.experimentId) });
+          outcome: fresh.length > 0 ? 'planned' : 'exhausted', experimentIds: fresh.map(item => item.experimentId),
+          ...(selectionPolicy === 2 ? { selectionPolicy: 2 } : {}) });
         out.push(...fresh.map(task));
       }
       return Object.freeze(out);
@@ -320,12 +405,19 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
       }));
     },
     summary() {
-      const byContract: Record<string, { planned: number; executed: number }> = {};
-      for (const id of ids) byContract[id] = { planned: 0, executed: 0 };
+      const byContract: Record<string, { planned: number; executed: number; examples: number; examplesPlanned: number; examplesExecuted: number }> = {};
+      for (const id of ids) byContract[id] = { planned: 0, executed: 0, examples: contracts.get(id)!.examples.length,
+        examplesPlanned: 0, examplesExecuted: 0 };
       for (const item of planned.values()) {
         const entry = byContract[item.contractId]!;
         entry.planned++;
-        if (results.has(item.experimentId)) entry.executed++;
+        if (item.parent === null && contracts.get(item.contractId)!.examples.some(example =>
+          experimentIdFor(item.contractId, example.inputs) === item.experimentId)) entry.examplesPlanned++;
+        if (results.has(item.experimentId)) {
+          entry.executed++;
+          if (item.parent === null && contracts.get(item.contractId)!.examples.some(example =>
+            experimentIdFor(item.contractId, example.inputs) === item.experimentId)) entry.examplesExecuted++;
+        }
       }
       const saturated = memory.openLeads().length === 0 && ids.every(id => memory.stats(id).saturated);
       return { planned: planned.size, executed: results.size, saturated, byContract };
