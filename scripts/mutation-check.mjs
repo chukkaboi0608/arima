@@ -50,7 +50,8 @@ const SUITES = {
       to: "if (false) store.appendEvent(current.id, current.seq, 'investigation-mission.container-dispatched', JSON.stringify(event),",
       tests: ['cli-run-investigation'] },
     { id: 'finished-mission-runs-again', file: 'src/cli/run-investigation.ts',
-      from: "if (['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED'].includes(mission.state)) {", to: 'if (false) {',
+      from: "if (['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED'].includes(mission.state)) {",
+      to: "if (['NOT-A-STATE'].includes(mission.state)) {",
       tests: ['cli-run-investigation'] },
   ],
 };
