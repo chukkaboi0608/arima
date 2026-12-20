@@ -17,7 +17,7 @@ export interface G2Report {
   readonly disclosures: readonly string[];
 }
 
-const kinds = ['g2.configured', 'g2.reconciled', 'g2.preflight', 'g2.baselined', 'g2.environment', 'g2.experimenting', 'g2.experiment', 'g2.experiments-proposed', 'g2.investigator-uncertain', 'g2.investigator-failed', 'g2.experiment-rejected', 'g2.experiment-run', 'g2.experiment-classified', 'g2.adjudicating', 'g2.finding', 'g2.reporting', 'g2.environment-removed', 'g2.finalized', 'g2.failed'] as const;
+const kinds = ['g2.configured', 'g2.reconciled', 'g2.preflight', 'g2.baselined', 'g2.environment', 'g2.experimenting', 'g2.experiment', 'g2.experiments-proposed', 'g2.investigator-uncertain', 'g2.investigator-failed', 'g2.experiment-rejected', 'g2.experiment-run', 'g2.experiment-classified', 'g2.adjudicating', 'g2.finding', 'g2.reporting', 'g2.container-reserved', 'g2.container-finished', 'g2.container-reconciled', 'g2.image-reconciled', 'g2.environment-removed', 'g2.finalized', 'g2.failed'] as const;
 type Event = { kind: string; payload: string | null };
 function payload(event: Event): Record<string, unknown> {
   try { const value: unknown = JSON.parse(event.payload ?? '{}'); return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
@@ -52,7 +52,8 @@ export function readG2Report(store: LedgerStore, missionId: string): G2Report {
   experiments.sort((a, b) => a.id.localeCompare(b.id));
   const counts = Object.fromEntries(order.map(kind => [kind, experiments.filter(item => item.classification === kind).length])) as Record<FindingClass, number>;
   const proposed = by('g2.experiments-proposed')[0] ?? {};
-  const rejectedProposals = by('g2.experiment-rejected').map(item => ({ index: Number(item.index), id: (() => { try { const proposal = JSON.parse(str(item.proposal)) as Record<string, unknown>; return typeof proposal.id === 'string' ? proposal.id : null; } catch { return null; } })(), problems: arr(item.problems).map(str) }));
+  const rejectedList = arr(proposed.rejected).filter(value => value && typeof value === 'object') as Record<string, unknown>[];
+  const rejectedProposals = by('g2.experiment-rejected').map(item => { const index = Number(item.index); let id = typeof item.id === 'string' ? item.id : null; if (id === null) { try { const proposal = JSON.parse(str(item.proposal)) as Record<string, unknown>; id = typeof proposal.id === 'string' ? proposal.id : null; } catch { /* use batch record */ } } if (id === null) { const match = rejectedList.find(value => value.index === index); if (typeof match?.id === 'string') id = match.id; } return { index, id, problems: arr(item.problems).map(str) }; });
   const rejectedSeen = new Set(rejectedProposals.map(item => item.index));
   for (const value of arr(proposed.rejected)) if (value && typeof value === 'object') { const r=value as Record<string,unknown>; if(Number.isInteger(r.index)&&!rejectedSeen.has(Number(r.index))) rejectedProposals.push({index:Number(r.index),id:typeof r.id==='string'?r.id:null,problems:arr(r.problems).map(str)}); }
   const finalReason = str(by('g2.finalized')[0]?.reason) || null;

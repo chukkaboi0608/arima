@@ -110,10 +110,11 @@ export async function runG2Mission(deps: G2MissionDeps, o: G2MissionOptions): Pr
         } else {
           const batch = parseExperimentBatch(receipt.text, o.maxExperiments);
           const accepted: string[] = [], rejected: { index: number; id: string | null; problems: readonly string[] }[] = batch.rejected.map(item => ({ index: item.index, id: item.id, problems: item.problems }));
-          for (const item of batch.rejected) if (item.index >= 0 && item.proposal && typeof item.proposal === 'object' && !Array.isArray(item.proposal)) append('g2.experiment-rejected', { index: item.index, problems: item.problems.slice(0,16), proposal: canonicalJson(item.proposal).slice(0,4000) });
-          for (const candidate of batch.proposals) {
+          for (const item of batch.rejected) if (item.index >= 0 && item.proposal && typeof item.proposal === 'object' && !Array.isArray(item.proposal)) append('g2.experiment-rejected', { index: item.index, id: item.id, problems: item.problems.slice(0,16), proposal: canonicalJson(item.proposal).slice(0,4000) });
+          for (const [proposalIndex, candidate] of batch.proposals.entries()) {
+            const index = batch.indices[proposalIndex] ?? proposalIndex;
             const problems = checkProposal(candidate, o.profile, source);
-            if (problems.length) { const index = batch.proposals.indexOf(candidate); rejected.push({ index, id: candidate.id, problems: problems.slice(0,16) }); append('g2.experiment-rejected', { index, problems: problems.slice(0,16), proposal: canonicalJson(candidate).slice(0,4000) }); continue; }
+            if (problems.length) { rejected.push({ index, id: candidate.id, problems: problems.slice(0,16) }); append('g2.experiment-rejected', { index, id: candidate.id, problems: problems.slice(0,16), proposal: canonicalJson(candidate).slice(0,4000) }); continue; }
             const proposal = proposalFrom(candidate);
             append('g2.experiment', proposal);
             proposals.set(proposal.id, proposal);

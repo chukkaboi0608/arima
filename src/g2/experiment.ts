@@ -38,17 +38,17 @@ export function proposalProblems(x: unknown): string[] {
   if(!keys(x.resources,['timeoutMs'],'resources',p))p.push('resources.keys'); else if(!Number.isInteger(x.resources.timeoutMs)||(x.resources.timeoutMs as number)<1000||(x.resources.timeoutMs as number)>120000)p.push('resources.timeoutMs:range');
   return [...new Set(p)];
 }
-export function parseExperimentBatch(input: string, maxProposals: number): { readonly proposals: readonly ExperimentProposal[]; readonly rejected: readonly { index: number; id: string | null; reason: string; problems: readonly string[]; proposal?: unknown }[] } {
+export function parseExperimentBatch(input: string, maxProposals: number): { readonly proposals: readonly ExperimentProposal[]; readonly indices: readonly number[]; readonly rejected: readonly { index: number; id: string | null; reason: string; problems: readonly string[]; proposal?: unknown }[] } {
   const fences=[...input.matchAll(/```json[ \t]*\r?\n([\s\S]*?)\r?\n```/g)], body=fences.length===1?fences[0]?.[1]??'':input;
-  let parsed: unknown; try { parsed=JSON.parse(body) as unknown; } catch { return {proposals:[],rejected:[{index:-1,id:null,reason:'invalid-batch:keys',problems:['keys']}]}; }
-  if (!isObj(parsed) || Object.keys(parsed).length!==2 || !Object.hasOwn(parsed,'schema') || !Object.hasOwn(parsed,'experiments')) return {proposals:[],rejected:[{index:-1,id:null,reason:'invalid-batch:keys',problems:['keys']}]};
-  if(parsed.schema!==EXPERIMENT_BATCH_SCHEMA)return {proposals:[],rejected:[{index:-1,id:null,reason:'invalid-batch:schema',problems:['schema']}]};
-  if(!Array.isArray(parsed.experiments))return {proposals:[],rejected:[{index:-1,id:null,reason:'invalid-batch:experiments:count',problems:['experiments:count']}]};
-  if(!Number.isInteger(maxProposals)||maxProposals<1||parsed.experiments.length<1)return {proposals:[],rejected:[{index:-1,id:null,reason:'invalid-batch:experiments:count',problems:['experiments:count']}]};
-  if(parsed.experiments.length>maxProposals)return {proposals:[],rejected:[{index:-1,id:null,reason:'invalid-batch:max',problems:['max']}]};
-  const proposals:ExperimentProposal[]=[], rejected:{index:number;id:string|null;reason:string;problems:readonly string[];proposal?:unknown}[]=[], seen=new Set<string>();
-  parsed.experiments.forEach((item,index)=>{const problems=proposalProblems(item); const id=isObj(item)&&typeof item.id==='string'?item.id:null; if(problems.length){rejected.push({index,id,reason:`invalid-experiment:${problems[0]}`,problems:problems.slice(0,16),proposal:item});return;} const proposal=item as ExperimentProposal; if(seen.has(proposal.id)){rejected.push({index,id,reason:'invalid-experiment:id:duplicate',problems:['id:duplicate']});return;} seen.add(proposal.id);proposals.push(frozen(proposal));});
-  return {proposals:Object.freeze(proposals),rejected:Object.freeze(rejected)};
+  let parsed: unknown; try { parsed=JSON.parse(body) as unknown; } catch { return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:keys',problems:['keys']}]}; }
+  if (!isObj(parsed) || Object.keys(parsed).length!==2 || !Object.hasOwn(parsed,'schema') || !Object.hasOwn(parsed,'experiments')) return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:keys',problems:['keys']}]};
+  if(parsed.schema!==EXPERIMENT_BATCH_SCHEMA)return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:schema',problems:['schema']}]};
+  if(!Array.isArray(parsed.experiments))return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:experiments:count',problems:['experiments:count']}]};
+  if(!Number.isInteger(maxProposals)||maxProposals<1||parsed.experiments.length<1)return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:experiments:count',problems:['experiments:count']}]};
+  if(parsed.experiments.length>maxProposals)return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:max',problems:['max']}]};
+  const proposals:ExperimentProposal[]=[], indices:number[]=[], rejected:{index:number;id:string|null;reason:string;problems:readonly string[];proposal?:unknown}[]=[], seen=new Set<string>();
+  parsed.experiments.forEach((item,index)=>{const problems=proposalProblems(item); const id=isObj(item)&&typeof item.id==='string'?item.id:null; if(problems.length){rejected.push({index,id,reason:`invalid-experiment:${problems[0]}`,problems:problems.slice(0,16),proposal:item});return;} const proposal=item as ExperimentProposal; if(seen.has(proposal.id)){rejected.push({index,id,reason:'invalid-experiment:id:duplicate',problems:['id:duplicate']});return;} seen.add(proposal.id);proposals.push(frozen(proposal)); indices.push(index);});
+  return {proposals:Object.freeze(proposals),indices:Object.freeze(indices),rejected:Object.freeze(rejected)};
 }
 export function checkCitation(c: Citation, roots: readonly string[], source: SourceView): string | null {
   if (!roots.some(r => c.path === r || c.path.startsWith(`${r}/`))) return `citation-outside-roots:${c.path}`;

@@ -149,6 +149,8 @@ test('held, suspected-and-confirmed, Judge-rejected and nondeterministic experim
     assert.deepEqual(store.listUnresolved('g2-m'), []);
     assert.equal(store.getMission('g2-m')?.state, 'PARTIAL');
     const report = readG2Report(store, 'g2-m'); const md = renderG2Markdown(report);
+    // 1 stage (runs `node --version` when the profile has no build) + 1 baseline + 4 experiments x 2 runs.
+    assert.equal(report.resourceUsage.containersReserved, 10); assert.ok(report.resourceUsage.dockerMs >= 0);
     assert.ok(md.indexOf('exp-confirmed') < md.indexOf('exp-held'), 'confirmed findings are listed first');
     assert.match(md, /not operator-signed/u); assert.match(md, /No defect was planted/u);
     assert.match(md, /AI-generated experiments are not authoritative/u);
