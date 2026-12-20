@@ -211,3 +211,30 @@ test('proposalProblems names every structural problem by field; valid proposals 
   assert.match(parsed.rejected[0]!.reason, /^invalid-experiment:/u);
   assert.match(parseExperimentBatch('{"schema":"x","experiments":[]}', 4).rejected[0]!.reason, /^invalid-batch:/u);
 });
+
+test('the executor pins the artifact digest; a model-claimed digest must be well-formed and must match', () => {
+  const content = "import { test } from 'node:test';\ntest('x', () => {});\n";
+  const base = { id: 'exp-a', hypothesis: 'h', rationale: 'r', expected: { behaviour: 'b', evidence: [{ path: 'README.md', startLine: 1, endLine: 1, quote: 'q' }] },
+    preconditions: [], inputDomain: 'd', observation: 'tap-13', resources: { timeoutMs: 5000 } };
+  const batchOf = (artifact: Record<string, unknown>) => parseExperimentBatch(JSON.stringify({ schema: 'arima.experiment-batch/1', experiments: [{ ...base, artifact }] }), 4);
+  const unclaimed = batchOf({ language: 'typescript', content });
+  assert.equal(unclaimed.proposals[0]?.artifact.sha256, sha(content), 'digest computed by the executor');
+  assert.equal(unclaimed.proposals[0]?.artifact.claimedSha256, null);
+  assert.ok(Object.isFrozen(unclaimed.proposals[0]?.artifact));
+  const placeholder = batchOf({ language: 'typescript', content, sha256: '__HASH1__' });
+  assert.deepEqual(placeholder.proposals, []); assert.ok(placeholder.rejected[0]?.problems.includes('artifact.sha256:pattern'));
+  const wrong = batchOf({ language: 'typescript', content, sha256: 'a'.repeat(64) });
+  assert.equal(wrong.proposals[0]?.artifact.sha256, sha(content));
+  assert.equal(wrong.proposals[0]?.artifact.claimedSha256, 'a'.repeat(64));
+  const profile = parseExecutionProfile(profileJson());
+  const view: SourceView = { readFile: path => path === 'README.md' ? 'q\n' : null };
+  assert.ok(checkProposal(wrong.proposals[0]!, profile, view).includes('artifact-digest-mismatch'));
+  assert.deepEqual(checkProposal(unclaimed.proposals[0]!, profile, view), []);
+});
+
+test('the investigator prompt carries an exact reply skeleton with a full citation and no digest field', () => {
+  const profile = parseExecutionProfile(profileJson());
+  const prompt = buildInvestigatorPrompt({ profile, files: [{ path: 'src/ledger/store.ts', text: 'x' }], focus: 'f', maxExperiments: 3 });
+  assert.match(prompt, /"evidence":\[\{"path":"src\/ledger\/store\.ts","startLine":/u);
+  assert.match(prompt, /"artifact":\{"language":"typescript","content":/u);
+});

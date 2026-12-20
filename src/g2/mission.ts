@@ -116,7 +116,7 @@ export async function runG2Mission(deps: G2MissionDeps, o: G2MissionOptions): Pr
             const problems = checkProposal(candidate, o.profile, source);
             if (problems.length) { rejected.push({ index, id: candidate.id, problems: problems.slice(0,16) }); append('g2.experiment-rejected', { index, id: candidate.id, problems: problems.slice(0,16), proposal: canonicalJson(candidate).slice(0,4000) }); continue; }
             const proposal = proposalFrom(candidate);
-            append('g2.experiment', proposal);
+            append('g2.experiment', { ...proposal, artifact: { ...proposal.artifact, sha256: proposal.artifact.sha256, claimedSha256: proposal.artifact.claimedSha256 } });
             proposals.set(proposal.id, proposal);
             accepted.push(proposal.id);
           }

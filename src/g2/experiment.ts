@@ -3,7 +3,7 @@ import { sha256Hex } from './canonical.js';
 import type { ExecutionProfile } from './profile.js';
 export const EXPERIMENT_BATCH_SCHEMA = 'arima.experiment-batch/1' as const;
 export interface Citation { readonly path: string; readonly startLine: number; readonly endLine: number; readonly quote: string }
-export interface ExperimentProposal { readonly id: string; readonly hypothesis: string; readonly rationale: string; readonly expected: { readonly behaviour: string; readonly evidence: readonly Citation[] }; readonly preconditions: readonly string[]; readonly inputDomain: string; readonly artifact: { readonly language: string; readonly content: string; readonly sha256: string }; readonly observation: 'tap-13'; readonly resources: { readonly timeoutMs: number } }
+export interface ExperimentProposal { readonly id: string; readonly hypothesis: string; readonly rationale: string; readonly expected: { readonly behaviour: string; readonly evidence: readonly Citation[] }; readonly preconditions: readonly string[]; readonly inputDomain: string; readonly artifact: { readonly language: string; readonly content: string; readonly sha256: string; readonly claimedSha256: string | null }; readonly observation: 'tap-13'; readonly resources: { readonly timeoutMs: number } }
 export interface SourceView { readFile(path: string): string | null }
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 const text = (x: unknown, lo: number, hi: number): x is string => typeof x === 'string' && x.length >= lo && x.length <= hi;
@@ -29,10 +29,12 @@ export function proposalProblems(x: unknown): string[] {
     });
   }
   if (!Array.isArray(x.preconditions)) p.push('preconditions:count'); else { if(x.preconditions.length>8)p.push('preconditions:count'); x.preconditions.forEach((v,i)=>{if(!text(v,1,500))p.push(`preconditions[${i}]:length`);}); }
-  if (!keys(x.artifact,['language','content','sha256'],'artifact',p)) p.push('artifact.keys'); else {
+  if (!isObj(x.artifact)) p.push('artifact.keys'); else {
+    const artifactKeys = Object.keys(x.artifact);
+    if (!((artifactKeys.length === 2 && ['language','content'].every(k => Object.hasOwn(x.artifact as object, k))) || (artifactKeys.length === 3 && ['language','content','sha256'].every(k => Object.hasOwn(x.artifact as object, k))))) p.push('artifact.keys');
     if(typeof x.artifact.language!=='string'||!/^[a-z][a-z0-9+-]{0,31}$/.test(x.artifact.language))p.push('artifact.language:pattern');
     if(!text(x.artifact.content,1,65536))p.push('artifact.content:length');
-    if(typeof x.artifact.sha256!=='string'||!/^[0-9a-fA-F]{64}$/.test(x.artifact.sha256))p.push('artifact.sha256:pattern');
+    if (Object.hasOwn(x.artifact, 'sha256') && (typeof x.artifact.sha256!=='string'||!/^[0-9a-f]{64}$/.test(x.artifact.sha256)))p.push('artifact.sha256:pattern');
   }
   if(x.observation!=='tap-13')p.push('observation');
   if(!keys(x.resources,['timeoutMs'],'resources',p))p.push('resources.keys'); else if(!Number.isInteger(x.resources.timeoutMs)||(x.resources.timeoutMs as number)<1000||(x.resources.timeoutMs as number)>120000)p.push('resources.timeoutMs:range');
@@ -47,7 +49,7 @@ export function parseExperimentBatch(input: string, maxProposals: number): { rea
   if(!Number.isInteger(maxProposals)||maxProposals<1||parsed.experiments.length<1)return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:experiments:count',problems:['experiments:count']}]};
   if(parsed.experiments.length>maxProposals)return {proposals:[],indices:[],rejected:[{index:-1,id:null,reason:'invalid-batch:max',problems:['max']}]};
   const proposals:ExperimentProposal[]=[], indices:number[]=[], rejected:{index:number;id:string|null;reason:string;problems:readonly string[];proposal?:unknown}[]=[], seen=new Set<string>();
-  parsed.experiments.forEach((item,index)=>{const problems=proposalProblems(item); const id=isObj(item)&&typeof item.id==='string'?item.id:null; if(problems.length){rejected.push({index,id,reason:`invalid-experiment:${problems[0]}`,problems:problems.slice(0,16),proposal:item});return;} const proposal=item as ExperimentProposal; if(seen.has(proposal.id)){rejected.push({index,id,reason:'invalid-experiment:id:duplicate',problems:['id:duplicate']});return;} seen.add(proposal.id);proposals.push(frozen(proposal)); indices.push(index);});
+  parsed.experiments.forEach((item,index)=>{const problems=proposalProblems(item); const id=isObj(item)&&typeof item.id==='string'?item.id:null; if(problems.length){rejected.push({index,id,reason:`invalid-experiment:${problems[0]}`,problems:problems.slice(0,16),proposal:item});return;} const raw=item as Omit<ExperimentProposal, 'artifact'> & { artifact: { language: string; content: string; sha256?: string } }; if(seen.has(raw.id)){rejected.push({index,id,reason:'invalid-experiment:id:duplicate',problems:['id:duplicate']});return;} seen.add(raw.id); const claimedSha256 = raw.artifact.sha256 ?? null; const proposal: ExperimentProposal = { ...raw, artifact: { language: raw.artifact.language, content: raw.artifact.content, sha256: sha256Hex(new TextEncoder().encode(raw.artifact.content)), claimedSha256 } }; proposals.push(frozen(proposal)); indices.push(index);});
   return {proposals:Object.freeze(proposals),indices:Object.freeze(indices),rejected:Object.freeze(rejected)};
 }
 export function checkCitation(c: Citation, roots: readonly string[], source: SourceView): string | null {
@@ -64,7 +66,7 @@ export function importedSpecifiers(content: string): readonly string[] {
 }
 export function checkProposal(p: ExperimentProposal, profile: ExecutionProfile, source: SourceView): readonly string[] {
   const problems: string[]=[]; if(p.artifact.language!==profile.experiment.language)problems.push('language-mismatch');
-  if(sha256Hex(new TextEncoder().encode(p.artifact.content))!==p.artifact.sha256.toLowerCase())problems.push('artifact-digest-mismatch');
+  if(p.artifact.claimedSha256 !== null && p.artifact.claimedSha256 !== p.artifact.sha256)problems.push('artifact-digest-mismatch');
   if(new TextEncoder().encode(p.artifact.content).length>profile.experiment.maxArtifactBytes)problems.push('artifact-too-large'); if(p.resources.timeoutMs>profile.experiment.timeoutMs)problems.push('timeout-exceeds-profile');
   for(const spec of importedSpecifiers(p.artifact.content))for(const f of profile.evidence.forbiddenImports){const s=spec.startsWith('node:')?spec.slice(5):spec;if(s===f||s.startsWith(`${f}/`))problems.push(`forbidden-import:${spec}`);}
   for(const c of p.expected.evidence){const error=checkCitation(c,profile.evidence.citationRoots,source);if(error)problems.push(error);} return problems.sort((a,b)=>a<b?-1:a>b?1:0);
