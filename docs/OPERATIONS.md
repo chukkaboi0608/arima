@@ -1,6 +1,6 @@
 # arima
 
-<img src="assets/brand/investigator-sigil.svg" alt="ARIMA Investigator Sigil" width="96" height="96">
+<img src="../assets/brand/investigator-sigil.svg" alt="ARIMA Investigator Sigil" width="96" height="96">
 
 ARIMA — Autonomous software reliability engineer. While you sleep, it investigates.
 
