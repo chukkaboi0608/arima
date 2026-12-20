@@ -53,6 +53,8 @@ export const OUTCOME_COPY: Readonly<Record<MissionOutcome, { readonly headline: 
 export function deriveOutcome(snapshot: MorningVerdictSnapshot): MissionOutcome {
   if (snapshot.terminalStatus === 'failed') return 'failed';
   if (['partial', 'stopped', 'blocked', 'unknown'].includes(snapshot.terminalStatus)) return 'partial';
+  // A simulated verdict is not a mission result in either direction: never headline it as verified, rejected or "no defects".
+  if (snapshot.verdict?.simulated === true) return 'partial';
   if (snapshot.verdict?.decision === 'verified' && snapshot.verdict.simulated === false) return 'verified-repair';
   if (snapshot.verdict?.decision === 'rejected') return 'rejected-repair';
   if (snapshot.discovery.outcomes.confirmed > 0) return 'defects-unrepaired';

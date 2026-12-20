@@ -43,6 +43,9 @@ test('builds outcomes and relevant metrics for live, simulated and rejected verd
 
   const simulated = buildPresentation(fixture(t, 'verified', true), opts);
   assert.notEqual(simulated.outcome, 'verified-repair');
+  // Neither a simulated success nor a simulated rejection may be headlined as a mission result, nor as "no defects".
+  assert.equal(simulated.outcome, 'partial');
+  assert.equal(buildPresentation(fixture(t, 'rejected', true), opts).outcome, 'partial');
   assert.equal(simulated.executionMode, 'simulated');
   assert.ok(simulated.limitations.includes('Simulated evidence: not a live mission result.'));
 
