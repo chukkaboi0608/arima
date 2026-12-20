@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { openMissionTaskJournal } from '../adapters/omega-durable.js';
+import { runScheduledMissionWorkflow, type ScheduledMissionTask } from '../adapters/omega.js';
 import { buildProfileImage } from '../adapters/baseline-image.js';
-import { ContractBudgetExhausted, createProfileContractRunner } from '../investigation/contract-runner.js';
+import { createProfileContractRunner } from '../investigation/contract-runner.js';
 import { contractExplorationSource } from '../investigation/contract-exploration.js';
 import type { ContractRunner } from '../investigation/contracts.js';
 import { LedgerStore } from '../ledger/store.js';
+import type { ResourceSnapshot } from '../m4/scheduler.js';
 import { absoluteLocalPath } from '../local/files.js';
 import { captureProfileSnapshot } from '../local/snapshot-baseline.js';
 import { INVESTIGATION_PROFILES, type InvestigationTargetProfile } from '../targets/investigation-profiles.js';
@@ -19,10 +22,18 @@ export interface InvestigationDeps {
     budget: { readonly maxContainers: number; used: number };
     onDispatch: (e: { runIndex: 0 | 1 }) => void;
     onExecution: (e: { runIndex: 0 | 1; status: string; runnerVersion: string }) => void }) => Promise<ContractRunner>;
+  readonly origin?: 'live' | 'simulated';
+  /** Tests only: a resource snapshot in place of the host's (the production gate reads the ledger's real filesystem). */
+  readonly resources?: () => ResourceSnapshot;
+  readonly boundaryProbe?: (boundary: 'before-step' | 'after-step' | 'after-adjudication', operationId: string) => void;
 }
 export interface InvestigationResult {
   readonly missionId: string;
-  readonly stopReason: 'saturated' | 'max-experiments' | 'container-budget-exhausted' | 'aborted';
+  readonly stopReason: 'saturated' | 'max-experiments' | 'container-budget-exhausted' | 'aborted' | 'stopped';
+  readonly terminalState: string;
+  readonly finalizeReason: string | null;
+  /** True when the mission had already ended before this call: nothing was built or dispatched. */
+  readonly alreadyTerminal?: boolean;
   readonly planned: number;
   readonly executed: number;
   readonly containerExecutions: number;
@@ -55,7 +66,7 @@ export async function runInvestigationCli(args: readonly string[], options: { si
   const profile = INVESTIGATION_PROFILES.find(item => item.id === get('--profile'));
   if (!profile) invalid();
   const signal = options.signal ?? new AbortController().signal;
-  const deps = options.deps ?? {
+  const deps: InvestigationDeps = options.deps ?? {
     captureSnapshot: captureProfileSnapshot,
     buildImage: (workspace: string, selected: InvestigationTargetProfile, abort: AbortSignal) => buildProfileImage(workspace, selected, abort),
     createRunner: createProfileContractRunner,
@@ -67,6 +78,9 @@ export async function runInvestigationCli(args: readonly string[], options: { si
     maxContainers: Number(get('--max-containers')) };
   const configSha256 = createHash('sha256').update(JSON.stringify(config)).digest('hex');
   const store = new LedgerStore(get('--ledger'));
+  const ledgerPath = get('--ledger');
+  const journalPath = `${ledgerPath.replace(/\.sqlite$/u, '')}.omega-journal.sqlite`;
+  let taskJournal: Awaited<ReturnType<typeof openMissionTaskJournal>> | undefined;
   let image: { readonly imageId: string; cleanup(): Promise<void> } | undefined;
   try {
     let mission = store.getMission(get('--mission-id'));
@@ -80,6 +94,23 @@ export async function runInvestigationCli(args: readonly string[], options: { si
     } else if (mission.configSha256 !== configSha256 || mission.baselineSha !== profile.commitSha) {
       throw new Error("Investigation configuration differs from the mission's recorded configuration.");
     }
+    // A mission that already reached a terminal state (completed, partial, failed, or stopped by the operator) is final in the
+    // Omega model: report its recorded outcome without building an image or dispatching anything.
+    if (['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED'].includes(mission.state)) {
+      const stopped = store.listEventsOfKinds(mission.id, ['investigation-mission.stopped']).at(-1);
+      const recorded = stopped?.payload ? JSON.parse(stopped.payload) as {
+        stopReason?: InvestigationResult['stopReason']; finalizeReason?: string | null;
+        summary?: { planned?: number; executed?: number }; leads?: number } : {};
+      return { missionId: mission.id, stopReason: recorded.stopReason ?? 'stopped', planned: recorded.summary?.planned ?? 0,
+        executed: recorded.summary?.executed ?? 0,
+        containerExecutions: store.listEventsOfKinds(mission.id, ['investigation-mission.container-dispatched'], 0, 100).length,
+        leads: recorded.leads ?? 0, resumed: true, reportPath: `${get('--report-dir')}/investigation-leads.json`,
+        terminalState: mission.state, finalizeReason: recorded.finalizeReason ?? null, alreadyTerminal: true };
+    }
+    const journalEnabled = store.listEventsOfKinds(mission.id, ['mission.task-attempt']).length > 0;
+    if (journalEnabled && !existsSync(journalPath)) throw new Error('Omega task journal is missing for a journal-enabled mission.');
+    taskJournal = await openMissionTaskJournal(journalPath);
+    chmodSync(journalPath, 0o600);
     if (values.has('--image')) image = { imageId: get('--image'), cleanup: async () => {} };
     else image = await deps.buildImage(get('--workspace'), profile, signal);
     mission = store.getMission(get('--mission-id'))!;
@@ -100,40 +131,54 @@ export async function runInvestigationCli(args: readonly string[], options: { si
         { state: current.state, checkpoint: current.checkpoint });
     };
     const runner = await deps.createRunner({ profile, imageId: image.imageId, budget, onDispatch, onExecution });
-    const source = contractExplorationSource({ store, missionId: mission.id, origin: 'live', contracts: reviewed.approved, run: runner,
+    const origin = deps.origin ?? 'live';
+    const source = contractExplorationSource({ store, missionId: mission.id, origin, contracts: reviewed.approved, run: runner,
       policy: { saturationMisses: 8, explorationFloor: 0.1 }, seed: Number(get('--seed')), maxExperiments: Number(get('--max-experiments')) });
-    let stopReason: InvestigationResult['stopReason'] = 'max-experiments';
-    outer: while (true) {
-      if (signal.aborted) { stopReason = 'aborted'; break; }
-      const tasks = source.refill(4);
-      if (tasks.length === 0) { stopReason = source.summary().saturated ? 'saturated' : 'max-experiments'; break; }
-      for (const task of tasks) {
-        // Each experiment runs as a pair of containers: never start a pair the remaining budget cannot finish.
-        if (budget.maxContainers - budget.used < 2) { stopReason = 'container-budget-exhausted'; break outer; }
-        try {
-          await task.execute!({ mode: 'normal', origin: 'live', omegaRunId: `investigate-${mission.id}`, activeInvariants: [], signal });
-        } catch (error) {
-          if (signal.aborted) { stopReason = 'aborted'; break outer; }
-          if (error instanceof ContractBudgetExhausted) { stopReason = 'container-budget-exhausted'; break outer; }
-          throw error;
-        }
-      }
-    }
+    const offered = new Set<string>();
+    let budgetStop = false;
+    const refill = (limit: number): ScheduledMissionTask[] => {
+      const pairs = Math.floor((budget.maxContainers - budget.used) / 2) - offered.size;
+      if (pairs <= 0) { if (budget.maxContainers - budget.used < 2) budgetStop = true; return []; }
+      return source.refill(Math.min(limit, pairs)).map(task => {
+        offered.add(task.id);
+        const inner = task.execute!;
+        return { ...task, execute: async context => { offered.delete(task.id); return inner(context); } };
+      });
+    };
+    const bytes = () => ['', '-wal', '-shm'].reduce((sum, suffix) => {
+      try { return sum + statSync(ledgerPath + suffix).size; } catch { return sum; }
+    }, 0) + ['', '-wal', '-shm'].reduce((sum, suffix) => {
+      try { return sum + statSync(journalPath + suffix).size; } catch { return sum; }
+    }, 0);
+    const scheduled = await runScheduledMissionWorkflow(store,
+      { id: mission.id, configSha256: mission.configSha256, baselineSha: mission.baselineSha, deadlineUtc: mission.deadlineUtc },
+      { requestLimit: 0, deadlineUtc: mission.deadlineUtc, dataClassification: 'private' }, {
+        origin, tasks: [], taskJournal: taskJournal!, signal, exploration: { refill },
+        resources: deps.resources ?? (() => {
+          const disk = statfsSync(dirname(ledgerPath));
+          return { activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: bytes(),
+            freeDiskBytes: Number(disk.bavail) * Number(disk.bsize) };
+        }),
+        ...(deps.boundaryProbe ? { boundaryProbe: deps.boundaryProbe } : {}),
+      });
     const summary = source.summary();
     const leads = source.leads();
+    const stopReason: InvestigationResult['stopReason'] = signal.aborted ? 'aborted' : budgetStop ? 'container-budget-exhausted' :
+      summary.saturated ? 'saturated' : scheduled.terminalState === 'COMPLETED' || scheduled.terminalState === 'PARTIAL' ? 'max-experiments' : 'stopped';
     mission = store.getMission(mission.id)!;
-    store.appendEvent(mission.id, mission.seq, 'investigation-mission.stopped', JSON.stringify({ stopReason, summary, leads: leads.length }),
+    store.appendEvent(mission.id, mission.seq, 'investigation-mission.stopped', JSON.stringify({ stopReason, terminalState: scheduled.terminalState, finalizeReason: scheduled.finalizeReason, summary, leads: leads.length }),
       { state: mission.state, checkpoint: mission.checkpoint });
     const reportPath = `${get('--report-dir')}/investigation-leads.json`;
     mkdirSync(dirname(reportPath), { recursive: true, mode: 0o700 });
     chmodSync(dirname(reportPath), 0o700);
     writeFileSync(reportPath, JSON.stringify({ missionId: mission.id, profile: profile.id, commitSha: profile.commitSha,
-      reviewedContractsSha256: reviewed.fileSha256, stopReason, summary, leads,
+      reviewedContractsSha256: reviewed.fileSha256, stopReason, terminalState: scheduled.terminalState, summary, leads,
       note: 'Leads for operator review. Not findings, not defects, never sent to repair.' }), { mode: 0o600 });
     chmodSync(reportPath, 0o600);
     return { missionId: mission.id, stopReason, planned: summary.planned, executed: summary.executed,
-      containerExecutions: budget.used, leads: leads.length, resumed, reportPath };
+      containerExecutions: budget.used, leads: leads.length, resumed, reportPath, terminalState: scheduled.terminalState,
+      finalizeReason: scheduled.finalizeReason };
   } finally {
-    try { await image?.cleanup(); } finally { store.close(); }
+    try { await image?.cleanup(); } finally { try { await taskJournal?.close(); } finally { store.close(); } }
   }
 }

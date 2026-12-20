@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,8 @@ import { runInvestigationCli, type InvestigationDeps } from '../src/cli/run-inve
 import { ContractBudgetExhausted } from '../src/investigation/contract-runner.js';
 import { contractDigest, parseContractProposal, type ContractRunner } from '../src/investigation/contracts.js';
 import { LedgerStore } from '../src/ledger/store.js';
-import { PYTHON_SEMVER_PROFILE } from '../src/targets/investigation-profiles.js';
+import { PYTHON_SEMVER_PROFILE, INVESTIGATION_PROFILES } from '../src/targets/investigation-profiles.js';
+import { baselinePins } from '../src/contracts/baseline-pins.js';
 
 const proposal = parseContractProposal(JSON.stringify({ schemaVersion: 1, id: 'roundtrip-contract', statement: 'Roundtrip preserves strings.',
   citations: [{ path: 'src/example.py', line: 1, quote: 'def roundtrip(x):' }], modules: ['pkg'],
@@ -19,7 +21,11 @@ const reviewed = JSON.stringify({ schemaVersion: 1, kind: 'arima-reviewed-contra
     treeSha256: PYTHON_SEMVER_PROFILE.treeSha256, adapter: PYTHON_SEMVER_PROFILE.adapter }, reviewer: 'operator',
   reviewedUtc: '2025-01-02T03:04:05Z', contracts: [{ decision: 'approved', contractSha256: contractDigest(proposal), proposal, note: '' }] });
 const LEDGER_KINDS = ['investigation-mission.configured', 'investigation-mission.image', 'investigation-mission.container-dispatched',
-  'investigation-mission.container', 'investigation-mission.stopped', 'contract.experiment-planned'];
+  'investigation-mission.container', 'investigation-mission.stopped', 'contract.experiment-planned', 'mission.task-completed',
+  'mission.heartbeat', 'mission.task-recovery'];
+
+// The workflow's real resource gate needs 20 GiB free; test ledgers live in a small tmpfs, so tests supply the snapshot.
+const HEALTHY = { activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024, freeDiskBytes: 64 * 1024 ** 3 };
 
 function fixture(maxContainers: number, missionId: string, options: { abortOnCall?: number; root?: string } = {}) {
   const controller = new AbortController();
@@ -35,6 +41,8 @@ function fixture(maxContainers: number, missionId: string, options: { abortOnCal
     '--max-experiments', '6', '--max-containers', String(maxContainers), '--report-dir', reportDir];
   const state = { cleanups: 0, calls: 0, dispatches: 0 };
   const deps: InvestigationDeps = {
+    origin: 'simulated',
+    resources: () => HEALTHY,
     captureSnapshot: () => undefined,
     buildImage: async () => ({ imageId: `sha256:${'a'.repeat(64)}`, cleanup: async () => { state.cleanups++; } }),
     // Mirrors the real runner: charge, record the dispatch synchronously, run, then report the execution.
@@ -81,6 +89,9 @@ test('fresh investigation persists configuration, image, dispatch reservations, 
     assert.equal(count(kinds, 'investigation-mission.container-dispatched'), f.state.dispatches);
     assert.equal(count(kinds, 'investigation-mission.container'), f.state.calls);
     assert.equal(count(kinds, 'investigation-mission.stopped'), 1);
+    assert.equal(count(kinds, 'mission.task-completed'), result.executed);
+    assert.ok(count(kinds, 'mission.heartbeat') > 0);
+    assert.equal(result.terminalState, 'COMPLETED');
     assert.equal(result.containerExecutions, f.state.dispatches);
     const report = join(f.reportDir, 'investigation-leads.json');
     assert.equal(statSync(report).mode & 0o777, 0o600);
@@ -91,7 +102,7 @@ test('fresh investigation persists configuration, image, dispatch reservations, 
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('the durable budget stops exactly at the container cap and is not reset by resuming', async () => {
+test('the durable budget stops exactly at the container cap; the finished mission is final and nothing more is dispatched', async () => {
   const f = fixture(4, 'investigate-budget');
   try {
     const first = await runInvestigationCli(f.args, { deps: f.deps });
@@ -101,34 +112,112 @@ test('the durable budget stops exactly at the container cap and is not reset by 
     const again = fixture(4, 'investigate-budget', { root: f.root });
     const second = await runInvestigationCli(again.args, { deps: again.deps });
     assert.equal(second.resumed, true);
+    assert.equal(second.alreadyTerminal, true);
     assert.equal(second.stopReason, 'container-budget-exhausted');
-    assert.equal(again.state.dispatches, 0, 'no container is dispatched once the recorded budget is spent');
+    assert.equal(again.state.dispatches, 0, 'no container is dispatched once the mission has ended');
+    assert.equal(again.state.cleanups, 0, 'no image is built for a finished mission');
     assert.equal(count(ledgerKinds(f.ledger, 'investigate-budget'), 'investigation-mission.container-dispatched'), 4);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('an interrupted container still counts against the cap on resume; its experiment is re-offered, never recorded or replanned', async () => {
-  const f = fixture(8, 'investigate-interrupt', { abortOnCall: 3 });
+test('an operator abort stops the mission (terminal in the Omega model) without recording the interrupted experiment', async () => {
+  const f = fixture(8, 'investigate-abort', { abortOnCall: 3 });
   try {
     const first = await runInvestigationCli(f.args, { deps: f.deps, signal: f.signal });
     assert.equal(first.stopReason, 'aborted');
+    assert.equal(first.terminalState, 'STOPPED');
     assert.equal(f.state.cleanups, 1);
-    let kinds = ledgerKinds(f.ledger, 'investigate-interrupt');
+    const kinds = ledgerKinds(f.ledger, 'investigate-abort');
     assert.equal(count(kinds, 'investigation-mission.container-dispatched'), 3);
-    assert.equal(count(kinds, 'investigation-mission.container'), 2);
     const store = new LedgerStore(f.ledger);
     let results: number;
-    try { results = store.listEventsOfKinds('investigate-interrupt', ['contract.experiment-result']).length; } finally { store.close(); }
+    try { results = store.listEventsOfKinds('investigate-abort', ['contract.experiment-result']).length; } finally { store.close(); }
     assert.equal(results, 1, 'only the completed pair has a result; the interrupted experiment has none');
-    const resumed = fixture(8, 'investigate-interrupt', { root: f.root });
-    const second = await runInvestigationCli(resumed.args, { deps: resumed.deps });
-    assert.equal(second.resumed, true);
-    assert.equal(second.stopReason, 'container-budget-exhausted');
-    assert.equal(resumed.state.dispatches, 4, 'the interrupted container is not refunded: 3 + 4 leaves one, too few for a pair');
-    kinds = ledgerKinds(f.ledger, 'investigate-interrupt');
-    assert.equal(count(kinds, 'investigation-mission.container-dispatched'), 7);
-    const ids = plannedIds(f.ledger, 'investigate-interrupt');
-    assert.equal(new Set(ids).size, ids.length);
+    const again = fixture(8, 'investigate-abort', { root: f.root });
+    const second = await runInvestigationCli(again.args, { deps: again.deps });
+    assert.equal(second.alreadyTerminal, true);
+    assert.equal(again.state.dispatches, 0);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// A real crash: a child process runs the investigation and is killed (SIGKILL) while its third container is running.
+const CHILD = String.raw`
+const { runInvestigationCli } = await import(process.env.ARIMA_RUN_INVESTIGATION);
+const { writeFileSync } = await import('node:fs');
+const args = JSON.parse(process.env.ARIMA_ARGS);
+let dispatches = 0;
+const deps = {
+  origin: 'simulated',
+  resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024, freeDiskBytes: 64 * 1024 ** 3 }),
+  captureSnapshot: () => undefined,
+  buildImage: async () => ({ imageId: 'sha256:' + 'a'.repeat(64), cleanup: async () => {} }),
+  createRunner: async ({ budget, onDispatch, onExecution }) => async (plan, runIndex) => {
+    budget.used++; dispatches++;
+    onDispatch({ runIndex });
+    if (dispatches === 3) { writeFileSync(process.env.ARIMA_MARKER, 'running'); await new Promise(() => {}); }
+    onExecution({ runIndex, status: 'pass', runnerVersion: 'fake' });
+    return { status: 'pass', steps: [{ kind: 'value', type: 'builtins.str', value: plan.steps[0].args[0] }] };
+  },
+};
+await runInvestigationCli(args, { deps });
+`;
+
+test('a process killed while a container runs resumes through the Omega journal: the container stays counted, the experiment reruns once', async () => {
+  const f = fixture(16, 'investigate-kill');
+  const marker = join(f.root, 'marker');
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD], { stdio: 'ignore', env: { ...process.env,
+      ARIMA_RUN_INVESTIGATION: new URL('../src/cli/run-investigation.js', import.meta.url).href,
+      ARIMA_ARGS: JSON.stringify(f.args), ARIMA_MARKER: marker } });
+    const exited = new Promise<number | null>(done => child.on('exit', code => done(code)));
+    for (let i = 0; i < 200 && !existsSync(marker); i++) await new Promise(done => setTimeout(done, 50));
+    assert.equal(existsSync(marker), true, 'the child reached its third container');
+    child.kill('SIGKILL');
+    await exited;
+    let kinds = ledgerKinds(f.ledger, 'investigate-kill');
+    assert.equal(count(kinds, 'investigation-mission.container-dispatched'), 3, 'the killed container was reserved before it ran');
+    const resumed = fixture(16, 'investigate-kill', { root: f.root });
+    const result = await runInvestigationCli(resumed.args, { deps: resumed.deps });
+    assert.equal(result.resumed, true);
+    assert.ok(result.terminalState === 'COMPLETED' || result.terminalState === 'PARTIAL');
+    kinds = ledgerKinds(f.ledger, 'investigate-kill');
+    assert.equal(count(kinds, 'investigation-mission.container-dispatched'), 3 + resumed.state.dispatches, 'nothing is refunded');
+    const store = new LedgerStore(f.ledger);
+    try {
+      const results = store.listEventsOfKinds('investigate-kill', ['contract.experiment-result'])
+        .map(event => (JSON.parse(event.payload ?? '{}') as { experimentId: string }).experimentId);
+      assert.equal(new Set(results).size, results.length, 'one result per experiment');
+      const attempts = store.listEventsOfKinds('investigate-kill', ['mission.task-attempt'])
+        .map(event => JSON.parse(event.payload ?? '{}') as { operationId: string; attempt: number });
+      assert.ok(attempts.some(a => a.attempt === 2), 'the interrupted step runs again under a new attempt epoch');
+    } finally { store.close(); }
+    const ids = plannedIds(f.ledger, 'investigate-kill');
+    assert.equal(new Set(ids).size, ids.length, 'nothing is planned twice');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a crash after an experiment result is durable does not rerun that experiment or duplicate its result', async () => {
+  const f = fixture(16, 'investigate-journal-crash');
+  let seen = 0;
+  try {
+    const crashing: InvestigationDeps = { ...f.deps, boundaryProbe: boundary => {
+      if (boundary === 'after-step' && ++seen === 2) throw new Error('simulated crash');
+    } };
+    await assert.rejects(runInvestigationCli(f.args, { deps: crashing }), /simulated crash/u);
+    const before = f.state.dispatches;
+    const resumed = fixture(16, 'investigate-journal-crash', { root: f.root });
+    const result = await runInvestigationCli(resumed.args, { deps: resumed.deps });
+    assert.equal(result.resumed, true);
+    assert.ok(result.terminalState === 'COMPLETED' || result.terminalState === 'PARTIAL');
+    const store = new LedgerStore(f.ledger);
+    try {
+      const results = store.listEventsOfKinds('investigate-journal-crash', ['contract.experiment-result'])
+        .map(event => (JSON.parse(event.payload ?? '{}') as { experimentId: string }).experimentId);
+      assert.equal(new Set(results).size, results.length);
+      assert.equal(count(ledgerKinds(f.ledger, 'investigate-journal-crash'), 'investigation-mission.container-dispatched'),
+        before + resumed.state.dispatches);
+      assert.equal(before, 4, 'two experiments ran before the crash; neither is rerun (their results were durable)');
+    } finally { store.close(); }
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -156,6 +245,23 @@ test('a changed reviewed-contracts file cannot continue an existing mission', as
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('investigation profiles remain outside baseline approval keys and pin their profile commit', async () => {
+  // Investigation targets never reuse a PyTransitions approval: no shared commit, git tree or ARIMA tree digest, and the
+  // PyTransitions pin set is exactly the two approved commits.
+  const pinned = Object.entries(baselinePins);
+  assert.equal(pinned.length, 2);
+  for (const profile of INVESTIGATION_PROFILES) {
+    assert.ok(pinned.every(([sha, pin]) => sha !== profile.commitSha && pin.tree !== profile.gitTree && pin.treeSha256 !== profile.treeSha256));
+  }
+  const f = fixture(4, 'investigate-baseline-pin');
+  try {
+    await runInvestigationCli(f.args, { deps: f.deps });
+    const store = new LedgerStore(f.ledger);
+    try { assert.equal(store.getMission('investigate-baseline-pin')?.baselineSha, PYTHON_SEMVER_PROFILE.commitSha); }
+    finally { store.close(); }
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('rejects unknown flags, out-of-range budgets and unknown profiles before touching the ledger', async () => {
   const f = fixture(4, 'investigate-invalid');
   try {
@@ -165,5 +271,14 @@ test('rejects unknown flags, out-of-range budgets and unknown profiles before to
     const unknown = [...f.args]; unknown[unknown.indexOf('--profile') + 1] = 'pytransitions';
     await assert.rejects(runInvestigationCli(unknown, { deps: f.deps }), /Invalid investigate arguments/u);
     assert.equal(existsSync(f.ledger), false);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('the production resource gate applies: too little free disk ends the mission before any container runs', async () => {
+  const f = fixture(8, 'investigate-disk');
+  try {
+    const result = await runInvestigationCli(f.args, { deps: { ...f.deps, resources: () => ({ ...HEALTHY, freeDiskBytes: 1024 }) } });
+    assert.equal(result.finalizeReason, 'disk-limit');
+    assert.equal(f.state.dispatches, 0);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

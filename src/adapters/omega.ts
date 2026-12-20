@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createOmega, defineWorkflow, tool, toolStep, type AgentWorkflowCheckpoint, type JsonValue, type OmegaDurableTaskJournalStore } from '@future-agi/omega-core';
 import { decideTaskRecovery, runTaskStep } from './omega-durable.js';
-import type { MissionConfig } from '../contracts/mission.js';
 import {
   eventsOfKinds, type LedgerStore, type Mission, type MissionPins, type MissionState, type OperationIntent, type OperationIntentDescriptor,
 } from '../ledger/store.js';
@@ -25,7 +24,7 @@ import {
   type UnattendedIntervalSummary,
   type UsefulActivityRecord,
 } from '../m4/overnight-readiness.js';
-import { hydrateSchedulerFromLedger } from '../m4/production-gate.js';
+import { hydrateSchedulerFromLedger, type SchedulerMissionConfig } from '../m4/production-gate.js';
 import {
   canTransitionMissionState,
   M1_WORKER_STATES,
@@ -490,7 +489,7 @@ function targetStateForTask(kind: SchedulableTask['kind'], degraded: boolean): M
 export async function runScheduledMissionWorkflow(
   store: LedgerStore,
   expected: MissionPins,
-  config: MissionConfig,
+  config: SchedulerMissionConfig,
   options: ScheduledMissionOptions,
 ): Promise<ScheduledMissionResult> {
   const { id, configSha256, baselineSha, deadlineUtc } = expected;

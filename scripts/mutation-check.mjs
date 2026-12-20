@@ -41,6 +41,18 @@ const SUITES = {
       from: '            if invocation_failed:\n', to: '            if False:\n',
       tests: ['python-invocation-runner'] },
   ],
+  investigate: [
+    { id: 'refill-ignores-container-budget', file: 'src/cli/run-investigation.ts',
+      from: 'const pairs = Math.floor((budget.maxContainers - budget.used) / 2) - offered.size;', to: 'const pairs = 64;',
+      tests: ['cli-run-investigation'] },
+    { id: 'dispatch-not-reserved', file: 'src/cli/run-investigation.ts',
+      from: "store.appendEvent(current.id, current.seq, 'investigation-mission.container-dispatched', JSON.stringify(event),",
+      to: "if (false) store.appendEvent(current.id, current.seq, 'investigation-mission.container-dispatched', JSON.stringify(event),",
+      tests: ['cli-run-investigation'] },
+    { id: 'finished-mission-runs-again', file: 'src/cli/run-investigation.ts',
+      from: "if (['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED'].includes(mission.state)) {", to: 'if (false) {',
+      tests: ['cli-run-investigation'] },
+  ],
 };
 
 const suite = process.argv[2] ?? 'contract-validator';

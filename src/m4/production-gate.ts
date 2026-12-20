@@ -29,10 +29,12 @@ function parseJsonObject(payload: string | null): Record<string, unknown> | unde
 /** Hydrate a MissionScheduler from the durable ledger so restart/recovery never replays
  * unresolved/uncertain or completed operations, never bypasses blocked roles, never exceeds
  * config.requestLimit, and stays blocked if any provider attempt overrun was recorded. */
+export type SchedulerMissionConfig = Pick<MissionConfig, 'requestLimit' | 'deadlineUtc' | 'dataClassification'>;
+
 export function hydrateSchedulerFromLedger(
   store: LedgerStore,
   missionId: string,
-  config: MissionConfig,
+  config: SchedulerMissionConfig,
   options?: { readonly novelReserveRatio?: number; readonly limits?: ResourceLimits;
     /** Caller-held resource lifetimes (verified by the caller), not uncertain work. */
     readonly heldOperationIds?: readonly string[] },
