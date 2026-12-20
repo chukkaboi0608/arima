@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { artworkSlot, BRAND_PALETTE, investigatorSigil } from '../src/report/brand.js';
 
 test('the Investigator Sigil is self-contained, accessible SVG with the crimson accent line', () => {
@@ -32,4 +35,9 @@ test('hero artwork is operator-supplied only: invalid or missing assets leave th
     { ...good, alt: '  ' },
     { ...good, provenance: '' },
   ]) assert.deepEqual(artworkSlot(bad), { state: 'pending', reason: 'invalid-asset' });
+});
+
+test('the committed README sigil asset is exactly the generated sigil (no drift, no hand edits)', () => {
+  const path = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'assets', 'brand', 'investigator-sigil.svg');
+  assert.equal(readFileSync(path, 'utf8'), `${investigatorSigil({ size: 96 })}\n`);
 });

@@ -1,5 +1,10 @@
 # arima
+
+<img src="assets/brand/investigator-sigil.svg" alt="ARIMA Investigator Sigil" width="96" height="96">
+
 ARIMA — Autonomous software reliability engineer. While you sleep, it investigates.
+
+*You sleep. I investigate.* — *Every finding challenged. Every repair proven.*
 
 ## Manual baseline restart drill
 
@@ -37,3 +42,39 @@ one new experiment, so a saturated or failing role stops without further model c
 interaction features and must not repeat an experiment structure already explored in the mission.
 
 `--hypotheses` is an optional operator-guided investigation file (`schemaVersion`, approved `invariants`, `hypotheses` whose session IDs start with `operator-`); it does not replace autonomous discovery. `--readiness` supplies the operator-verified launch prerequisites and makes the overnight readiness gate mandatory.
+
+## Morning Verdict — Investigator Edition
+
+`arima report edition` renders an additional, offline edition of the Morning Verdict from the same ledger snapshot as the standard
+bundle. The standard four-file bundle and `arima report verify` are unchanged.
+
+```sh
+arima report edition --ledger "$LEDGER" --mission-id "$MISSION" --out "$EDITION" --generated-at 2026-12-20T07:00:00Z \
+  [--repository OWNER/NAME] [--codename "OPERATION NAME"] [--artwork ABS.png --artwork-alt TEXT --artwork-provenance TEXT]
+arima report edition verify --ledger "$LEDGER" --mission-id "$MISSION" --dir "$EDITION" [--artwork ... as above]
+```
+
+- **Output:**
+  - `investigator-verdict.html`: a self-contained report with no scripts or external requests, honouring reduced motion;
+  - `channels/`: Discord, Google Chat, email (text and HTML) and generic-webhook payloads;
+  - `edition-manifest.json`, which records the event cutoff, the presentation digest and per-file sha256, plus `offline: true`,
+    `published: false` and `notificationsSent: 0`.
+- **Verification:** `verify` re-renders the edition from the ledger and compares every file byte for byte. If the ledger has advanced past
+  the recorded cutoff, verification fails.
+- **Outcomes:** the headline is derived from evidence only. A repair is reported as verified only with exact-head gate evidence and a
+  completed mission; simulated runs are labelled as such, and a metric without evidence is shown as unknown, not evaluated or not
+  applicable, never as zero.
+- **Artwork:** the banner slot accepts only an operator-supplied PNG, JPEG or WebP. The file type is checked against its magic bytes,
+  the file is limited to 2 MiB, and alt text and provenance are required. Without an approved asset the banner stays text-only with
+  "Banner artwork pending an operator-approved asset". ARIMA never generates or substitutes artwork, and this command never marks an
+  asset for public distribution. When the banner holds artwork, `verify` must be given the same asset again; otherwise it fails closed.
+- **Notifications:** the edition command sends nothing. The notification dispatcher in `src/report/notify.ts` is not wired into any
+  command. It is disabled by default, and dispatch requires an explicit operator configuration. Each delivery is reserved in the ledger
+  operation journal before sending. An uncertain delivery is recorded and never blindly retried. Destinations are validated: HTTPS only,
+  no credentials in the URL, no IP-literal, `localhost`, `.local` or `.internal` hosts, and Discord and Google Chat are restricted to
+  their official webhook hosts and paths. Hostnames are not resolved, so a public name that points at a private address is not refused
+  by this check.
+
+Palette: background `#F5F6F8`, surface `#FFFFFF`, border `#DDE1E6`, text `#181B20`, accent `#A71930`, success `#16784C`,
+warning `#A66B14`, muted `#626B78`. The sigil above is generated from `investigatorSigil()`, and a test keeps the committed SVG
+identical to the code.
