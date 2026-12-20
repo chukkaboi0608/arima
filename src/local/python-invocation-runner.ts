@@ -18,18 +18,19 @@ export interface InvocationPlan { readonly schemaVersion: 1; readonly modules: r
 export type CanonicalValue = null | boolean | number | string | readonly CanonicalValue[] | { readonly repr: string; readonly str: string };
 export type StepRecord =
   | { readonly kind: 'value'; readonly type: string; readonly value: CanonicalValue }
-  | { readonly kind: 'exception'; readonly type: string; readonly message: string };
+  | { readonly kind: 'exception'; readonly type: string; readonly message: string }
+  | { readonly kind: 'invocation-error'; readonly reason: 'resolution' | 'not-callable' | 'dependency'; readonly type: string; readonly message: string };
 export type BlackBoxDockerExec = (command: BaselineDockerCommand, args: readonly string[], options: BaselineDockerExecOptions) => Promise<BaselineDockerExecResult>;
-export const INVOCATION_RUNNER_VERSION = 'py-invoke-v1';
-export const INVOCATION_RUNNER_VERSION_ROOTS = 'py-invoke-v2';
+export const INVOCATION_RUNNER_VERSION = 'py-invoke-v3';
+export const INVOCATION_RUNNER_VERSION_ROOTS = 'py-invoke-v4';
 const IMAGE = /^sha256:[a-f0-9]{64}$/u;
 const MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/u;
 const IDENT = /^[A-Za-z][A-Za-z0-9_]*$/u;
 const BUILTINS = ['builtins.str', 'builtins.repr', 'builtins.int', 'builtins.bool', 'builtins.len', 'builtins.sorted', 'builtins.list', 'builtins.tuple'];
-const PREFIX = 'ARIMA_INVOKE_V1 ';
+const PREFIX = 'ARIMA_INVOKE_V2 ';
 // Fixed, auditable script. The plan is embedded ONLY as base64 data and is re-validated here, independently of TypeScript.
 // Only the listed modules are imported; attribute paths never touch names starting with "_"; no eval/exec/open/os.
-const SCRIPT = String.raw`import base64, importlib, json, math, re
+const SCRIPT = String.raw`import base64, importlib, inspect, json, math, re
 PLAN = json.loads(base64.b64decode("__PAYLOAD__").decode("utf-8"))
 MODULE = r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*"
 IDENT = r"[A-Za-z][A-Za-z0-9_]*"
@@ -37,6 +38,20 @@ BUILTINS = {"str", "repr", "int", "bool", "len", "sorted", "list", "tuple"}
 
 class Unresolved(Exception):
     pass
+
+class InvocationError(Exception):
+    def __init__(self, reason, kind, detail):
+        super().__init__(detail)
+        self.reason, self.kind, self.detail = reason, kind, detail
+
+def lookup(obj, name):
+    # Static existence check: does not run target code. Only a name that does not exist statically is a resolution
+    # failure. The real getattr below may run target code (properties, descriptors); its exceptions are target exceptions.
+    try:
+        inspect.getattr_static(obj, name)
+    except AttributeError:
+        raise InvocationError("resolution", qualified(type(obj)), name)
+    return getattr(obj, name)
 
 def valid_value(v, index, depth):
     if depth > 4:
@@ -104,8 +119,10 @@ results, records = [], []
 
 def resolve(v):
     if isinstance(v, dict):
-        ok, value = results[v["ref"]]
+        ok, value, invocation_failed = results[v["ref"]]
         if not ok:
+            if invocation_failed:
+                raise InvocationError("dependency", "arima.Dependency", str(v["ref"]))
             raise Unresolved()
         return value
     if isinstance(v, list):
@@ -115,27 +132,50 @@ def resolve(v):
 def callable_for(s):
     parts = s["call"].split(".")
     if "target" in s:
-        return getattr(resolve(s["target"]), parts[0])
-    if parts[0] == "builtins":
-        return getattr(builtins_module, parts[1])
-    obj = modules[parts[0]] if parts[0] in modules else importlib.import_module(parts[0])
-    for part in parts[1:]:
-        obj = getattr(obj, part)
-    return obj
+        fn = lookup(resolve(s["target"]), parts[0])
+    elif parts[0] == "builtins":
+        fn = getattr(builtins_module, parts[1])
+    else:
+        if parts[0] in modules:
+            obj = modules[parts[0]]
+        else:
+            try:
+                obj = importlib.import_module(parts[0])
+            except ImportError:
+                raise InvocationError("resolution", "module", parts[0])
+        for part in parts[1:]:
+            obj = lookup(obj, part)
+        fn = obj
+    if not callable(fn):
+        raise InvocationError("not-callable", qualified(type(fn)), parts[-1])
+    return fn
 
 for s in PLAN["steps"]:
     try:
         fn = callable_for(s)
-        value = fn(*[resolve(x) for x in s["args"]], **{k: resolve(v) for k, v in s.get("kwargs", {}).items()})
-        results.append((True, value))
-        records.append({"kind": "value", "type": qualified(type(value)), "value": canon(value)})
+        args = [resolve(x) for x in s["args"]]
+        kwargs = {k: resolve(v) for k, v in s.get("kwargs", {}).items()}
+    except InvocationError as e:
+        results.append((False, None, True))
+        records.append({"kind": "invocation-error", "reason": e.reason, "type": e.kind[:256], "message": str(e.detail)[:512]})
+        continue
     except Unresolved:
-        results.append((False, None))
+        results.append((False, None, False))
         records.append({"kind": "exception", "type": "arima.UnresolvedReference", "message": ""})
+        continue
     except Exception as e:
-        results.append((False, None))
+        # raised by target code during attribute access (e.g. a property getter)
+        results.append((False, None, False))
         records.append({"kind": "exception", "type": qualified(type(e)), "message": str(e)[:512]})
-print("ARIMA_INVOKE_V1 " + json.dumps(records, separators=(",", ":"), sort_keys=True))
+        continue
+    try:
+        value = fn(*args, **kwargs)
+        results.append((True, value, False))
+        records.append({"kind": "value", "type": qualified(type(value)), "value": canon(value)})
+    except Exception as e:
+        results.append((False, None, False))
+        records.append({"kind": "exception", "type": qualified(type(e)), "message": str(e)[:512]})
+print("ARIMA_INVOKE_V2 " + json.dumps(records, separators=(",", ":"), sort_keys=True))
 `;
 
 function validValue(value: unknown, index: number, depth: number): boolean {
@@ -206,7 +246,12 @@ export function parseInvocationOutput(stdout: string, steps: number): readonly S
   try { raw = JSON.parse(lines[0].slice(PREFIX.length)); } catch { throw new Error('Malformed invocation output.'); }
   if (!Array.isArray(raw) || raw.length !== steps) throw new Error('Malformed invocation output.');
   for (const row of raw) {
-    if (!row || typeof row !== 'object' || !['value', 'exception'].includes((row as {kind?: string}).kind ?? '')) throw new Error('Malformed invocation output.');
+    if (!row || typeof row !== 'object') throw new Error('Malformed invocation output.');
+    const record = row as Record<string, unknown>;
+    if (record.kind === 'value' || record.kind === 'exception') continue;
+    if (record.kind !== 'invocation-error' ||
+        !['resolution', 'not-callable', 'dependency'].includes(String(record.reason)) ||
+        typeof record.type !== 'string' || typeof record.message !== 'string') throw new Error('Malformed invocation output.');
   }
   return raw as readonly StepRecord[];
 }

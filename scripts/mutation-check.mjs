@@ -1,0 +1,76 @@
+#!/usr/bin/env node
+// Mutation check: proves that the named tests detect specific, deliberate defects.
+//
+//   node scripts/mutation-check.mjs [suite]     (default suite: contract-validator)
+//
+// For each mutant: a detached worktree of HEAD, exactly one textual replacement (it must match exactly once), a build,
+// then the mutant's tests. A mutant must make the tests FAIL ("killed"). A surviving mutant, or a replacement that does
+// not match, fails the check. Commit first: the check runs against HEAD, never against uncommitted changes.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SUITES = {
+  'contract-validator': [
+    { id: 'consistency-ignores-step', file: 'src/investigation/contracts.ts',
+      from: 'const group = root(assertion.step);', to: 'const group = 0;',
+      tests: ['investigation-contracts'] },
+    { id: 'consistency-groups-by-inputs-not-plan', file: 'src/investigation/contracts.ts',
+      from: 'const key = JSON.stringify(sorted(plan));', to: 'const key = JSON.stringify(sorted(example.inputs));',
+      tests: ['investigation-contracts'] },
+    { id: 'no-value-raises-conflict', file: 'src/investigation/contracts.ts',
+      from: 'if (valueSteps.has(root(step))) conflicts.add', to: 'if (false) conflicts.add',
+      tests: ['investigation-contracts'] },
+    { id: 'no-raises-suffix-conflict', file: 'src/investigation/contracts.ts',
+      from: '.some(b => !a.endsWith(b) && !b.endsWith(a))', to: '.some(() => false)',
+      tests: ['investigation-contracts'] },
+    { id: 'invocation-error-not-unsupported', file: 'src/investigation/contracts.ts',
+      from: "const invocationFailed = (r: StepRecord | undefined): boolean => r?.kind === 'invocation-error';",
+      to: 'const invocationFailed = (_r: StepRecord | undefined): boolean => false;',
+      tests: ['investigation-contracts'] },
+    { id: 'no-static-resolution-check', file: 'src/local/python-invocation-runner.ts',
+      from: '        inspect.getattr_static(obj, name)\n', to: '        pass\n',
+      tests: ['python-invocation-runner'] },
+    { id: 'non-callable-is-called', file: 'src/local/python-invocation-runner.ts',
+      from: '    if not callable(fn):\n', to: '    if False:\n',
+      tests: ['python-invocation-runner'] },
+    { id: 'dependency-not-distinguished', file: 'src/local/python-invocation-runner.ts',
+      from: '            if invocation_failed:\n', to: '            if False:\n',
+      tests: ['python-invocation-runner'] },
+  ],
+};
+
+const suite = process.argv[2] ?? 'contract-validator';
+const mutants = SUITES[suite];
+if (!mutants) { console.error(`unknown suite: ${suite}`); process.exit(2); }
+if (execFileSync('git', ['-C', root, 'status', '--porcelain', '--untracked-files=no'], { encoding: 'utf8' }).trim() !== '') {
+  console.error('commit first: tracked files have uncommitted changes (the check runs against HEAD)');
+  process.exit(2);
+}
+let failures = 0;
+for (const mutant of mutants) {
+  const dir = mkdtempSync(join(tmpdir(), 'arima-mutant-'));
+  const wt = join(dir, 'wt');
+  try {
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '--detach', wt, 'HEAD'], { stdio: 'pipe' });
+    symlinkSync(join(root, 'node_modules'), join(wt, 'node_modules'));
+    const path = join(wt, mutant.file);
+    const text = readFileSync(path, 'utf8');
+    const count = text.split(mutant.from).length - 1;
+    if (count !== 1) { console.log(`INVALID ${mutant.id}: replacement matched ${count} times`); failures++; continue; }
+    writeFileSync(path, text.replace(mutant.from, mutant.to));
+    const build = spawnSync('npx', ['tsc', '-p', 'tsconfig.json'], { cwd: wt, encoding: 'utf8' });
+    if (build.status !== 0) { console.log(`INVALID ${mutant.id}: the mutant does not compile, so it proves nothing`); failures++; continue; }
+    const files = mutant.tests.map(name => join('dist', 'tests', `${name}.test.js`));
+    const run = spawnSync(process.execPath, ['--test', ...files], { cwd: wt, encoding: 'utf8' });
+    if (run.status === 0) { console.log(`SURVIVED ${mutant.id}`); failures++; } else console.log(`killed  ${mutant.id}`);
+  } finally {
+    spawnSync('git', ['-C', root, 'worktree', 'remove', '--force', wt], { stdio: 'pipe' });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log(failures === 0 ? `MUTATION CHECK OK (${suite}, ${mutants.length} mutants killed)` : `MUTATION CHECK FAILED (${failures})`);
+process.exit(failures === 0 ? 0 : 1);

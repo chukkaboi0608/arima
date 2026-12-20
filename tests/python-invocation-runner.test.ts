@@ -54,7 +54,7 @@ test('executes the fixed script with host Python when available', t => {
 });
 
 test('rejects malformed invocation output', () => {
-  for (const text of ['', 'bad', 'ARIMA_INVOKE_V1 []\nARIMA_INVOKE_V1 []', 'ARIMA_INVOKE_V1 []', 'ARIMA_INVOKE_V1 [{"kind":"other"}]']) {
+  for (const text of ['', 'bad', 'ARIMA_INVOKE_V2 []\nARIMA_INVOKE_V2 []', 'ARIMA_INVOKE_V2 []', 'ARIMA_INVOKE_V2 [{"kind":"other"}]']) {
     assert.throws(() => parseInvocationOutput(text, 1));
   }
 });
@@ -88,8 +88,33 @@ test('the script re-validates the plan itself: a forbidden plan injected past Ty
     const result = spawnSync('python3', ['-I', '-B', '-S', '-'], { input: injected, encoding: 'utf8', timeout: 5000, shell: false });
     if (result.error?.message.includes('ENOENT')) { t.skip('python3 unavailable'); return; }
     assert.notEqual(result.status, 0, forbidden.steps[0]!.call);
-    assert.doesNotMatch(result.stdout, /ARIMA_INVOKE_V1/u);
+    assert.doesNotMatch(result.stdout, /ARIMA_INVOKE_V2/u);
   }
+});
+
+test('distinguishes invocation resolution failures from target exceptions', t => {
+  const invocationPlan: InvocationPlan = { schemaVersion: 1, modules: ['string'], steps: [
+    { call: 'builtins.int', args: [5] },
+    { call: 'bit_length', target: { ref: 0 }, args: [] },
+    { call: 'real', target: { ref: 0 }, args: [] },
+    { call: 'nope', target: { ref: 0 }, args: [] },
+    { call: 'bit_length', target: { ref: 2 }, args: [] },
+    { call: 'string.capwords', args: [5] },
+  ] };
+  const result = spawnSync('python3', ['-I', '-B', '-S', '-'], { input: buildInvocationScript(invocationPlan), encoding: 'utf8', timeout: 5000, shell: false });
+  if (result.error?.message.includes('ENOENT')) { t.skip('python3 unavailable'); return; }
+  assert.equal(result.status, 0, result.stderr);
+  const rows = parseInvocationOutput(result.stdout.trimEnd(), 6);
+  assert.equal(rows[1]?.kind, 'value');
+  if (rows[1]?.kind === 'value') assert.equal(rows[1].value, 3);
+  assert.deepEqual(rows[2], { kind: 'invocation-error', reason: 'not-callable', type: 'builtins.int', message: 'real' });
+  assert.deepEqual(rows[3], { kind: 'invocation-error', reason: 'resolution', type: 'builtins.int', message: 'nope' });
+  assert.deepEqual(rows[4], { kind: 'invocation-error', reason: 'dependency', type: 'arima.Dependency', message: '2' });
+  assert.deepEqual(rows[5], { kind: 'exception', type: 'builtins.AttributeError', message: "'int' object has no attribute 'split'" });
+});
+
+test('rejects malformed invocation-error reason', () => {
+  assert.throws(() => parseInvocationOutput('ARIMA_INVOKE_V2 [{"kind":"invocation-error","reason":"other","type":"x","message":"y"}]', 1), /Malformed invocation output/u);
 });
 
 test('supports validated optional import roots', () => {
@@ -109,12 +134,12 @@ test('adds container resource limits and reports rooted runner version', async (
   const docker: BlackBoxDockerExec = async (command, args) => {
     if (command === 'create') createArgs.push(...args);
     return { ok: true, exitCode: 0, exitSignal: null, timedOut: false, aborted: false,
-      stdout: { bytes: command === 'start' ? Buffer.from('ARIMA_INVOKE_V1 [{"kind":"value","type":"builtins.int","value":1}]\n') : Buffer.alloc(0), truncated: false },
+      stdout: { bytes: command === 'start' ? Buffer.from('ARIMA_INVOKE_V2 [{"kind":"value","type":"builtins.int","value":1}]\n') : Buffer.alloc(0), truncated: false },
       stderr: { bytes: Buffer.alloc(0), truncated: false } };
   };
   const rooted = await runInvocationInDocker({ imageId: `sha256:${'a'.repeat(64)}`, plan: { schemaVersion: 1, modules: ['builtins'], steps: [{ call: 'builtins.int', args: [1] }] }, docker, importRoots: ['/work/src'] });
-  assert.equal(rooted.runnerVersion, 'py-invoke-v2');
+  assert.equal(rooted.runnerVersion, 'py-invoke-v4');
   for (const limit of ['--cpus=2', '--memory=2g', '--memory-swap=2g', '--pids-limit=128']) assert.ok(createArgs.includes(limit));
   const plain = await runInvocationInDocker({ imageId: `sha256:${'a'.repeat(64)}`, plan: { schemaVersion: 1, modules: ['builtins'], steps: [{ call: 'builtins.int', args: [1] }] }, docker });
-  assert.equal(plain.runnerVersion, 'py-invoke-v1');
+  assert.equal(plain.runnerVersion, 'py-invoke-v3');
 });

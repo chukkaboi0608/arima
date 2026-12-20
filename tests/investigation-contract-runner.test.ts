@@ -5,7 +5,7 @@ import { PYTHON_SEMVER_PROFILE, profileTreeLabel } from '../src/targets/investig
 import type { BlackBoxDockerExec, InvocationPlan } from '../src/local/python-invocation-runner.js';
 
 const plan: InvocationPlan = { schemaVersion: 1, modules: ['builtins'], steps: [{ call: 'builtins.int', args: [1] }] };
-const output = Buffer.from('ARIMA_INVOKE_V1 [{"kind":"value","type":"builtins.int","value":1}]\n');
+const output = Buffer.from('ARIMA_INVOKE_V2 [{"kind":"value","type":"builtins.int","value":1}]\n');
 const imageId = `sha256:${'a'.repeat(64)}`;
 function fakeDocker(overrides: { id?: string; label?: string; startOk?: boolean; onStart?: (stdin: Uint8Array | undefined) => void } = {}) {
   const calls: string[] = [];
@@ -58,7 +58,7 @@ test('awaits execution accounting with roots runner version', async () => {
   const runner = await createProfileContractRunner({ profile: PYTHON_SEMVER_PROFILE, imageId,
     budget: { maxContainers: 2, used: 0 }, docker, onExecution: async event => { await Promise.resolve(); eventVersion = event.runnerVersion; } });
   await runner(plan, 0);
-  assert.equal(eventVersion, 'py-invoke-v2');
+  assert.equal(eventVersion, 'py-invoke-v4');
 });
 
 test('rejects invalid budgets', async () => {

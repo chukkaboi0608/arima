@@ -37,7 +37,9 @@ export interface ExampleOutcome {
   readonly status: 'held' | 'violated' | 'unsupported' | 'nondeterministic' | 'infra';
   readonly detail: string;
 }
+export const CONTRACT_VALIDATOR_VERSION = 'contract-validator-v2';
 export interface ContractValidation {
+  readonly validatorVersion: string;
   readonly contractId: string;
   readonly contractSha256: string;
   readonly classification: ContractClass;
@@ -135,8 +137,7 @@ export function contractDigest(proposal: ContractProposal): string {
   return createHash('sha256').update(JSON.stringify(sorted(proposal))).digest('hex');
 }
 const equal = (a: unknown, b: unknown): boolean => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
-const recordIsMissing = (r: StepRecord): boolean => r.kind === 'exception' &&
-  ['AttributeError', 'ModuleNotFoundError', 'ImportError'].some(s => r.type.endsWith(s));
+const invocationFailed = (r: StepRecord | undefined): boolean => r?.kind === 'invocation-error';
 function valueOf(records: readonly StepRecord[], step: number): { readonly value: unknown } | null {
   const record = records[step];
   return record?.kind === 'value' ? { value: record.value } : null;
@@ -159,8 +160,12 @@ export async function evaluateExample(proposal: ContractProposal, example: Contr
   catch { return { index, cited: example.cited, status: 'infra', detail: 'Runner infrastructure failure.', steps: [] }; }
   if (first.status !== 'pass' || second.status !== 'pass') return { index, cited: example.cited, status: 'infra', detail: 'Runner did not pass.', steps: first.steps };
   if (!equal(first.steps, second.steps)) return { index, cited: example.cited, status: 'nondeterministic', detail: 'Runs differed.', steps: first.steps };
-  if (proposal.assertions.some(a => a.kind !== 'raises' && recordIsMissing(first.steps[a.kind === 'same-value' ? a.steps[0] : a.step]!))) {
-    return { index, cited: example.cited, status: 'unsupported', detail: 'Proposed callable is unavailable.', steps: first.steps };
+  const failedInvocation = proposal.assertions.flatMap(a => {
+    const steps = a.kind === 'same-value' ? a.steps : [a.step];
+    return steps.map(step => first.steps[step]).filter(invocationFailed);
+  })[0];
+  if (failedInvocation?.kind === 'invocation-error') {
+    return { index, cited: example.cited, status: 'unsupported', detail: `Invocation operation not supported: ${failedInvocation.reason}.`, steps: first.steps };
   }
   let failed = -1;
   for (let i = 0; i < proposal.assertions.length; i++) {
@@ -170,14 +175,56 @@ export async function evaluateExample(proposal: ContractProposal, example: Contr
     detail: failed < 0 ? 'All assertions held.' : `First failing assertion index: ${failed}.`, steps: first.steps };
 }
 
-export async function validateContract(proposal: ContractProposal, run: ContractRunner): Promise<ContractValidation> {
-  const base = { contractId: proposal.id, contractSha256: contractDigest(proposal), authoritative: false as const };
-  const expectedPairs: { inputs: unknown; expected: unknown }[] = [];
-  for (const e of proposal.examples) for (const a of proposal.assertions) if (a.kind === 'value-equals' && !inputRef(a.expected)) {
-    const prior = expectedPairs.find(x => equal(x.inputs, e.inputs));
-    if (prior && !equal(prior.expected, a.expected)) return { ...base, classification: 'incorrect-oracle', reasons: ['self-inconsistent'], outcomes: [] };
-    expectedPairs.push({ inputs: e.inputs, expected: a.expected });
+export function contractContradictions(proposal: ContractProposal): readonly string[] {
+  const groups = new Map<string, { example: ContractExample; plan: InvocationPlan }[]>();
+  for (const example of proposal.examples) {
+    try {
+      const plan = instantiate(proposal, example);
+      const key = JSON.stringify(sorted(plan));
+      groups.set(key, [...(groups.get(key) ?? []), { example, plan }]);
+    } catch { continue; }
   }
+  const conflicts = new Set<string>();
+  for (const entries of groups.values()) {
+    const count = entries[0]?.plan.steps.length ?? 0;
+    const parent = Array.from({ length: count }, (_, index) => index);
+    const root = (step: number): number => {
+      if (parent[step] === step) return step;
+      parent[step] = root(parent[step]!);
+      return parent[step]!;
+    };
+    for (const assertion of proposal.assertions) if (assertion.kind === 'same-value') {
+      const left = root(assertion.steps[0]), right = root(assertion.steps[1]);
+      parent[Math.max(left, right)] = Math.min(left, right);
+    }
+    const values = new Map<number, unknown[]>();
+    const valueSteps = new Set<number>();
+    const raises = new Map<number, string[]>();
+    for (const { example } of entries) for (const assertion of proposal.assertions) {
+      if (assertion.kind === 'value-equals') {
+        const expected = inputRef(assertion.expected) ? example.inputs[assertion.expected.input] : assertion.expected;
+        const group = root(assertion.step);
+        values.set(group, [...(values.get(group) ?? []), expected]); valueSteps.add(group);
+      } else if (assertion.kind === 'same-value') {
+        valueSteps.add(root(assertion.steps[0])); valueSteps.add(root(assertion.steps[1]));
+      } else {
+        const list = raises.get(assertion.step) ?? []; list.push(assertion.typeSuffix); raises.set(assertion.step, list);
+      }
+    }
+    for (const [group, expected] of values) if (expected.some(value => !equal(value, expected[0]))) conflicts.add(`value-conflict:step-${group}`);
+    for (const [step, suffixes] of raises) {
+      if (valueSteps.has(root(step))) conflicts.add(`value-raises-conflict:step-${root(step)}`);
+      if (suffixes.some((a, i) => suffixes.slice(i + 1).some(b => !a.endsWith(b) && !b.endsWith(a)))) {
+        conflicts.add(`raises-conflict:step-${step}`);
+      }
+    }
+  }
+  return [...conflicts].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+}
+export async function validateContract(proposal: ContractProposal, run: ContractRunner): Promise<ContractValidation> {
+  const base = { validatorVersion: CONTRACT_VALIDATOR_VERSION, contractId: proposal.id, contractSha256: contractDigest(proposal), authoritative: false as const };
+  const conflicts = contractContradictions(proposal);
+  if (conflicts.length > 0) return { ...base, classification: 'incorrect-oracle', reasons: ['self-inconsistent', ...conflicts], outcomes: [] };
   const outcomes: ExampleOutcome[] = [];
   for (let index = 0; index < proposal.examples.length; index++) {
     const result = await evaluateExample(proposal, proposal.examples[index]!, index, run);
