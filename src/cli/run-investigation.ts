@@ -6,7 +6,7 @@ import { runScheduledMissionWorkflow, type ScheduledMissionTask } from '../adapt
 import { buildProfileImage } from '../adapters/baseline-image.js';
 import { createProfileContractRunner } from '../investigation/contract-runner.js';
 import { contractExplorationSource } from '../investigation/contract-exploration.js';
-import type { ContractRunner } from '../investigation/contracts.js';
+import { contractDigest, type ContractRunner } from '../investigation/contracts.js';
 import { execBaselineDocker } from '../adapters/baseline-docker-exec.js';
 import { LedgerStore } from '../ledger/store.js';
 import type { ResourceSnapshot } from '../m4/scheduler.js';
@@ -114,6 +114,11 @@ export async function runInvestigationCli(args: readonly string[], options: { si
       mission = store.getMission(get('--mission-id'))!;
       store.appendEvent(mission.id, mission.seq, 'investigation-mission.configured', JSON.stringify(config),
         { state: 'BASELINED', checkpoint: null });
+      const configured = store.getMission(mission.id)!;
+      store.appendEvent(configured.id, configured.seq, 'investigation-mission.contracts', JSON.stringify({
+        reviewedContractsSha256: reviewed.fileSha256,
+        approved: reviewed.approved.map(p => ({ id: p.id, contractSha256: contractDigest(p) })), rejected: reviewed.rejected,
+      }), { state: configured.state, checkpoint: configured.checkpoint });
     } else if (mission.configSha256 !== configSha256 || mission.baselineSha !== profile.commitSha) {
       throw new Error("Investigation configuration differs from the mission's recorded configuration.");
     }
@@ -173,10 +178,9 @@ export async function runInvestigationCli(args: readonly string[], options: { si
     const source = contractExplorationSource({ store, missionId: mission.id, origin, contracts: reviewed.approved, run: runner,
       policy: { saturationMisses: 8, explorationFloor: 0.1 }, seed: Number(get('--seed')), maxExperiments: Number(get('--max-experiments')) });
     const offered = new Set<string>();
-    let budgetStop = false;
     const refill = (limit: number): ScheduledMissionTask[] => {
       const pairs = Math.floor((budget.maxContainers - budget.used) / 2) - offered.size;
-      if (pairs <= 0) { if (budget.maxContainers - budget.used < 2) budgetStop = true; return []; }
+      if (pairs <= 0) return [];
       return source.refill(Math.min(limit, pairs)).map(task => {
         offered.add(task.id);
         const inner = task.execute!;
@@ -201,16 +205,20 @@ export async function runInvestigationCli(args: readonly string[], options: { si
       });
     const summary = source.summary();
     const leads = source.leads();
-    const stopReason: InvestigationResult['stopReason'] = signal.aborted ? 'aborted' : budgetStop ? 'container-budget-exhausted' :
-      summary.saturated ? 'saturated' : scheduled.terminalState === 'COMPLETED' || scheduled.terminalState === 'PARTIAL' ? 'max-experiments' : 'stopped';
+    const remaining = budget.maxContainers - budget.used;
+    const stopReason: InvestigationResult['stopReason'] = signal.aborted ? 'aborted' : remaining < 2 ? 'container-budget-exhausted' :
+      summary.saturated ? 'saturated' : summary.planned >= Number(get('--max-experiments')) ? 'max-experiments' : 'stopped';
     mission = store.getMission(mission.id)!;
-    store.appendEvent(mission.id, mission.seq, 'investigation-mission.stopped', JSON.stringify({ stopReason, terminalState: scheduled.terminalState, finalizeReason: scheduled.finalizeReason, summary, leads: leads.length }),
+    store.appendEvent(mission.id, mission.seq, 'investigation-mission.stopped', JSON.stringify({ stopReason, terminalState: scheduled.terminalState,
+      finalizeReason: scheduled.finalizeReason, summary, leads: leads.length, containersRemaining: remaining,
+      basis: 'derived-from-durable-counts' }),
       { state: mission.state, checkpoint: mission.checkpoint });
     const reportPath = `${get('--report-dir')}/investigation-leads.json`;
     mkdirSync(dirname(reportPath), { recursive: true, mode: 0o700 });
     chmodSync(dirname(reportPath), 0o700);
     writeFileSync(reportPath, JSON.stringify({ missionId: mission.id, profile: profile.id, commitSha: profile.commitSha,
       reviewedContractsSha256: reviewed.fileSha256, stopReason, terminalState: scheduled.terminalState, summary, leads,
+      containersRemaining: remaining,
       note: 'Leads for operator review. Not findings, not defects, never sent to repair.' }), { mode: 0o600 });
     chmodSync(reportPath, 0o600);
     return { missionId: mission.id, stopReason, planned: summary.planned, executed: summary.executed,

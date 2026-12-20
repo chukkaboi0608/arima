@@ -9,6 +9,13 @@ export interface StrategyStats {
   readonly saturated: boolean;
 }
 export interface InvestigationPolicy { readonly saturationMisses: number; readonly explorationFloor: number }
+export interface SelectionScore { readonly strategy: string; readonly attempts: number; readonly novel: number;
+  readonly consecutiveMisses: number; readonly score: number; readonly saturated: boolean }
+export interface SelectionBasis {
+  readonly mode: 'lead' | 'exploration-floor' | 'ranked';
+  readonly leadReason: string | null;
+  readonly scores: readonly SelectionScore[];
+}
 interface Lead { readonly leadId: string; readonly strategy: string; readonly reason: string; readonly sourceKey: string; readonly priority: number }
 type Outcome = 'held' | 'violated' | 'ambiguous' | 'infra';
 const STRATEGY = /^[a-z0-9][a-z0-9-]{0,63}$/u;
@@ -132,9 +139,15 @@ export class InvestigationMemory {
     this.#append('investigation.lead-consumed', { leadId });
     this.#consumed.add(leadId);
   }
-  next(seed: number): { strategy: string; leadId: string | null } | null {
+  next(seed: number): { strategy: string; leadId: string | null; basis: SelectionBasis } | null {
+    const scores = this.#strategies.map(strategy => {
+      const stats = this.stats(strategy);
+      return { strategy, attempts: stats.attempts, novel: stats.novel, consecutiveMisses: stats.consecutiveMisses,
+        score: (stats.novel + 1) / (stats.attempts + 2), saturated: stats.saturated };
+    });
     const lead = this.openLeads()[0];
-    if (lead) return { strategy: lead.strategy, leadId: lead.leadId };
+    if (lead) return { strategy: lead.strategy, leadId: lead.leadId,
+      basis: { mode: 'lead', leadReason: lead.reason, scores } };
     const available = this.#strategies.filter(strategy => !this.stats(strategy).saturated);
     if (!available.length) return null;
     const total = [...this.#stats.values()].reduce((sum, value) => sum + value.attempts, 0);
@@ -147,12 +160,14 @@ export class InvestigationMemory {
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
     let chosen: string;
-    if (random() < this.#policy.explorationFloor) chosen = available[Math.floor(random() * available.length)]!;
+    const exploration = random() < this.#policy.explorationFloor;
+    if (exploration) chosen = available[Math.floor(random() * available.length)]!;
     else chosen = [...available].sort((a, b) => {
       const x = this.#stats.get(a)!; const y = this.#stats.get(b)!;
       return ((y.novel + 1) / (y.attempts + 2)) - ((x.novel + 1) / (x.attempts + 2)) ||
         this.#strategies.indexOf(a) - this.#strategies.indexOf(b);
     })[0]!;
-    return { strategy: chosen, leadId: null };
+    return { strategy: chosen, leadId: null,
+      basis: { mode: exploration ? 'exploration-floor' : 'ranked', leadReason: null, scores } };
   }
 }

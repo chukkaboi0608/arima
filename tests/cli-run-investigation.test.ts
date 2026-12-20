@@ -23,7 +23,7 @@ const reviewed = JSON.stringify({ schemaVersion: 1, kind: 'arima-reviewed-contra
   reviewedUtc: '2025-01-02T03:04:05Z', contracts: [{ decision: 'approved', contractSha256: contractDigest(proposal), proposal, note: '' }] });
 const LEDGER_KINDS = ['investigation-mission.configured', 'investigation-mission.image', 'investigation-mission.container-dispatched',
   'investigation-mission.container', 'investigation-mission.stopped', 'contract.experiment-planned', 'mission.task-completed',
-  'mission.heartbeat', 'mission.task-recovery', 'investigation-mission.container-reconciled'];
+  'mission.heartbeat', 'mission.task-recovery', 'investigation-mission.container-reconciled', 'investigation-mission.contracts'];
 
 // The workflow's real resource gate needs 20 GiB free; test ledgers live in a small tmpfs, so tests supply the snapshot.
 const HEALTHY = { activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: 1024, freeDiskBytes: 64 * 1024 ** 3 };
@@ -87,6 +87,18 @@ test('fresh investigation persists configuration, image, dispatch reservations, 
     assert.ok(f.state.calls > 0);
     const kinds = ledgerKinds(f.ledger, result.missionId);
     assert.equal(count(kinds, 'investigation-mission.configured'), 1);
+    assert.equal(count(kinds, 'investigation-mission.contracts'), 1);
+    const ledger = new LedgerStore(f.ledger);
+    try {
+      const contractEvents = ledger.listEventsOfKinds(result.missionId, ['investigation-mission.contracts']);
+      const configured = ledger.listEventsOfKinds(result.missionId, ['investigation-mission.configured']);
+      assert.ok(contractEvents[0]!.seq > configured[0]!.seq);
+      assert.deepEqual((JSON.parse(contractEvents[0]!.payload ?? '{}') as { approved: unknown[] }).approved,
+        [{ id: proposal.id, contractSha256: contractDigest(proposal) }]);
+      const stopped = ledger.listEventsOfKinds(result.missionId, ['investigation-mission.stopped']).at(-1)!;
+      assert.equal((JSON.parse(stopped.payload ?? '{}') as { containersRemaining: number }).containersRemaining,
+        Number(f.args[f.args.indexOf('--max-containers') + 1]) - result.containerExecutions);
+    } finally { ledger.close(); }
     assert.equal(count(kinds, 'investigation-mission.image'), 1);
     assert.equal(count(kinds, 'investigation-mission.container-dispatched'), f.state.dispatches);
     assert.equal(count(kinds, 'investigation-mission.container'), f.state.calls);
@@ -119,6 +131,35 @@ test('the durable budget stops exactly at the container cap; the finished missio
     assert.equal(again.state.dispatches, 0, 'no container is dispatched once the mission has ended');
     assert.equal(again.state.cleanups, 0, 'no image is built for a finished mission');
     assert.equal(count(ledgerKinds(f.ledger, 'investigate-budget'), 'investigation-mission.container-dispatched'), 4);
+    assert.equal(count(ledgerKinds(f.ledger, 'investigate-budget'), 'investigation-mission.contracts'), 1);
+    const store = new LedgerStore(f.ledger);
+    try {
+      const stopped = store.listEventsOfKinds('investigate-budget', ['investigation-mission.stopped']).at(-1)!;
+      assert.ok((JSON.parse(stopped.payload ?? '{}') as { containersRemaining: number }).containersRemaining < 2);
+      assert.equal(store.listEventsOfKinds('investigate-budget', ['investigation-mission.contracts']).length, 1);
+    } finally { store.close(); }
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('container exhaustion wins while experiments remain queued', async () => {
+  const f = fixture(10, 'investigate-queued');
+  try {
+    const args = [...f.args];
+    args[args.indexOf('--max-experiments') + 1] = '20';
+    const result = await runInvestigationCli(args, { deps: f.deps });
+    assert.equal(result.stopReason, 'container-budget-exhausted');
+    assert.ok(result.planned < 20);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('max experiments determines the stop reason when containers remain', async () => {
+  const f = fixture(64, 'investigate-max');
+  try {
+    const args = [...f.args];
+    args[args.indexOf('--max-experiments') + 1] = '3';
+    const result = await runInvestigationCli(args, { deps: f.deps });
+    assert.equal(result.stopReason, 'max-experiments');
+    assert.equal(result.planned, 3);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 

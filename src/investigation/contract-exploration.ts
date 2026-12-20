@@ -46,6 +46,7 @@ interface Result {
 }
 
 // Not under 'investigation.*': InvestigationMemory owns that namespace and refuses kinds it does not know.
+const SELECTION = 'contract.selection';
 const PLANNED = 'contract.experiment-planned';
 const RESULT = 'contract.experiment-result';
 /** A planning step found nothing new for a contract: recorded as a non-novel attempt so saturation can progress. */
@@ -301,8 +302,11 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
       for (let guard = 0; out.length < limit && planned.size < options.maxExperiments && guard < limit * 64; guard++) {
         const choice = memory.next(options.seed + planned.size);
         if (!choice) break;
+        const selectionSeed = options.seed + planned.size;
         const fresh = planChoice(choice);
         if (fresh === null) break; // its pending experiments must finish first
+        append(SELECTION, { selectionSeed, strategy: choice.strategy, leadId: choice.leadId, ...choice.basis,
+          outcome: fresh.length > 0 ? 'planned' : 'exhausted', experimentIds: fresh.map(item => item.experimentId) });
         out.push(...fresh.map(task));
       }
       return Object.freeze(out);

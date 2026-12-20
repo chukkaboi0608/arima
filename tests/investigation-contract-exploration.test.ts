@@ -92,7 +92,22 @@ test('explores examples and variants, recording the build-suffix violation as a 
   assert.equal(runner.calls(), 2 * executed);
   assert.ok(current.leads().some(lead => lead.contractId === 'roundtrip-contract' && !lead.cited &&
     lead.status === 'violated' && lead.outcome === 'violated' && typeof lead.inputs.v === 'string' && lead.inputs.v.endsWith('+build.1')));
+  const selections = store.listEventsOfKinds(id, ['contract.selection']).map(event =>
+    JSON.parse(event.payload ?? 'null') as { scores: unknown[]; outcome: string; experimentIds: string[] });
+  assert.ok(selections.length > 0);
+  assert.ok(selections.every(item => item.scores.length === 1 &&
+    item.outcome === (item.experimentIds.length > 0 ? 'planned' : 'exhausted')));
 }));
+
+test('selection records are deterministic across fresh sources and ledgers', async () => {
+  const sequences: unknown[][] = [];
+  for (let i = 0; i < 2; i++) await setup(async (store, id) => {
+    const current = source(store, id, [proposal()], makeRunner().run);
+    await drain(current);
+    sequences.push(store.listEventsOfKinds(id, ['contract.selection']).map(event => JSON.parse(event.payload ?? 'null')));
+  });
+  assert.deepEqual(sequences[0], sequences[1]);
+});
 
 test('reoffers planned work on replay and never reruns an experiment with a result', () => setup(async (store, id) => {
   const runner = makeRunner();
@@ -107,6 +122,7 @@ test('reoffers planned work on replay and never reruns an experiment with a resu
   const completed = recovered.find(task => task.id === planned[0]!.id);
   if (completed) await completed.execute!({ mode: 'normal', origin: 'simulated', omegaRunId: 'test', activeInvariants: [] });
   assert.equal(runner.calls(), calls);
+
 }));
 
 test('reconciles one result appended without its memory attempt; refuses two', () => setup(async (store, id) => {
@@ -230,4 +246,41 @@ test('a refused second run (spent budget) or an abort records no result; the exp
     assert.equal(recorded.length, 1);
     assert.equal((JSON.parse(recorded[0]!.payload ?? '{}') as { status?: string }).status, 'infra');
   });
+});
+
+// Two contracts, so ranking, the exploration floor and leads all matter. A crash is simulated by reopening the source on
+// the same ledger mid-run; the reference run performs the identical execution order without reopening. Durable replay must
+// reproduce the in-memory state exactly, so every later selection must be identical.
+const second = (): ContractProposal => parseContractProposal(JSON.stringify({ ...JSON.parse(JSON.stringify(proposal())),
+  id: 'second-contract', examples: [{ inputs: { v: '3.0.0' }, cited: true }] }));
+async function runWithOptionalReopen(reopenAfter: number | null): Promise<string[]> {
+  let payloads: string[] = [];
+  await setup(async (store, id) => {
+    const contracts = [proposal(), second()];
+    let current = source(store, id, contracts, makeRunner().run);
+    let executed = 0;
+    let reopened = false;
+    for (let round = 0; round < 500; round++) {
+      const tasks = current.refill(1);
+      if (tasks.length === 0) break;
+      // Every returned task runs (a lead can plan several at once); the reopen happens only between refills.
+      for (const task of tasks) {
+        await task.execute!({ mode: 'normal', origin: 'simulated', omegaRunId: 'test', activeInvariants: [] });
+        executed++;
+      }
+      if (reopenAfter !== null && executed >= reopenAfter && !reopened) {
+        reopened = true;
+        current = source(store, id, contracts, makeRunner().run);
+      }
+    }
+    payloads = store.listEventsOfKinds(id, ['contract.selection']).map(event => event.payload ?? '');
+  });
+  return payloads;
+}
+test('selection decisions are identical whether or not the source is reopened from the ledger mid-run', async () => {
+  const reference = await runWithOptionalReopen(null);
+  assert.ok(reference.length > 4);
+  const strategies = new Set(reference.map(p => (JSON.parse(p) as { strategy: string }).strategy));
+  assert.equal(strategies.size, 2, 'both contracts are selected at some point');
+  for (const point of [1, 3, 6]) assert.deepEqual(await runWithOptionalReopen(point), reference, `reopened after ${point}`);
 });

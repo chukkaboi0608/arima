@@ -53,6 +53,13 @@ const SUITES = {
       from: "if (['COMPLETED', 'PARTIAL', 'FAILED', 'STOPPED'].includes(mission.state)) {",
       to: "if (['NOT-A-STATE'].includes(mission.state)) {",
       tests: ['cli-run-investigation'] },
+    { id: 'stop-reason-ignores-remaining-containers', file: 'src/cli/run-investigation.ts',
+      from: "signal.aborted ? 'aborted' : remaining < 2 ? 'container-budget-exhausted' :",
+      to: "signal.aborted ? 'aborted' : remaining < 0 ? 'container-budget-exhausted' :",
+      tests: ['cli-run-investigation'] },
+    { id: 'selection-not-recorded', file: 'src/investigation/contract-exploration.ts',
+      from: "        append(SELECTION, { selectionSeed,", to: "        if (false as boolean) append(SELECTION, { selectionSeed,",
+      tests: ['investigation-contract-exploration'] },
   ],
 };
 
