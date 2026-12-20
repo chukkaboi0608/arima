@@ -83,7 +83,11 @@ function daemon(o: { buildExit?: number; baselineExit?: number; baseMissing?: bo
         return ok();
       }
       case 'start': { const c = containers.get(nameOf(args.at(-1)!))!; c.state = 'exited'; return c.exit === 0 ? ok('built\n') : ok('', { exitCode: c.exit }); }
-      case 'commit': images.add(args.at(-1)!); return ok(`${BUILT}\n`);
+      case 'commit': {
+        // Like Docker: a removed container cannot be committed.
+        const ref = args.at(-2)!; if (!containers.has(ref) && !(ref === 'f'.repeat(64) && containers.size > 0)) return fail('No such container');
+        images.add(args.at(-1)!); return ok(`${BUILT}\n`);
+      }
       case 'kill': return ok();
       case 'rm': { const n = nameOf(args.at(-1)!); return containers.delete(n) ? ok() : fail('No such container'); }
       case 'image': return images.delete(args.at(-1)!) ? ok() : fail('No such image');

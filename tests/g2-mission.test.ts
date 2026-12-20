@@ -100,7 +100,11 @@ function daemon(o: { hangOnExperimentStart?: number } = {}) {
         const failing = text.includes('FAIL') || (text.includes('FLAKY') && flaky++ % 2 === 1);
         c.exit = failing ? 1 : 0; return ok(failing ? FAIL_TAP : HOLD_TAP, { exitCode: c.exit });
       }
-      case 'commit': images.add(args.at(-1)!); return ok(`${BUILT}\n`);
+      case 'commit': {
+        // Like Docker: a removed container cannot be committed.
+        const ref = args.at(-2)!; if (!containers.has(ref) && !(ref === 'f'.repeat(64) && containers.size > 0)) return fail('No such container');
+        images.add(args.at(-1)!); return ok(`${BUILT}\n`);
+      }
       case 'kill': return ok();
       case 'rm': { const n = args.at(-1)!; const key = n === 'f'.repeat(64) ? [...containers.keys()][0] ?? n : n;
         return containers.delete(key) ? ok() : fail('No such container'); }

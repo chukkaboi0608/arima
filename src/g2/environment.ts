@@ -145,13 +145,14 @@ export async function buildG2Environment(
         stderrBytes: started.stderr.bytes.length,
         dockerMs: 0,
       };
+      // Commit while the stage container still exists; it is removed in `finally` either way.
+      await checked(docker, 'commit', ['--pause=false', '--change', `LABEL arima.g2.inputs=${inputsDigest}`, stageId, imageTag], { timeoutMs: timeout });
+      imageCommitted = true;
     } finally {
       const dockerMs = performance.now() - stageStarted;
       await removeContainer(ledger, docker, stageOwner, stageIntentId, { purpose: 'build', exitCode: stageExitCode, dockerMs });
       if (build) build = { ...build, dockerMs };
     }
-    await checked(docker, 'commit', ['--pause=false', '--change', `LABEL arima.g2.inputs=${inputsDigest}`, stageId, imageTag], { timeoutMs: timeout });
-    imageCommitted = true;
     const ii = await checked(docker, 'inspect', ['--type=image', '--format={{json .}}', imageTag], { timeoutMs: timeout, stdoutLimitBytes: 262144 });
     let im: unknown;
     try { im = JSON.parse(bytes(ii)); } catch { throw new Error('invalid committed image inspect'); }
