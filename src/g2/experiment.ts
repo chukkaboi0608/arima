@@ -60,14 +60,32 @@ export function checkCitation(c: Citation, roots: readonly string[], source: Sou
   if (!norm(lines.slice(c.startLine - 1, c.endLine).join('\n')).includes(norm(c.quote))) return `citation-quote-mismatch:${c.path}`;
   return null;
 }
-export function importedSpecifiers(content: string): readonly string[] {
-  const result = new Set<string>(); const pattern = /\b(?:import\s*(?:[^'";]*?\s+from\s*)?|export\s+[^'";]*?\s+from\s*|require\s*\(|import\s*\()(['"])([^'"\r\n]+)\1/g;
-  for (const m of content.matchAll(pattern)) if (m[2]) result.add(m[2]); return [...result].sort((a,b)=>a<b?-1:a>b?1:0);
+export function importedSpecifiers(content: string, language = 'typescript'): readonly string[] {
+  const result = new Set<string>();
+  if (language === 'python') {
+    // Statements joined by ';' are screened one by one. A lexical screen, not a sandbox: the container is the boundary.
+    const uncommented = content.split(/\r?\n/).flatMap(line => line.replace(/#.*$/, '').split(';'));
+    const add = (name: string): void => { if (name) result.add(name); };
+    for (const line of uncommented) {
+      const from = /^\s*from\s+([\w.]+)\s+import\b/.exec(line);
+      if (from?.[1] && !from[1].startsWith('.')) add(from[1]);
+      const imports = /^\s*import\s+(.+)$/.exec(line);
+      if (imports?.[1]) for (const item of imports[1].split(',')) {
+        const name = /^\s*([A-Za-z_]\w*(?:\.\w+)*)/.exec(item)?.[1];
+        if (name) add(name);
+      }
+      for (const match of line.matchAll(/\b(?:__import__|importlib\.import_module)\s*\(\s*(['"])([^'"\r\n]+)\1/g)) if (match[2]) add(match[2]);
+    }
+  } else {
+    const pattern = /\b(?:import\s*(?:[^'";]*?\s+from\s*)?|export\s+[^'";]*?\s+from\s*|require\s*\(|import\s*\()(['"])([^'"\r\n]+)\1/g;
+    for (const m of content.matchAll(pattern)) if (m[2]) result.add(m[2]);
+  }
+  return [...result].sort((a,b)=>a<b?-1:a>b?1:0);
 }
 export function checkProposal(p: ExperimentProposal, profile: ExecutionProfile, source: SourceView): readonly string[] {
   const problems: string[]=[]; if(p.artifact.language!==profile.experiment.language)problems.push('language-mismatch');
   if(p.artifact.claimedSha256 !== null && p.artifact.claimedSha256 !== p.artifact.sha256)problems.push('artifact-digest-mismatch');
   if(new TextEncoder().encode(p.artifact.content).length>profile.experiment.maxArtifactBytes)problems.push('artifact-too-large'); if(p.resources.timeoutMs>profile.experiment.timeoutMs)problems.push('timeout-exceeds-profile');
-  for(const spec of importedSpecifiers(p.artifact.content))for(const f of profile.evidence.forbiddenImports){const s=spec.startsWith('node:')?spec.slice(5):spec;if(s===f||s.startsWith(`${f}/`))problems.push(`forbidden-import:${spec}`);}
+  for(const spec of importedSpecifiers(p.artifact.content,p.artifact.language))for(const f of profile.evidence.forbiddenImports){const s=spec.startsWith('node:')?spec.slice(5):spec;const matches=s===f||s.startsWith(`${f}/`)||(p.artifact.language==='python'&&s.startsWith(`${f}.`));if(matches)problems.push(`forbidden-import:${spec}`);}
   for(const c of p.expected.evidence){const error=checkCitation(c,profile.evidence.citationRoots,source);if(error)problems.push(error);} return problems.sort((a,b)=>a<b?-1:a>b?1:0);
 }
