@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runReportCli, writeMorningVerdictBundle } from '../src/cli/report.js';
 import { LedgerStore } from '../src/ledger/store.js';
-import { EDITION_FILES, writeInvestigatorEdition, verifyInvestigatorEdition } from '../src/report/edition.js';
+import { EDITION_FILES, EDITION_RENDERER, writeInvestigatorEdition, verifyInvestigatorEdition } from '../src/report/edition.js';
 
 function setup(t: import('node:test').TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'arima-edition-'));
@@ -29,14 +30,25 @@ test('writes and verifies offline edition; detects channel tampering and missing
   const dir = join(root, 'edition');
   const result = writeInvestigatorEdition(ledger, missionId, dir, options);
   assert.equal(result.artwork, 'pending');
-  assert.equal(verifyInvestigatorEdition(ledger, missionId, dir).ok, true);
+  const verified = verifyInvestigatorEdition(ledger, missionId, dir);
+  assert.equal(verified.ok, true);
+  assert.equal(verified.integrity, 'intact');
+  assert.equal(verified.reproduction, 'reproduced');
+  assert.deepEqual(verified.renderer.recorded, EDITION_RENDERER);
+  const firstBytes = readFileSync(join(dir, 'investigator-verdict.html'));
+  assert.throws(() => writeInvestigatorEdition(ledger, missionId, dir, options),
+    /Edition directory already contains an edition; choose a new directory\./u);
+  assert.deepEqual(readFileSync(join(dir, 'investigator-verdict.html')), firstBytes);
   const manifest = JSON.parse(readFileSync(join(dir, 'edition-manifest.json'), 'utf8')) as Record<string, unknown>;
   assert.equal(manifest.offline, true);
   assert.equal(manifest.published, false);
   assert.equal(manifest.notificationsSent, 0);
   assert.equal(statSync(join(dir, 'channels', 'discord.json')).mode & 0o777, 0o600);
   writeFileSync(join(dir, 'channels', 'discord.json'), 'tampered');
-  assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('mismatch:channels/discord.json'));
+  const tampered = verifyInvestigatorEdition(ledger, missionId, dir);
+  assert.equal(tampered.integrity, 'altered');
+  assert.equal(tampered.reproduction, 'differs');
+  assert.ok(tampered.mismatches.includes('altered:channels/discord.json'));
   rmSync(join(dir, 'channels', 'email.txt'));
   assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('missing:channels/email.txt'));
 });
@@ -92,7 +104,7 @@ test('approved artwork re-verifies only with the same asset; otherwise fails clo
   const art = { artworkPath: png, artworkAlt: 'Asset', artworkProvenance: 'Operator supplied' };
   const dir = join(root, 'art-edition');
   writeInvestigatorEdition(ledger, missionId, dir, { ...options, ...art });
-  assert.deepEqual(verifyInvestigatorEdition(ledger, missionId, dir, art), { ok: true, mismatches: [] });
+  assert.equal(verifyInvestigatorEdition(ledger, missionId, dir, art).ok, true);
   const without = verifyInvestigatorEdition(ledger, missionId, dir);
   assert.equal(without.ok, false);
   assert.ok(without.mismatches.includes('artwork-not-reverifiable'));
@@ -113,7 +125,7 @@ test('investigation sections are included and verified', t => {
   assert.match(readFileSync(join(dir, 'investigator-verdict.html'), 'utf8'), /id="dossiers"/u);
   const sectionsPath = join(dir, 'investigation-sections.json');
   writeFileSync(sectionsPath, readFileSync(sectionsPath, 'utf8') + ' ');
-  assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('mismatch:investigation-sections.json'));
+  assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('altered:investigation-sections.json'));
 });
 
 test('a malformed or forged manifest is refused', t => {
@@ -130,5 +142,112 @@ test('a malformed or forged manifest is refused', t => {
   // A manifest whose file hash disagrees with the (unchanged) file is a mismatch, not a pass.
   const files = { ...(original.files as Record<string, string>), 'channels/webhook.json': '0'.repeat(64) };
   writeFileSync(path, JSON.stringify({ ...original, files }));
-  assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('mismatch:channels/webhook.json'));
+  assert.ok(verifyInvestigatorEdition(ledger, missionId, dir).mismatches.includes('altered:channels/webhook.json'));
+});
+
+const sha = (value: string): string => createHash('sha256').update(value).digest('hex');
+function rewriteManifest(dir: string, change: (manifest: Record<string, unknown>) => void): void {
+  const path = join(dir, 'edition-manifest.json');
+  const manifest = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  change(manifest);
+  writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n');
+}
+function rewriteFile(dir: string, name: string, bytes: string): void {
+  writeFileSync(join(dir, name), bytes);
+  rewriteManifest(dir, manifest => { (manifest.files as Record<string, string>)[name] = sha(bytes); });
+}
+
+test('a historical edition from an older renderer is intact but renderer-incompatible, never reported as tampered', t => {
+  const { root, ledger, missionId } = setup(t);
+  const dir = join(root, 'historical');
+  writeInvestigatorEdition(ledger, missionId, dir, options);
+  // Older renderer output: different bytes, consistently hashed, in a schema-1 manifest with no renderer recorded.
+  const older = readFileSync(join(dir, 'investigator-verdict.html'), 'utf8').replace('Not recorded', 'Unknown');
+  rewriteFile(dir, 'investigator-verdict.html', older + '\n<!-- renderer 1 -->');
+  rewriteManifest(dir, manifest => { manifest.schemaVersion = 1; delete manifest.renderer; });
+  const result = verifyInvestigatorEdition(ledger, missionId, dir);
+  assert.equal(result.ok, false);
+  assert.equal(result.integrity, 'intact');
+  assert.equal(result.reproduction, 'renderer-incompatible');
+  assert.deepEqual(result.mismatches, ['renderer-incompatible:1']);
+  assert.equal(result.renderer.recorded, null);
+  assert.deepEqual(result.renderer.current, EDITION_RENDERER);
+  // Tampering with that historical edition is still caught by the manifest hashes alone.
+  writeFileSync(join(dir, 'channels', 'email.txt'), 'tampered');
+  const tampered = verifyInvestigatorEdition(ledger, missionId, dir);
+  assert.equal(tampered.integrity, 'altered');
+  assert.equal(tampered.reproduction, 'differs');
+  assert.ok(tampered.mismatches.includes('altered:channels/email.txt'));
+});
+
+test('a consistently re-hashed forgery under the current renderer is a mismatch, not an incompatibility', t => {
+  const { root, ledger, missionId } = setup(t);
+  const dir = join(root, 'forged');
+  writeInvestigatorEdition(ledger, missionId, dir, options);
+  rewriteFile(dir, 'channels/webhook.json', '{"forged":true}');
+  const result = verifyInvestigatorEdition(ledger, missionId, dir);
+  assert.equal(result.integrity, 'intact');
+  assert.equal(result.reproduction, 'differs');
+  assert.deepEqual(result.mismatches, ['mismatch:channels/webhook.json']);
+  // Claiming an older renderer in a current-schema manifest does excuse different bytes, but only as incompatibility:
+  // ok stays false, so such an edition is never accepted.
+  rewriteManifest(dir, manifest => { manifest.renderer = { id: EDITION_RENDERER.id, version: 1 }; });
+  const claimed = verifyInvestigatorEdition(ledger, missionId, dir);
+  assert.equal(claimed.ok, false);
+  assert.equal(claimed.reproduction, 'renderer-incompatible');
+});
+
+test('a manifest naming an invalid renderer is refused', t => {
+  const { root, ledger, missionId } = setup(t);
+  for (const [index, renderer] of [{ id: 'Bad Id', version: 2 }, { id: EDITION_RENDERER.id, version: 0 },
+    { id: EDITION_RENDERER.id, version: 1.5 }, { id: EDITION_RENDERER.id }, null].entries()) {
+    const dir = join(root, `invalid-${index}`);
+    writeInvestigatorEdition(ledger, missionId, dir, options);
+    rewriteManifest(dir, manifest => { manifest.renderer = renderer; });
+    assert.throws(() => verifyInvestigatorEdition(ledger, missionId, dir), /Invalid edition manifest/u);
+  }
+});
+
+test('missing discovery and baseline metrics render as "Not recorded" in the HTML and every channel, never as zero', t => {
+  const { root, ledger, missionId } = setup(t);
+  const dir = join(root, 'not-recorded');
+  writeInvestigatorEdition(ledger, missionId, dir, options);
+  const html = readFileSync(join(dir, 'investigator-verdict.html'), 'utf8');
+  for (const label of ['Distinct behaviours adjudicated', 'Confirmed defects', 'Baseline tests passed']) {
+    const at = html.indexOf(label);
+    assert.ok(at >= 0, label);
+    const after = html.slice(at, at + 200);
+    assert.match(after, /Not recorded/u, label);
+    assert.doesNotMatch(after.replace(/Not recorded[\s\S]*/u, ''), />0</u, label);
+  }
+  for (const name of ['channels/discord.json', 'channels/google-chat.json', 'channels/email.txt', 'channels/email.html']) {
+    const text = readFileSync(join(dir, name), 'utf8');
+    assert.match(text, /Not recorded/u, name);
+  }
+  // The machine-readable webhook carries the state itself, never a substituted zero.
+  const webhook = JSON.parse(readFileSync(join(dir, 'channels/webhook.json'), 'utf8')) as
+    { metrics: { id: string; state: string; value?: unknown }[] };
+  const confirmed = webhook.metrics.find(item => item.id === 'confirmed-defects');
+  assert.equal(confirmed?.state, 'not-recorded');
+  assert.equal(confirmed?.value ?? null, null);
+});
+
+test('with discovery evidence the overview counts are numbers', t => {
+  const { root, ledger, missionId } = setup(t);
+  const store = new LedgerStore(ledger);
+  try {
+    const mission = store.getMission(missionId)!;
+    store.appendEvent(missionId, mission.seq, 'mission.exploration-configured', JSON.stringify({}),
+      { state: mission.state, checkpoint: mission.checkpoint });
+  } finally { store.close(); }
+  const dir = join(root, 'recorded');
+  writeInvestigatorEdition(ledger, missionId, dir, options);
+  const webhook = JSON.parse(readFileSync(join(dir, 'channels/webhook.json'), 'utf8')) as
+    { metrics: { id: string; state: string; value?: unknown }[] };
+  const confirmed = webhook.metrics.find(item => item.id === 'confirmed-defects');
+  assert.equal(confirmed?.state, 'value');
+  assert.equal(confirmed?.value, 0, 'discovery ran and confirmed nothing: a real zero');
+  const html = readFileSync(join(dir, 'investigator-verdict.html'), 'utf8');
+  const at = html.indexOf('Distinct behaviours adjudicated');
+  assert.doesNotMatch(html.slice(at, at + 200), /Not recorded/u);
 });

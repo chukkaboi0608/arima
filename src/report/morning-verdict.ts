@@ -283,6 +283,7 @@ export interface MorningVerdictSnapshot {
   readonly eventKindCounts: readonly { readonly kind: string; readonly count: number }[];
   /** Behavioral discovery adjudications. Only `confirmed` is a defect. */
   readonly discovery: {
+    readonly recorded: boolean;
     readonly adjudicated: number;
     readonly outcomes: Readonly<Record<DiscoveryOutcome, number>>;
     /** Adjudications recorded before outcomes were written; rejected ones cannot be split further. */
@@ -532,12 +533,22 @@ export function readMorningVerdict(
 
     const outcomes = Object.fromEntries(DISCOVERY_OUTCOMES.map(outcome => [outcome, 0])) as Record<DiscoveryOutcome, number>;
     let adjudicated = 0;
+    let recorded = false;
+    for (const event of events) {
+      if (event.kind === 'mission.exploration-configured' || event.kind === 'mission.guided-investigation' ||
+          event.kind === 'm3.hypotheses-submitted') recorded = true;
+      if (event.kind === 'mission.task-completed') {
+        const p = object(event.payload);
+        if (p.kind === 'discovery' && p.isManualRestartDrill !== true) recorded = true;
+      }
+    }
     let legacyRejected = 0;
     const legacy: Record<string, DiscoveryOutcome> = { verified: 'confirmed', suspected: 'suspected', ambiguity: 'ambiguity', duplicate: 'duplicate' };
     for (const event of events) {
       if (event.kind !== 'mission.discovery-adjudicated') continue;
       const p = object(event.payload);
       if (p.isManualRestartDrill === true) continue;
+      recorded = true;
       adjudicated++;
       const outcome = DISCOVERY_OUTCOMES.find(value => value === p.outcome) ??
         (typeof p.classification === 'string' && Object.hasOwn(legacy, p.classification) ? legacy[p.classification] : undefined);
@@ -872,7 +883,7 @@ export function readMorningVerdict(
       timeline,
       timelineOmitted,
       eventKindCounts,
-      discovery: { adjudicated, outcomes, legacyRejected },
+      discovery: { recorded, adjudicated, outcomes, legacyRejected },
       red,
       finish,
       ...(diagnostic ? { providerDiagnostic: diagnostic } : {}),

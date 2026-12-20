@@ -11,6 +11,7 @@ export function renderVerdictHtml(p: MorningVerdictPresentation, options: { read
       case 'value': return String(metric.value.value);
       case 'unknown': return 'Unknown';
       case 'not-evaluated': return 'Not evaluated';
+      case 'not-recorded': return 'Not recorded';
       case 'not-applicable': return 'Not applicable';
     }
   };

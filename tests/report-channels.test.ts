@@ -28,7 +28,7 @@ test('channel summaries agree and represent unknown values safely', t => {
   const email = emailMessage(p, assets);
   const hook = webhookPayload(p, 'delivery-123');
   const expected = p.metrics.find(item => item.id === 'confirmed-defects')!.value;
-  const text = expected.state === 'value' ? String(expected.value) : 'Unknown';
+  const text = expected.state === 'value' ? String(expected.value) : expected.state === 'not-recorded' ? 'Not recorded' : 'Unknown';
   assert.equal(discord.embeds[0].fields.find(field => field.name === 'Confirmed defects')!.value, text);
   assert.equal(chat.cardsV2[0].card.sections[1]!.widgets[1]!.decoratedText!.text, text);
   assert.ok(email.text.includes(`Confirmed defects: ${text}`));

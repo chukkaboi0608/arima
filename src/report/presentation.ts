@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import type { MorningVerdictSnapshot } from './morning-verdict.js';
 import { redactReportText, safeHref } from './morning-verdict.js';
 
-export const PRESENTATION_SCHEMA_VERSION = 1;
+export const PRESENTATION_SCHEMA_VERSION = 2;
 export type Availability<T> =
   | { readonly state: 'value'; readonly value: T }
-  | { readonly state: 'unknown' | 'not-evaluated' | 'not-applicable' };
+  | { readonly state: 'unknown' | 'not-evaluated' | 'not-applicable' | 'not-recorded' };
 export type MissionOutcome = 'verified-repair' | 'rejected-repair' | 'no-confirmed-defects' | 'defects-unrepaired'
   | 'partial' | 'failed' | 'recovered';
 export interface PresentationOptions {
@@ -21,7 +21,7 @@ export interface PresentationMetric {
   readonly value: Availability<number | string | boolean>;
 }
 export interface MorningVerdictPresentation {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
   readonly missionId: string;
   readonly operationCodename: string | null;
   readonly generatedAtUtc: string;
@@ -90,16 +90,16 @@ export function buildPresentation(snapshot: MorningVerdictSnapshot, options: Pre
   const rawRepository = options.repository;
   const unattended = snapshot.finish?.unattended;
   const metrics: PresentationMetric[] = [
-    { id: 'distinct-behaviours', label: 'Distinct behaviours adjudicated', value: val(snapshot.discovery.adjudicated) },
-    { id: 'confirmed-defects', label: 'Confirmed defects', value: val(snapshot.discovery.outcomes.confirmed) },
-    { id: 'rejected-hypotheses', label: 'Rejected hypotheses', value: val(snapshot.discovery.outcomes['hypothesis-rejected']) },
-    { id: 'ambiguous', label: 'Ambiguous findings', value: val(snapshot.discovery.outcomes.ambiguity) },
-    { id: 'infrastructure', label: 'Infrastructure failures', value: val(snapshot.discovery.outcomes.infrastructure) },
+    { id: 'distinct-behaviours', label: 'Distinct behaviours adjudicated', value: snapshot.discovery.recorded ? val(snapshot.discovery.adjudicated) : { state: 'not-recorded' } },
+    { id: 'confirmed-defects', label: 'Confirmed defects', value: snapshot.discovery.recorded ? val(snapshot.discovery.outcomes.confirmed) : { state: 'not-recorded' } },
+    { id: 'rejected-hypotheses', label: 'Rejected hypotheses', value: snapshot.discovery.recorded ? val(snapshot.discovery.outcomes['hypothesis-rejected']) : { state: 'not-recorded' } },
+    { id: 'ambiguous', label: 'Ambiguous findings', value: snapshot.discovery.recorded ? val(snapshot.discovery.outcomes.ambiguity) : { state: 'not-recorded' } },
+    { id: 'infrastructure', label: 'Infrastructure failures', value: snapshot.discovery.recorded ? val(snapshot.discovery.outcomes.infrastructure) : { state: 'not-recorded' } },
     { id: 'verified-repairs', label: 'Verified repairs', value: snapshot.verdict ? val(outcome === 'verified-repair' ? 1 : 0) : { state: 'not-evaluated' } },
-    { id: 'baseline-tests', label: 'Baseline tests passed', value: snapshot.baseline ? val(snapshot.baseline.passed) : { state: 'unknown' } },
+    { id: 'baseline-tests', label: 'Baseline tests passed', value: snapshot.baseline ? val(snapshot.baseline.passed) : { state: 'not-recorded' } },
     { id: 'unresolved-operations', label: 'Unresolved external operations', value: val(snapshot.operations.unresolved) },
     { id: 'counted-requests', label: 'Counted model requests', value: val(snapshot.inference.counted) },
-    { id: 'wall-elapsed', label: 'Wall-clock elapsed (ms)', value: snapshot.timing.wallElapsedMs === null ? { state: 'unknown' } : val(snapshot.timing.wallElapsedMs) },
+    { id: 'wall-elapsed', label: 'Wall-clock elapsed (ms)', value: snapshot.timing.wallElapsedMs === null ? { state: 'not-recorded' } : val(snapshot.timing.wallElapsedMs) },
   ];
   const copy = OUTCOME_COPY[outcome];
   const limitations = snapshot.scopeAndLimits.limitations.map(item => redactReportText(item, 512));

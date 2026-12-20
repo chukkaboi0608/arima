@@ -37,7 +37,7 @@ export interface GoogleChatPayload {
 export interface EmailMessage { readonly subject: string; readonly text: string; readonly html: string }
 
 export interface GenericWebhookPayload {
-  readonly schema: 'arima.morning-verdict.v1'; readonly deliveryId: string; readonly missionId: string;
+  readonly schema: 'arima.morning-verdict.v2'; readonly deliveryId: string; readonly missionId: string;
   readonly generatedAtUtc: string; readonly outcome: MorningVerdictPresentation['outcome'];
   readonly executionMode: MorningVerdictPresentation['executionMode'];
   readonly target: { readonly repository: string | null; readonly baselineSha: string };
@@ -55,7 +55,7 @@ export function metricText(p: MorningVerdictPresentation, id: string): string {
   const metric = p.metrics.find(item => item.id === id);
   if (!metric) return 'Unknown';
   if (metric.value.state !== 'value') return metric.value.state === 'unknown' ? 'Unknown' :
-    metric.value.state === 'not-evaluated' ? 'Not evaluated' : 'Not applicable';
+    metric.value.state === 'not-evaluated' ? 'Not evaluated' : metric.value.state === 'not-recorded' ? 'Not recorded' : 'Not applicable';
   return String(metric.value.value);
 }
 
@@ -146,7 +146,7 @@ export function emailMessage(p: MorningVerdictPresentation, assets: ChannelAsset
 export function webhookPayload(p: MorningVerdictPresentation, deliveryId: string): GenericWebhookPayload {
   if (!/^[a-z0-9][a-z0-9-]{7,127}$/u.test(deliveryId)) throw new Error('Invalid deliveryId');
   const repository = p.target.repository.state === 'value' ? p.target.repository.value : null;
-  return { schema: 'arima.morning-verdict.v1', deliveryId, missionId: p.missionId, generatedAtUtc: p.generatedAtUtc,
+  return { schema: 'arima.morning-verdict.v2', deliveryId, missionId: p.missionId, generatedAtUtc: p.generatedAtUtc,
     outcome: p.outcome, executionMode: p.executionMode, target: { repository, baselineSha: p.target.baselineSha },
     metrics: p.metrics.map(item => ({ id: item.id, label: item.label, state: item.value.state,
       ...(item.value.state === 'value' ? { value: item.value.value } : {}) })), nextAction: p.nextAction,

@@ -42,11 +42,12 @@ test('unknown defects and omitted dossier count render', () => {
 });
 test('scope note reflects overview and ledger adjudication counts', () => {
   const sections = { ...emptySections(), findings: { ...emptySections().findings, adjudications: 2 } };
-  const note = 'The overview above counts only Omega mission-workflow events';
-  assert.ok(renderInvestigationSectionsHtml(sections, { overviewAdjudicated: 0 }).includes(note));
+  const note = 'The overview above counts only Omega mission-workflow discovery events';
+  assert.ok(renderInvestigationSectionsHtml(sections, { overviewRecorded: false }).includes(note));
   assert.ok(!renderInvestigationSectionsHtml(sections).includes(note));
-  assert.ok(!renderInvestigationSectionsHtml(sections, { overviewAdjudicated: 2 }).includes(note));
-  assert.ok(!renderInvestigationSectionsHtml(emptySections(), { overviewAdjudicated: 0 }).includes(note));
+  // A recorded overview, even one that counted zero, is a real result: no note excuses it.
+  assert.ok(!renderInvestigationSectionsHtml(sections, { overviewRecorded: true }).includes(note));
+  assert.ok(!renderInvestigationSectionsHtml(emptySections(), { overviewRecorded: false }).includes(note));
 });
 test('glance terms are ordered', () => {
   const html = renderInvestigationSectionsHtml(emptySections());

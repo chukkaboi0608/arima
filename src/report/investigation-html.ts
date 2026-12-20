@@ -4,10 +4,11 @@ import { escapeHtml } from './morning-verdict.js';
 const esc = (value: string | number): string => escapeHtml(String(value));
 const yesNo = (value: boolean): string => value ? 'yes' : 'no';
 
-function glance(s: InvestigationSections, context: { readonly overviewAdjudicated: number | null }): string {
+function glance(s: InvestigationSections, context: { readonly overviewRecorded: boolean | null }): string {
   const f = s.findings;
-  const note = context.overviewAdjudicated === 0 && f.adjudications > 0
-    ? '<p class="scope-note">The overview above counts only Omega mission-workflow events, and this ledger records none: its zeros mean "not recorded", not "nothing found". The investigation evidence in this ledger is summarized below.</p>'
+  // Shown only when the overview's discovery counts read "Not recorded" yet this ledger holds adjudications from another source.
+  const note = context.overviewRecorded === false && f.adjudications > 0
+    ? '<p class="scope-note">The overview above counts only Omega mission-workflow discovery events. This ledger records none, so those counts read "Not recorded" rather than zero. The investigation evidence in this ledger is summarized below.</p>'
     : '';
   const contractPlanned = s.coverage.contract.reduce((total, row) => total + row.planned, 0);
   const items: readonly [string, string | number, string][] = [
@@ -66,6 +67,6 @@ function provenance(s: InvestigationSections): string {
   const unreadable = Object.entries(s.unreadable).map(([k, n]) => `${k}=${n}`).join(', ');
   return `<section aria-labelledby="provenance"><h2 id="provenance">Evidence provenance</h2><dl><dt>Discovery images</dt><dd>${list(p.discoveryImages)}</dd><dt>Property approval digests</dt><dd>${list(p.propertyApprovalSha256)}</dd><dt>Planner digests</dt><dd>${list(p.explorationPlannerDigests)}</dd><dt>Repair plans</dt><dd>${list(plans)}</dd></dl>${unreadable ? `<p class="warning">Unreadable ledger payloads: ${esc(unreadable)}</p>` : ''}</section>`;
 }
-export function renderInvestigationSectionsHtml(s: InvestigationSections, context: { readonly overviewAdjudicated: number | null } = { overviewAdjudicated: null }): string {
+export function renderInvestigationSectionsHtml(s: InvestigationSections, context: { readonly overviewRecorded: boolean | null } = { overviewRecorded: null }): string {
   return [glance(s, context), dossiers(s), repairs(s), coverage(s), discovery(s), recovery(s), provenance(s)].join('');
 }

@@ -32,7 +32,7 @@ test('renders a standalone accessible verdict document with stateful metric valu
   assert.ok(html.includes(presentation.subtitle));
   for (const metric of presentation.metrics) assert.ok(html.includes(`data-metric-id="${metric.id}"`));
   const metric = html.match(/<div class="metric" data-metric-id="baseline-tests">([\s\S]*?)<\/div>/u)?.[1] ?? '';
-  assert.match(metric, /Unknown/u);
+  assert.match(metric, /Not recorded/u);
   assert.doesNotMatch(metric, />0</u);
   assert.match(html, /Banner artwork pending an operator-approved asset\./u);
   assert.doesNotMatch(html, /<img/u);

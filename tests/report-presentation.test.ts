@@ -77,7 +77,12 @@ test('handles an empty ledger, determinism, unsafe inputs and deep freezing', t 
   assert.equal(first.outcome, deriveOutcome(snapshot));
   assert.equal(first.headline, OUTCOME_COPY[first.outcome].headline);
   assert.equal(first.subtitle, OUTCOME_COPY[first.outcome].subtitle);
-  assert.deepEqual(first.metrics[6]?.value, { state: 'unknown' });
+  assert.deepEqual(first.metrics[0]?.value, { state: 'not-recorded' });
+  assert.deepEqual(first.metrics[1]?.value, { state: 'not-recorded' });
+  assert.deepEqual(first.metrics[2]?.value, { state: 'not-recorded' });
+  assert.deepEqual(first.metrics[3]?.value, { state: 'not-recorded' });
+  assert.deepEqual(first.metrics[4]?.value, { state: 'not-recorded' });
+  assert.deepEqual(first.metrics[6]?.value, { state: 'not-recorded' });
   assert.deepEqual(first.unattended, { state: 'not-evaluated' });
 
   const repeated = buildPresentation(snapshot, opts);

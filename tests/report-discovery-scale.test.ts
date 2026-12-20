@@ -57,6 +57,7 @@ test('Morning Verdict counts discovery outcomes separately and projects the meas
 
   const snapshot = readMorningVerdict(path, pins.id);
   assert.deepEqual(snapshot.discovery, {
+    recorded: true,
     adjudicated: 6,
     outcomes: { confirmed: 2, suspected: 0, 'hypothesis-rejected': 2, ambiguity: 0, infrastructure: 1, duplicate: 0 },
     legacyRejected: 1,
