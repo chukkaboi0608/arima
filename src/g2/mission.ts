@@ -109,10 +109,11 @@ export async function runG2Mission(deps: G2MissionDeps, o: G2MissionOptions): Pr
           investigatorSucceeded = false;
         } else {
           const batch = parseExperimentBatch(receipt.text, o.maxExperiments);
-          const accepted: string[] = [], rejected: unknown[] = batch.rejected.map(item => ({ index: item.index, reason: item.reason }));
+          const accepted: string[] = [], rejected: { index: number; id: string | null; problems: readonly string[] }[] = batch.rejected.map(item => ({ index: item.index, id: item.id, problems: item.problems }));
+          for (const item of batch.rejected) if (item.index >= 0 && item.proposal && typeof item.proposal === 'object' && !Array.isArray(item.proposal)) append('g2.experiment-rejected', { index: item.index, problems: item.problems.slice(0,16), proposal: canonicalJson(item.proposal).slice(0,4000) });
           for (const candidate of batch.proposals) {
             const problems = checkProposal(candidate, o.profile, source);
-            if (problems.length) { rejected.push({ id: candidate.id, problems }); continue; }
+            if (problems.length) { const index = batch.proposals.indexOf(candidate); rejected.push({ index, id: candidate.id, problems: problems.slice(0,16) }); append('g2.experiment-rejected', { index, problems: problems.slice(0,16), proposal: canonicalJson(candidate).slice(0,4000) }); continue; }
             const proposal = proposalFrom(candidate);
             append('g2.experiment', proposal);
             proposals.set(proposal.id, proposal);
@@ -204,9 +205,11 @@ export async function runG2Mission(deps: G2MissionDeps, o: G2MissionOptions): Pr
     const resultEvents = findings();
     const classes = all('g2.experiment-classified').map(data);
     const complete = investigatorSucceeded && [...proposals.keys()].every(id => resultEvents.some(f => f.experimentId === id)) && !classes.some(c => c.status === 'infrastructure' || c.status === 'nondeterministic');
-    const terminalState: MissionState = complete ? 'COMPLETED' : 'PARTIAL';
+    const acceptedCount = proposals.size;
+    const terminalState: MissionState = complete && acceptedCount > 0 ? 'COMPLETED' : 'PARTIAL';
+    const finalReason = acceptedCount === 0 ? 'no-accepted-experiments' : !investigatorSucceeded ? (all('g2.investigator-uncertain').length ? 'investigator-uncertain' : 'investigator-failed') : classes.some(c => c.status === 'infrastructure' || c.status === 'nondeterministic') ? 'unsettled-experiments' : 'all-experiments-adjudicated';
     const counts = Object.fromEntries((['confirmed-defect', 'suspected-unconfirmed', 'rejected-unsupported', 'held', 'nondeterministic', 'infrastructure', 'invalid'] as FindingClass[]).map(c => [c, resultEvents.filter(f => f.classification === c).length]));
-    advance('g2.finalized', { terminalState, counts }, terminalState);
+    advance('g2.finalized', { terminalState, counts, reason: finalReason }, terminalState);
     return { missionId: o.missionId, terminalState, resumed, findings: findings() };
   } catch (error) {
     const m = current();

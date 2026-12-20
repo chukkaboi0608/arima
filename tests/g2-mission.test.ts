@@ -307,3 +307,25 @@ test('the profile is trusted only through a bound approval in the operator root'
     void canonicalJson; void manifestDigest;
   } finally { s.close(); }
 });
+
+test('rejected proposals are diagnosable without storing model text; zero accepted experiments is PARTIAL, never COMPLETED', async () => {
+  const s = setup(); const store = new LedgerStore(s.ledger); const d = daemon();
+  const badQuote = proposal('exp-long', 'HOLD', { expected: { behaviour: 'b', evidence: [{ path: 'README.md', startLine: 3, endLine: 3, quote: 'q'.repeat(501) }] } });
+  const badId = proposal('Experiment 1', 'HOLD');
+  try {
+    const r = await runG2Mission({ docker: d.docker, investigator: scripted([batch(badQuote, badId)]).invoke, judge: scripted([]).invoke, signal },
+      options(s, store));
+    assert.equal(r.terminalState, 'PARTIAL');
+    assert.equal(d.experimentStarts(), 0);
+    const finalized = JSON.parse(store.listEventsOfKinds('g2-m', ['g2.finalized'])[0]!.payload ?? '{}') as { reason: string };
+    assert.equal(finalized.reason, 'no-accepted-experiments');
+    const rejected = store.listEventsOfKinds('g2-m', ['g2.experiment-rejected']).map(e => JSON.parse(e.payload ?? '{}') as { index: number; problems: string[]; proposal: string });
+    assert.deepEqual(rejected.map(x => x.index), [0, 1]);
+    assert.ok(rejected[0]!.problems.includes('expected.evidence[0].quote:length'), JSON.stringify(rejected[0]!.problems));
+    assert.ok(rejected[1]!.problems.includes('id:pattern'), JSON.stringify(rejected[1]!.problems));
+    assert.ok(rejected.every(x => typeof x.proposal === 'string' && x.proposal.length <= 4000));
+    const md = renderG2Markdown(readG2Report(store, 'g2-m'));
+    assert.match(md, /## Rejected proposals/u); assert.match(md, /id:pattern/u); assert.match(md, /no-accepted-experiments/u);
+    assert.ok(!md.includes("from 'node:test'"), 'artifact content is never rendered');
+  } finally { store.close(); s.close(); }
+});

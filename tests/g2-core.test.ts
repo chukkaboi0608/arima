@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canonicalJson } from '../src/g2/canonical.js';
 import { executionProfileDigest, parseExecutionProfile, ProfileError, type ExecutionProfile } from '../src/g2/profile.js';
-import { checkCitation, checkProposal, importedSpecifiers, parseExperimentBatch, type ExperimentProposal, type SourceView }
+import { checkCitation, checkProposal, importedSpecifiers, parseExperimentBatch, proposalProblems, type ExperimentProposal, type SourceView }
   from '../src/g2/experiment.js';
 import { parseTapObservation, type Observation } from '../src/g2/observation.js';
 import { classifyRuns, finalClassification, parseJudgeVerdict, type RunOutcome } from '../src/g2/adjudication.js';
@@ -196,4 +196,18 @@ test('prompts carry the contract, mark target text as untrusted data and keep th
     files: [{ path: 'docs/ledger.md', text: SOURCE['docs/ledger.md']! }], artifact: ARTIFACT, failing: [{ name: 'x', failure: 'boom' }] });
   for (const s of ['independent', 'stale sequence refused', 'boom', 'untrusted', 'rejected', 'ambiguous']) assert.ok(judge.includes(s), s);
   assert.ok(!judge.includes('Documented.') && !judge.includes('A stale sequence is refused.'), 'the Judge never sees the hypothesis or rationale');
+});
+
+test('proposalProblems names every structural problem by field; valid proposals have none', () => {
+  const content = "import { test } from 'node:test';\ntest('x', () => {});\n";
+  const good = { id: 'exp-a', hypothesis: 'h', rationale: 'r', expected: { behaviour: 'b', evidence: [{ path: 'README.md', startLine: 1, endLine: 1, quote: 'q' }] },
+    preconditions: [], inputDomain: 'd', artifact: { language: 'typescript', content, sha256: sha(content) }, observation: 'tap-13', resources: { timeoutMs: 5000 } };
+  assert.deepEqual(proposalProblems(good), []);
+  const bad = { ...good, id: 'A', extra: 1, resources: { timeoutMs: 1 }, expected: { behaviour: 'b', evidence: [] } };
+  const problems = proposalProblems(bad);
+  for (const p of ['keys', 'id:pattern', 'resources.timeoutMs:range', 'expected.evidence:count']) assert.ok(problems.includes(p), `${p} in ${JSON.stringify(problems)}`);
+  const parsed = parseExperimentBatch(JSON.stringify({ schema: 'arima.experiment-batch/1', experiments: [bad, good] }), 4);
+  assert.equal(parsed.proposals.length, 1);
+  assert.match(parsed.rejected[0]!.reason, /^invalid-experiment:/u);
+  assert.match(parseExperimentBatch('{"schema":"x","experiments":[]}', 4).rejected[0]!.reason, /^invalid-batch:/u);
 });
