@@ -13,7 +13,7 @@
 ![Node](https://img.shields.io/badge/Node.js-22.24.0-339933)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Morning Verdict](#morning-verdict) · [Operator guide](docs/OPERATIONS.md)
+[Quick start](#quick-start) · [Supported targets](#supported-targets--current-scope) · [Architecture](#architecture) · [Morning Verdict](#morning-verdict) · [Operator guide](docs/OPERATIONS.md)
 </div>
 
 ---
@@ -78,6 +78,31 @@ This runs the development test suite, not a live overnight mission.
 
 ARIMA is currently an operator-configured research prototype. It does not yet offer a zero-configuration investigation of arbitrary repositories. See the [operator runbook](docs/OPERATIONS.md) for production commands, prerequisites, recovery and reporting. Start with the [developer onboarding guide](docs/QUICKSTART.md) for command templates, prerequisites and troubleshooting. A complete fresh-machine mission walkthrough is still pending validation.
 
+## Supported targets & current scope
+
+ARIMA is designed around a repository-independent investigation engine, with target-specific execution adapters and operator-approved behavioral contracts.
+
+| Target | Validated capabilities |
+| --- | --- |
+| PyTransitions | Behavioral exploration, controlled seeded-defect reproduction and local repair verification |
+| python-semver | Generic behavioral investigation, adaptive exploration and live crash recovery |
+
+### Onboarding a new repository
+
+New targets currently require a reproducible build and execution environment, a compatible target adapter, defined interfaces for exploration and operator-approved behavioral contracts. Once configured, ARIMA can investigate within its approved scope and resource budget.
+
+### Capability maturity
+
+- **Validated:** Behavioral exploration on the targets above, including bounded live recovery and controlled seeded-defect experiments.
+- **Implemented, acceptance ongoing:** Full-mission model-assisted repair and remote evidence-bound quality-gate verification. Complete live repair acceptance and a qualifying overnight mission are not yet claimed.
+- **Roadmap:** Zero-configuration onboarding of arbitrary repositories, broader language and environment support, and automated contract discovery and preparation with operator approval.
+
+Defect discovery is not guaranteed. Unexplored behavior is not certified as correct. A planted-defect benchmark does not establish discovery of a naturally occurring upstream bug.
+
+ARIMA prioritizes verifiable findings over speculative claims. When evidence is insufficient, it reports uncertainty rather than declaring success.
+
+See the [configuration guide](docs/CONFIGURATION.md) and [evidence guide](docs/EVIDENCE.md) for prerequisites and acceptance boundaries.
+
 ## Architecture
 
 ```mermaid
@@ -135,9 +160,6 @@ Reports describe the observed findings, coverage, limitations and next human act
 
 [Read the benchmark and evidence guide](docs/EVIDENCE.md).
 
-## Current scope
-
-The full-mission property path supports pinned PyTransitions targets; the standalone investigation profile registry defines python-semver. Development and live acceptance are ongoing. Seeded benchmarks, simulated tests and real target experiments are separate evidence categories. A qualifying overnight mission and complete live autonomous repair acceptance are not claimed here.
 
 ## Documentation
 
