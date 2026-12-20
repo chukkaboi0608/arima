@@ -14,6 +14,9 @@ export interface ProfileContractRunnerOptions {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly docker?: BlackBoxDockerExec;
+  /** Called SYNCHRONOUSLY after the budget is charged and BEFORE the container is dispatched, so a durable reservation exists
+   * even if the container or the process then fails. Throwing here aborts the dispatch (the charge stays: fail closed). */
+  readonly onDispatch?: (event: { readonly runIndex: 0 | 1 }) => void;
   readonly onExecution?: (event: { readonly runIndex: 0 | 1; readonly status: string; readonly runnerVersion: string }) => Promise<void> | void;
 }
 export class ContractBudgetExhausted extends Error {}
@@ -38,6 +41,7 @@ export async function createProfileContractRunner(options: ProfileContractRunner
   return async (plan, runIndex) => {
     if (budget.used >= budget.maxContainers) throw new ContractBudgetExhausted();
     budget.used += 1;
+    options.onDispatch?.({ runIndex });
     const result = await runInvocationInDocker({ imageId: options.imageId, plan,
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }), docker, importRoots: options.profile.importRoots });

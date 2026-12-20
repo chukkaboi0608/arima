@@ -5,6 +5,7 @@ import type { InvocationValue, StepRecord } from '../local/python-invocation-run
 import {
   evaluateExample, instantiate, type ContractExample, type ContractProposal, type ContractRunner, type ExampleOutcome,
 } from './contracts.js';
+import { ContractBudgetExhausted } from './contract-runner.js';
 import { InvestigationMemory, type InvestigationPolicy } from './memory.js';
 
 export interface ContractExplorationOptions {
@@ -195,15 +196,26 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
   const task = (item: Planned): ScheduledMissionTask => {
     const proposal = contracts.get(item.contractId)!;
     const example: ContractExample = { inputs: item.inputs, cited: item.cited };
-    const execute: NonNullable<ScheduledMissionTask['execute']> = async () => {
+    const execute: NonNullable<ScheduledMissionTask['execute']> = async context => {
       if (results.has(item.experimentId)) return { status: 'completed' };
       let status: ExampleOutcome['status'] = 'infra';
       let detail = 'Runner infrastructure failure.';
       let steps: readonly StepRecord[] = [];
+      // A refused dispatch (spent container budget) or an abort is not an outcome of the experiment: nothing is recorded,
+      // so the experiment stays unresolved and is offered again on resume, and the refusal reaches the caller.
+      let refused: unknown = null;
+      const run: ContractRunner = async (plan, runIndex) => {
+        try { return await options.run(plan, runIndex); } catch (error) {
+          if (error instanceof ContractBudgetExhausted || context.signal?.aborted) refused = error;
+          throw error;
+        }
+      };
       try {
-        const evaluated = await evaluateExample(proposal, example, 0, options.run);
+        const evaluated = await evaluateExample(proposal, example, 0, run);
         ({ status, detail, steps } = evaluated);
       } catch { /* recorded as infra below */ }
+      if (refused !== null) throw refused;
+      if (context.signal?.aborted) throw new Error('Contract experiment aborted before its result was recorded.');
       if (results.has(item.experimentId)) return { status: 'completed' };
       const result: Result = { experimentId: item.experimentId, status, detail,
         behaviourKey: hash(`${item.contractId}\n${json(steps)}`), outcome: memoryOutcome(proposal, status, steps) };

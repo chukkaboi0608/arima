@@ -67,3 +67,19 @@ test('rejects invalid budgets', async () => {
     await assert.rejects(createProfileContractRunner({ profile: PYTHON_SEMVER_PROFILE, imageId, budget, docker }));
   }
 });
+
+test('records each dispatch before Docker runs, and keeps the charge when dispatch recording fails', async () => {
+  const order: string[] = [];
+  const { docker } = fakeDocker({ onStart: () => order.push('start') });
+  const budget = { maxContainers: 3, used: 0 };
+  const runner = await createProfileContractRunner({ profile: PYTHON_SEMVER_PROFILE, imageId, budget, docker,
+    onDispatch: () => order.push('dispatch'), onExecution: () => { order.push('executed'); } });
+  await runner(plan, 0);
+  assert.deepEqual(order, ['dispatch', 'start', 'executed']);
+  const failing = await createProfileContractRunner({ profile: PYTHON_SEMVER_PROFILE, imageId, budget, docker,
+    onDispatch: () => { throw new Error('ledger unavailable'); } });
+  const before = order.length;
+  await assert.rejects(failing(plan, 1), /ledger unavailable/u);
+  assert.equal(order.length, before, 'no container starts without a durable dispatch record');
+  assert.equal(budget.used, 2);
+});

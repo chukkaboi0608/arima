@@ -193,3 +193,41 @@ test('outstanding experiments are never offered twice: recovery re-offers only w
   assert.ok([...first, ...second].every(item => recovered.includes(item)));
   assert.equal(reopened.refill(4).filter(task => [...first, ...second].includes(task.id)).length, 0);
 }));
+
+test('a refused second run (spent budget) or an abort records no result; the experiment is re-offered on resume', async () => {
+  const { ContractBudgetExhausted } = await import('../src/investigation/contract-runner.js');
+  await setup(async (store, id) => {
+    const base = makeRunner();
+    let calls = 0;
+    const refusing: ContractRunner = async (plan, runIndex) => {
+      calls++;
+      if (calls === 2) throw new ContractBudgetExhausted();
+      return base.run(plan, runIndex);
+    };
+    const first = source(store, id, [proposal()], refusing);
+    const [task] = first.refill(1);
+    assert.ok(task?.execute);
+    await assert.rejects(task.execute({ mode: 'normal', origin: 'simulated', omegaRunId: 'r', activeInvariants: [] }),
+      ContractBudgetExhausted);
+    assert.equal(store.listEventsOfKinds(id, ['contract.experiment-result']).length, 0);
+
+    const controller = new AbortController();
+    const aborting: ContractRunner = async () => { controller.abort(); throw new Error('interrupted'); };
+    const second = source(store, id, [proposal()], aborting);
+    const [again] = second.refill(1);
+    assert.ok(again?.execute);
+    await assert.rejects(again.execute({ mode: 'normal', origin: 'simulated', omegaRunId: 'r', activeInvariants: [],
+      signal: controller.signal }));
+    assert.equal(store.listEventsOfKinds(id, ['contract.experiment-result']).length, 0);
+    assert.equal(again.id, task.id, 'the same unresolved experiment is offered again');
+
+    // An ordinary runner failure is still an infrastructure OUTCOME, recorded once.
+    const third = source(store, id, [proposal()], makeRunner(true).run);
+    const [last] = third.refill(1);
+    assert.equal(last?.id, task.id);
+    await last!.execute!({ mode: 'normal', origin: 'simulated', omegaRunId: 'r', activeInvariants: [] });
+    const recorded = store.listEventsOfKinds(id, ['contract.experiment-result']);
+    assert.equal(recorded.length, 1);
+    assert.equal((JSON.parse(recorded[0]!.payload ?? '{}') as { status?: string }).status, 'infra');
+  });
+});

@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/;
 
 if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
-  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima run-mission --config ABS --approval ABS --ledger ABS --mission-id ID --baseline-workspace ABS --report-dir ABS [--role-root ABS --omega ABS --tirion ABS --model-auth-root ABS --scratch ABS] [--red-rounds N] [--hypotheses ABS --black-red-root ABS] [--readiness ABS]\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS [--report-mode live|fixture]] [--provider-diagnostic ABS] | arima report edition [verify] ...');
+  console.log('Usage: arima [--help | --version]\n       arima preflight --config ABS --approval ABS\n       arima run-m2 --config ABS --approval ABS [--ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID [--model-auth-root ABS [--baseline-workspace ABS --scratch ABS]]]\n       arima run-m1 --config ABS --approval ABS --workspace ABS --ledger ABS --role-root ABS --omega ABS --tirion ABS --mission-id ID --attempt-id ID --operation OP --mode ask|build\n       arima run-mission --config ABS --approval ABS --ledger ABS --mission-id ID --baseline-workspace ABS --report-dir ABS [--role-root ABS --omega ABS --tirion ABS --model-auth-root ABS --scratch ABS] [--red-rounds N] [--hypotheses ABS --black-red-root ABS] [--readiness ABS]\n       arima report [verify] --ledger ABS --mission-id ID [--out ABS | --dir ABS [--report-mode live|fixture]] [--provider-diagnostic ABS] | arima report edition [verify] ...\n       arima investigate --profile ID --workspace ABS --ledger ABS --mission-id ID --reviewed-contracts ABS --operator-root ABS --seed N --max-experiments N --max-containers N --report-dir ABS [--image SHA256]');
 } else if (args.length === 1 && args[0] === '--version') {
   try {
     const manifest = new URL('../../../package.json', import.meta.url);
@@ -63,6 +63,25 @@ if (args.length === 0 || (args.length === 1 && args[0] === '--help')) {
     process.exitCode = result.state === 'COMPLETED' ? 0 : 1;
   } catch {
     console.error('Production mission execution failed.');
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
+} else if (args[0] === 'investigate') {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    const { runInvestigationCli } = await import('./run-investigation.js');
+    console.log(JSON.stringify(await runInvestigationCli(args.slice(1), { signal: controller.signal })));
+  } catch (error) {
+    // Only ARIMA's own fixed refusal messages are shown; anything else may carry untrusted or sensitive text.
+    const message = error instanceof Error ? error.message : '';
+    const known = ['Invalid investigate arguments.', 'Invalid reviewed contracts.', 'Untrusted reviewed-contracts storage.',
+      "Investigation configuration differs from the mission's recorded configuration."];
+    console.error(known.includes(message) ? `Investigation refused: ${message}` : 'Investigation execution failed.');
     process.exitCode = 1;
   } finally {
     process.off('SIGINT', stop);
