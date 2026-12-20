@@ -28,6 +28,18 @@ ARIMA is an autonomous investigator designed to discover behavioral defects, cha
 | --- | --- | --- | --- |
 | Generate behavioral experiments | Corroborate findings against approved invariants | Propose bounded candidate fixes | Independently verify and report |
 
+## Why ARIMA?
+
+ARIMA takes its name from **Kishou Arima (有馬 貴将)**, the legendary investigator known as the *White Reaper* in Sui Ishida's manga, **Tokyo Ghoul**.
+
+His precision, analytical discipline and relentless pursuit inspired the project's identity.
+
+While you sleep, ARIMA investigates the hidden behaviors of your software — challenging assumptions, uncovering defects and demanding evidence before accepting a repair.
+
+**You sleep. I investigate.**
+
+*An independent, fan-inspired open-source project. Not affiliated with Tokyo Ghoul, Sui Ishida or its rights holders.*
+
 ## Quick start
 
 ### 1. Install prerequisites
