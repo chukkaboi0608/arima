@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildDiscoveryPrompt, processDiscoveryReply, verifyCitation, type DiscoveryRequest } from '../src/investigation/contract-discovery.js';
+import {
+  buildDiscoveryPrompt, processDiscoveryReply, verifyCitation, PROPOSAL_SCHEMA_RULES, type DiscoveryRequest,
+} from '../src/investigation/contract-discovery.js';
+import { parseContractProposal } from '../src/investigation/contracts.js';
 
 const files = [
   { path: 'README.md', text: 'Overview.\nParsing then formatting a version returns the original string.\nDone.' },
@@ -64,4 +67,33 @@ test('malformed replies are safely rejected', () => {
 test('citation verification accepts normalized whitespace and nearby line wraps', () => {
   assert.equal(verifyCitation(files, { path: 'README.md', line: 2,
     quote: 'Parsing   then formatting a version returns\nthe original string.' }), true);
+});
+
+test('the prompt states the executable schema, and its own example obeys it', () => {
+  const prompt = buildDiscoveryPrompt(request);
+  assert.ok(prompt.includes(PROPOSAL_SCHEMA_RULES));
+  for (const rule of ['"target": {"ref": i}', 'builtins.str', '"kind":"raises"', '{"repr":"...","str":"..."}', '8 to 300 characters']) {
+    assert.ok(prompt.includes(rule), rule);
+  }
+  const shown = /Example of the exact shape[^\n]*\n\n(\[.*\])\n/u.exec(prompt)?.[1];
+  assert.ok(shown);
+  const [example] = JSON.parse(shown) as unknown[];
+  assert.doesNotThrow(() => parseContractProposal(JSON.stringify(example)), 'the shown example must itself be a valid proposal');
+});
+
+test('the shapes the first live session produced are still rejected: the schema text informs, it does not relax', () => {
+  const base = proposal();
+  const variants: [string, unknown][] = [
+    ['unqualified call', { ...base, id: 'unqualified', steps: [{ call: 'parse', args: [{ input: 'version' }] }] }],
+    ['receiver key', { ...base, id: 'receiver-key', steps: [base.steps[0], { call: 'render', receiver: { ref: 0 }, args: [] }] }],
+    ['step reference', { ...base, id: 'step-reference', steps: [base.steps[0], { call: 'core.render', args: [{ step: 0 }] }] }],
+    ['invented assertion', { ...base, id: 'invented-assertion', assertions: [{ kind: 'instance-of', step: 0, expected: 'x' }] }],
+    ['raises with message', { ...base, id: 'raises-message', assertions: [{ kind: 'raises', step: 0, exception: 'ValueError', message: 'm' }] }],
+    ['plain object expected', { ...base, id: 'object-expected', assertions: [{ kind: 'value-equals', step: 0, expected: { major: 1 } }] }],
+  ];
+  for (const [name, item] of variants) {
+    assert.deepEqual(processDiscoveryReply(request, JSON.stringify([item])), { accepted: [], rejected: [{ index: 0, reason: 'invalid-proposal' }] }, name);
+  }
+  const shortQuote = { ...base, id: 'short-quote', citations: [...base.citations, { path: 'README.md', line: 1, quote: 'Over' }] };
+  assert.deepEqual(processDiscoveryReply(request, JSON.stringify([shortQuote])).rejected, [{ index: 0, reason: 'unverified-citation' }]);
 });
