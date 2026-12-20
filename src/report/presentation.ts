@@ -50,6 +50,19 @@ export const OUTCOME_COPY: Readonly<Record<MissionOutcome, { readonly headline: 
   recovered: { headline: 'Interrupted. Recovered. Investigation resumed.', subtitle: 'Recovery events are recorded in the timeline.' },
 };
 
+export const SIMULATED_NEXT_ACTION = 'Simulated evidence only: there is no live repair to verify, and a fresh Sonar gate cannot ' +
+  'make a simulated repair verified. Treat this run as a rehearsal; any verification claim requires a new, operator-authorized ' +
+  'live mission.';
+export const RECONCILE_NEXT_ACTION = 'Reconcile unresolved owned external operations against the ledger before any retry or new dispatch.';
+
+/** Precedence: unresolved external operations (safety) first, then simulated evidence (which no gate can promote), then the
+ * ledger's own review queue and recovery instructions. */
+export function canonicalNextAction(snapshot: MorningVerdictSnapshot): string {
+  if (snapshot.recovery.unresolvedOperations > 0) return RECONCILE_NEXT_ACTION;
+  if (snapshot.verdict?.simulated === true) return SIMULATED_NEXT_ACTION;
+  return snapshot.humanReviewQueue[0]?.nextAction ?? snapshot.recovery.instructions;
+}
+
 export function deriveOutcome(snapshot: MorningVerdictSnapshot): MissionOutcome {
   if (snapshot.terminalStatus === 'failed') return 'failed';
   if (['partial', 'stopped', 'blocked', 'unknown'].includes(snapshot.terminalStatus)) return 'partial';
@@ -106,7 +119,7 @@ export function buildPresentation(snapshot: MorningVerdictSnapshot, options: Pre
       reachesSevenHourTarget: unattended.reachesSevenHourTarget,
       disqualificationReason: unattended.disqualificationReason === null ? null : redactReportText(unattended.disqualificationReason, 512),
     }),
-    metrics, nextAction: redactReportText(snapshot.humanReviewQueue[0]?.nextAction ?? snapshot.recovery.instructions, 512),
+    metrics, nextAction: redactReportText(canonicalNextAction(snapshot), 512),
     reportUrl: safeHref(options.reportUrl) ?? null, draftPrUrl: safeHref(options.draftPrUrl) ?? null,
     limitations,
   });
