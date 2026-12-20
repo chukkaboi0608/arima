@@ -101,7 +101,11 @@ export function preflightDiscoveryTirion(inst: DiscoveryTirionInstallation, expe
   const role = data(['--config-set', inst.configSet, 'config', 'show', 'roles.ask', '--json']);
   if (!record(role) || role.value !== `${inst.receiptProvider}/${inst.model}`) throw new Error('Discovery preflight: ask role.');
   const settings = readSettings();
-  if (/^\s*\[mcp|sonar/imu.test(settings)) throw new Error('Discovery preflight: MCP settings.');
+  // Any MCP table header, or any mention of Sonar, refuses (the development lane's rule, stated without regex precedence).
+  const lower = settings.toLowerCase();
+  if (lower.split('\n').some(line => line.trimStart().startsWith('[mcp')) || lower.includes('sonar')) {
+    throw new Error('Discovery preflight: MCP settings.');
+  }
   // The profile's own section: from its header up to the next header line (the dev lane's split).
   const section = settings.split(/^\[/mu).find(part => part.startsWith(`provider_profiles.${inst.providerProfile}]`)) ?? '';
   for (const key of ['request_max_retries', 'stream_reconnect_max_retries_without_progress',

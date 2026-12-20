@@ -103,3 +103,16 @@ test('the invoker spawns tool-free in an empty private directory, feeds the prom
     assert.deepEqual(readdirSync(scratch), [], 'the per-call directory is removed');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MCP or Sonar configuration anywhere in the settings refuses the preflight', () => {
+  const zero = ['request_max_retries', 'stream_reconnect_max_retries_without_progress', 'stream_connect_failure_retry_window_ms',
+    'capacity_retry_window_ms'].map(key => `${key} = 0`).join('\n');
+  const fake = (args: readonly string[]): string => JSON.stringify({ data: args[0] === 'mcp' ? [] : args[0] === 'auth'
+    ? { statuses: [{ provider: 'chatgpt', status: 'ok', effective_source: 'oauth' }] }
+    : args.includes('roles.ask') ? { value: 'openai_codex/gpt-6-luna' } : { ok: true } });
+  const good = `[provider_profiles.chatgpt]\n${zero}\n`;
+  assert.equal(preflightDiscoveryTirion(inst, 'oauth', fake, () => good).retries, 0);
+  for (const bad of [`${good}\n  [mcp_servers.remote]\n`, `${good}\n[MCP.x]\n`, `${good}\n# SonarQube token lives elsewhere\n`]) {
+    assert.throws(() => preflightDiscoveryTirion(inst, 'oauth', fake, () => bad), /MCP settings/u);
+  }
+});
