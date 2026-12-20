@@ -14,6 +14,20 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SUITES = {
+  'wait-until': [
+    { id: "child-exit-ignored", file: "tests/wait-until.ts",
+      from: "if (reason !== null) throw new Error(`${o.what}: ${reason}`);",
+      to: "", tests: ["wait-until"] },
+    { id: "deadline-overshoots", file: "tests/wait-until.ts",
+      from: "if (now() >= deadline) throw",
+      to: "if (now() > deadline) throw", tests: ["wait-until"] },
+    { id: "failure-beats-readiness", file: "tests/wait-until.ts",
+      from: "    if (ready()) return;\n",
+      to: "    if (ready() && (o.failed?.() ?? null) === null) return;\n", tests: ["wait-until"] },
+    { id: "fixed-attempt-count", file: "tests/wait-until.ts",
+      from: "  for (;;) {",
+      to: "  for (let i = 0; i < 200; i++) {", tests: ["wait-until"] },
+  ],
   'contract-validator': [
     { id: 'consistency-ignores-step', file: 'src/investigation/contracts.ts',
       from: 'const group = root(assertion.step);', to: 'const group = 0;',

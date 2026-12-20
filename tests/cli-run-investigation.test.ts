@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { waitUntil } from './wait-until.js';
 import { removeOwnedContainer, runInvestigationCli, type InvestigationDeps } from '../src/cli/run-investigation.js';
 import { ContractBudgetExhausted } from '../src/investigation/contract-runner.js';
 import { contractDigest, parseContractProposal, type ContractRunner } from '../src/investigation/contracts.js';
@@ -186,7 +187,7 @@ test('an operator abort stops the mission (terminal in the Omega model) without 
 // A real crash: a child process runs the investigation and is killed (SIGKILL) while its third container is running.
 const CHILD = String.raw`
 const { runInvestigationCli } = await import(process.env.ARIMA_RUN_INVESTIGATION);
-const { writeFileSync } = await import('node:fs');
+const { renameSync, writeFileSync } = await import('node:fs');
 const { randomBytes } = await import('node:crypto');
 const args = JSON.parse(process.env.ARIMA_ARGS);
 let dispatches = 0;
@@ -199,7 +200,14 @@ const deps = {
     budget.used++; dispatches++;
     const owner = randomBytes(16).toString('hex');
     onDispatch({ runIndex, owner });
-    if (dispatches === 3) { writeFileSync(process.env.ARIMA_MARKER, owner); await new Promise(() => {}); }
+    if (dispatches === 3) {
+      // Atomic: the parent never sees a partially written marker. Then block in the running container until killed.
+      writeFileSync(process.env.ARIMA_MARKER + '.tmp', owner); renameSync(process.env.ARIMA_MARKER + '.tmp', process.env.ARIMA_MARKER);
+      // A referenced timer keeps the event loop alive: without it Node ends the process itself (exit 13, unsettled
+      // top-level await) instead of the process being killed inside the running container.
+      setInterval(() => {}, 60_000);
+      await new Promise(() => {});
+    }
     onExecution({ runIndex, owner, status: 'pass', runnerVersion: 'fake' });
     return { status: 'pass', steps: [{ kind: 'value', type: 'builtins.str', value: plan.steps[0].args[0] }] };
   },
@@ -211,14 +219,19 @@ test('a process killed while a container runs resumes through the Omega journal:
   const f = fixture(16, 'investigate-kill');
   const marker = join(f.root, 'marker');
   try {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD], { stdio: 'ignore', env: { ...process.env,
+    const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env,
       ARIMA_RUN_INVESTIGATION: new URL('../src/cli/run-investigation.js', import.meta.url).href,
       ARIMA_ARGS: JSON.stringify(f.args), ARIMA_MARKER: marker } });
-    const exited = new Promise<number | null>(done => child.on('exit', code => done(code)));
-    for (let i = 0; i < 200 && !existsSync(marker); i++) await new Promise(done => setTimeout(done, 50));
-    assert.equal(existsSync(marker), true, 'the child reached its third container');
+    let stderr = '', exit: string | null = null;
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    const exited = new Promise<void>(done => child.on('exit', (code, signal) => { exit = `${code ?? signal}`; done(); }));
+    // Condition-based: wait until the child is blocked inside its third container, however slowly it starts under load.
+    // A child that exits first fails the test at once; the bound only guards against a hang.
+    await waitUntil(() => existsSync(marker), { timeoutMs: 120_000, what: 'the child reaching its third container',
+      failed: () => exit === null ? null : `child exited (${exit}) first: ${stderr.slice(-2000)}` });
     child.kill('SIGKILL');
     await exited;
+    assert.equal(exit, 'SIGKILL', 'the child was killed inside the running container, not finished');
     let kinds = ledgerKinds(f.ledger, 'investigate-kill');
     assert.equal(count(kinds, 'investigation-mission.container-dispatched'), 3, 'the killed container was reserved before it ran');
     const killedOwner = readFileSync(marker, 'utf8');
