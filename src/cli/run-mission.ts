@@ -111,7 +111,8 @@ function parseArgs(args: readonly string[]) {
           : flag === '--red-rounds' ? /^[1-9]\d?$/u.test(value) && Number(value) <= MAX_RED_ROUNDS
             : flag === '--explore-seed' ? /^(0|[1-9]\d{0,9})$/u.test(value) && Number(value) <= 0xffffffff
             : flag === '--explore-properties' ? value.length > 0 && value.split(',').every(id => /^[A-Za-z0-9-]+$/u.test(id))
-              : absoluteLocalPath(value))) invalidArgs();
+              : flag === '--g2-auth-source' ? /^[A-Za-z][A-Za-z0-9 ()._-]{0,63}$/u.test(value)
+                : absoluteLocalPath(value))) invalidArgs();
     values.set(flag, value);
   }
   if (requiredFlags.some(flag => !values.has(flag))) invalidArgs();

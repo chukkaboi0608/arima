@@ -153,11 +153,19 @@ test('run-mission rejects missing, partial, duplicate, relative and mismatched a
     [...f.args, '--red-rounds', '2'], // rounds need the model roles
     ...['0', '21', '02', '1.5', '/tmp/x'].map(n => [...f.args, '--role-root', f.dirs.roles, '--omega', '/o', '--tirion', '/t',
       '--model-auth-root', '/m', '--scratch', f.dirs.scratch, '--red-rounds', n]),
+    ...['', '/abs/path', 'a;b', '../x'].map(source => [...f.args, '--g2-profile', '/p', '--g2-approval', '/a', '--g2-operator-root', '/o',
+      '--g2-repo', '/r', '--g2-tirion-installation', '/i', '--g2-auth-source', source, '--g2-limits', '/l']),
   ]) await assert.rejects(runMissionCli(args), /Invalid run-mission arguments/);
   await assert.rejects(runMissionCli(f.args.map(value => value === f.dirs.report ? join(f.dirs.target, 'r') : value)),
     /overlap protected mission paths/);
   assert.equal(calls, 0);
   assert.equal(existsSync(f.ledger), false);
+  // A Tirion auth-source label is not a path: the full G2 flag set with `oauth` passes argument parsing (it then fails
+  // later, for another reason, because these G2 inputs do not exist).
+  const f2 = fixture(t, 'run-mission-g2-auth');
+  await assert.rejects(runMissionCli([...f2.args, '--g2-profile', '/p', '--g2-approval', '/a', '--g2-operator-root', '/o',
+    '--g2-repo', '/r', '--g2-tirion-installation', '/i', '--g2-auth-source', 'oauth', '--g2-limits', '/l']),
+  (e: Error) => !/Invalid run-mission arguments/u.test(e.message));
 });
 
 test('fresh mission: baseline, guided discovery, repair/Judge dispatch in REPAIRING, report, then no replay', async t => {
