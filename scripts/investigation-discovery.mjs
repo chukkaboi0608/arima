@@ -4,10 +4,16 @@
 // review package. It never approves a contract, never calls a violation a defect, never retries, never publishes.
 //
 //   node scripts/investigation-discovery.mjs <profile-id> <new private out dir> --image <sha256:...> --containers-used <n>
+//        --run-tag <tag> --authorization <id> --max-session-requests <n> --docker-ms-used <n>
 //
-// Budgets (operator authorization B, 2026-12-20): at most 16 provider requests for the session, counted inside the
-// development lane's daily cap (750), reserved durably in its ledger before dispatch. Every batch here has a ceiling of 1
-// request and there are 2 batches. Local validation spends the remaining share of 64 contract-check containers.
+// Budgets come from the operator's authorization:
+// - Provider requests: the session ceiling is --max-session-requests, counted inside the development lane's daily cap (750)
+//   and reserved durably in its ledger before dispatch. Each batch has a ceiling of 1 request.
+// - Containers: local validation spends only the remainder of the ORIGINAL 64 contract-check containers (--containers-used).
+// - Docker time: the 30-minute CUMULATIVE budget minus what was already used (--docker-ms-used), and at most 30 minutes of
+//   wall clock for the validation phase. Validation is aborted when the smaller limit is reached.
+// --run-tag gives every batch, and so every discovery operation, a distinct identity: a settled operation from an earlier
+// session is never replayed, and the batch contents (the evidence files) are unchanged.
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync, appendFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -19,9 +25,16 @@ const [profileId, outArg] = argv;
 const flag = name => { const i = argv.indexOf(name); return i > 1 ? argv[i + 1] : undefined; };
 const imageId = flag('--image');
 const containersUsed = Number(flag('--containers-used'));
+const runTag = flag('--run-tag') ?? '';
+const authorization = flag('--authorization') ?? '';
+const maxSessionRequests = Number(flag('--max-session-requests'));
+const dockerMsUsed = Number(flag('--docker-ms-used'));
 if (!profileId || !outArg?.startsWith('/') || !/^sha256:[0-9a-f]{64}$/.test(imageId ?? '') ||
-    !Number.isInteger(containersUsed) || containersUsed < 0 || containersUsed > 64) {
-  console.error('usage: investigation-discovery.mjs <profile-id> <absolute new out dir> --image <sha256:id> --containers-used <n>');
+    !Number.isInteger(containersUsed) || containersUsed < 0 || containersUsed > 64 || !/^r[0-9]{1,3}$/.test(runTag) ||
+    !/^[a-z0-9][a-z0-9-]{2,63}$/.test(authorization) || !Number.isInteger(maxSessionRequests) || maxSessionRequests < 1 ||
+    maxSessionRequests > 16 || !Number.isInteger(dockerMsUsed) || dockerMsUsed < 0 || dockerMsUsed >= 30 * 60_000) {
+  console.error('usage: investigation-discovery.mjs <profile-id> <absolute new out dir> --image <sha256:id> --containers-used <n> ' +
+    '--run-tag r<n> --authorization <id> --max-session-requests <n> --docker-ms-used <n>');
   process.exit(2);
 }
 const out = resolve(outArg);
@@ -35,6 +48,7 @@ const { runDiscoveryBatch } = await d('investigation/discovery-stage.js');
 const { productionDiscoveryInvoker, preflightDiscoveryTirion } = await d('local/production-discovery-tirion.js');
 const { createProfileContractRunner } = await d('investigation/contract-runner.js');
 const { validateContract, contractDigest, instantiate } = await d('investigation/contracts.js');
+const { contractAllowsVariants } = await d('investigation/contract-exploration.js');
 const { LedgerStore } = await d('ledger/store.js');
 const { devAccounting } = await import(join(root, 'scripts/tirion-dev.mjs'));
 
@@ -51,12 +65,12 @@ const snapshot = captureProfileSnapshot(root, profile);
 const paths = snapshot.files.map(file => file.path);
 const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const BATCHES = [
-  { id: 'usage-docs', paths: ['README.rst', ...paths.filter(p => /^docs\/usage\/[^/]+\.rst$/.test(p)).sort(byName)] },
-  { id: 'reference-docs', paths: ['docs/api.rst', ...paths.filter(p => /^docs\/advanced\/[^/]+\.rst$/.test(p)).sort(byName)] },
+  { id: `usage-docs-${runTag}`, paths: ['README.rst', ...paths.filter(p => /^docs\/usage\/[^/]+\.rst$/.test(p)).sort(byName)] },
+  { id: `reference-docs-${runTag}`, paths: ['docs/api.rst', ...paths.filter(p => /^docs\/advanced\/[^/]+\.rst$/.test(p)).sort(byName)] },
 ];
 const MODULES = ['semver'];
 const MAX_PROPOSALS = 8, REQUESTS_PER_BATCH = 1, SESSION_REQUESTS = BATCHES.length * REQUESTS_PER_BATCH;
-if (SESSION_REQUESTS > 16) throw new Error('session request ceiling exceeds the authorization');
+if (SESSION_REQUESTS > maxSessionRequests) throw new Error('session request ceiling exceeds the authorization');
 note('evidence', { treeDigest: snapshot.treeDigest, batches: BATCHES.map(b => ({ id: b.id, files: b.paths.length })) });
 
 // ---- Integration check that makes no model request.
@@ -77,23 +91,24 @@ if (accounting.charged + SESSION_REQUESTS > 750) throw new Error(`daily cap: cha
 const appendDurable = record => { const fd = openSync(LEDGER, 'a', 0o600); try { writeSync(fd, `${JSON.stringify(record)}\n`); fsyncSync(fd); } finally { closeSync(fd); } };
 let lock;
 try { lock = openSync(LOCK, 'wx', 0o600); } catch { throw new Error('the development lane lock is held; refusing'); }
-const runId = `${now().replace(/[:.]/g, '')}-runtime-g1-discovery`;
+const runId = `${now().replace(/[:.]/g, '')}-runtime-g1-discovery-${runTag}`;
 writeSync(lock, runId); fsyncSync(lock);
 appendDurable({ event: 'reserved', id: runId, day, provider: 'chatgpt', model: inst.model, reserved: SESSION_REQUESTS, complex: false,
-  label: 'runtime-g1-discovery', kind: 'runtime-contract-discovery', authorization: 'operator-2026-12-20-B', utc: now() });
+  label: `runtime-g1-discovery-${runTag}`, kind: 'runtime-contract-discovery', authorization, utc: now() });
 note('cap-reserved', { runId, chargedBefore: accounting.charged, reserved: SESSION_REQUESTS, cap: 750 });
 
 // ---- Mission ledger (private) and the live session through the production stage.
 const ledgerDir = join(out, 'ledger');
 mkdirSync(ledgerDir, { mode: 0o700 });
 const store = new LedgerStore(join(ledgerDir, 'mission.sqlite'));
-const missionId = 'g1-semver-discovery';
+const missionId = `g1-semver-discovery-${runTag}`;
 const config = { profile: profile.id, commitSha: profile.commitSha, treeSha256: profile.treeSha256, batches: BATCHES, modules: MODULES,
-  maxProposals: MAX_PROPOSALS, requestsPerBatch: REQUESTS_PER_BATCH, provider: inst.providerProfile, model: inst.model };
+  maxProposals: MAX_PROPOSALS, requestsPerBatch: REQUESTS_PER_BATCH, provider: inst.providerProfile, model: inst.model,
+  runTag, authorization, maxSessionRequests, containersUsedBefore: containersUsed, dockerMsUsedBefore: dockerMsUsed };
 writePrivate('discovery-config.json', `${JSON.stringify(config, null, 2)}\n`);
 store.createMission({ id: missionId, configSha256: sha256(JSON.stringify(config)), baselineSha: profile.commitSha,
   deadlineUtc: new Date(Date.now() + 2 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z') });
-const limits = { requestsPerMinute: SESSION_REQUESTS, tokensPerMinute: 2_000_000, requestsPerDay: 16 };
+const limits = { requestsPerMinute: SESSION_REQUESTS, tokensPerMinute: 2_000_000, requestsPerDay: maxSessionRequests };
 const signal = new AbortController().signal;
 const outcomes = [];
 let stopped = null;
@@ -127,8 +142,19 @@ note('cap-settled', { reportedRequests: reported, attempts: attempts.map(a => ({
 const accepted = outcomes.flatMap(o => (o.state === 'completed' ? o.accepted.map(p => ({ batch: o.batchId, proposal: p })) : []));
 const budget = { maxContainers: 64, used: containersUsed };
 const dockerStart = now();
-const runner = accepted.length ? await createProfileContractRunner({ profile, imageId, budget,
-  onExecution: event => appendFileSync(join(out, 'containers.jsonl'), `${JSON.stringify({ utc: now(), ...event })}\n`, { mode: 0o600 }) }) : null;
+// Phase limit: the smaller of the remaining cumulative Docker budget and 30 minutes of wall clock for this phase.
+const phaseLimitMs = Math.min(30 * 60_000 - dockerMsUsed, 30 * 60_000);
+const phase = new AbortController();
+const phaseTimer = setTimeout(() => phase.abort(), phaseLimitMs);
+let dispatchedAt = 0;
+let containerMs = 0;
+const runner = accepted.length ? await createProfileContractRunner({ profile, imageId, budget, signal: phase.signal,
+  onDispatch: () => { dispatchedAt = Date.now(); },
+  onExecution: event => {
+    const ms = Date.now() - dispatchedAt;
+    containerMs += ms;
+    appendFileSync(join(out, 'containers.jsonl'), `${JSON.stringify({ utc: now(), ms, ...event })}\n`, { mode: 0o600 });
+  } }) : null;
 const sourceRoot = join(root, profile.sourceRelative);
 const normalize = text => text.replace(/\s+/gu, ' ').trim();
 const reviewed = [];
@@ -142,9 +168,10 @@ for (const { batch, proposal } of accepted) {
       citedLine: lines[c.line - 1] ?? null };
   });
   const need = proposal.examples.length * 2;
-  if (!runner || budget.maxContainers - budget.used < need) {
+  if (!runner || phase.signal.aborted || budget.maxContainers - budget.used < need) {
     reviewed.push({ batch, proposal, digest: contractDigest(proposal), citations, validation: null,
-      note: `not validated: needs ${need} containers, ${budget.maxContainers - budget.used} remain` });
+      note: phase.signal.aborted ? 'not validated: the Docker time limit was reached'
+        : `not validated: needs ${need} containers, ${budget.maxContainers - budget.used} remain` });
     continue;
   }
   const observed = [];
@@ -155,17 +182,22 @@ for (const { batch, proposal } of accepted) {
     const first = plan ? observed.find(o => o.runIndex === 0 && JSON.stringify(o.plan) === JSON.stringify(plan)) : undefined;
     return { index, inputs: example.inputs, cited: example.cited, outcome: validation.outcomes[index] ?? null, steps: first?.result.steps ?? [] };
   });
-  reviewed.push({ batch, proposal, digest: contractDigest(proposal), citations, validation, examples });
+  reviewed.push({ batch, proposal, digest: contractDigest(proposal), relational: contractAllowsVariants(proposal), citations, validation, examples });
 }
+clearTimeout(phaseTimer);
 const dockerEnd = now();
-note('validation', { contracts: reviewed.length, containersUsedTotal: budget.used, dockerStart, dockerEnd });
+note('validation', { contracts: reviewed.length, containersUsedTotal: budget.used, dockerStart, dockerEnd, phaseLimitMs,
+  containerMs, dockerMsUsedTotal: dockerMsUsed + containerMs, aborted: phase.signal.aborted });
 store.close();
 
 // ---- Review package (private). Leads only; nothing here is approved or confirmed.
 const rejected = outcomes.flatMap(o => (o.rejected ?? []).map(r => ({ batch: o.batchId, ...r })));
 const summary = { profile: profile.id, repository: profile.repository, commitSha: profile.commitSha, gitTree: profile.gitTree,
   treeSha256: profile.treeSha256, imageId, session: { batches: outcomes.map(o => ({ batch: o.batchId, state: o.state, reason: o.reason ?? null })),
-    stopped, requestsReported: reported, requestsReserved: SESSION_REQUESTS }, containers: { usedBefore: containersUsed, usedAfter: budget.used, cap: 64 },
+    stopped, requestsReported: reported, requestsReserved: SESSION_REQUESTS, authorization, runTag },
+  containers: { usedBefore: containersUsed, usedAfter: budget.used, cap: 64 },
+  dockerTime: { usedBeforeMs: dockerMsUsed, thisRunMs: containerMs, cumulativeMs: dockerMsUsed + containerMs, cumulativeCapMs: 30 * 60_000,
+    phaseLimitMs, aborted: phase.signal.aborted },
   accepted: reviewed.length, rejected, authoritative: false, approvals: 'none (operator review required)' };
 writePrivate('review-package.json', `${JSON.stringify({ summary, contracts: reviewed, log }, null, 2)}\n`);
 const md = [];
@@ -173,7 +205,8 @@ md.push(`# Contract-discovery review package: ${profile.repository} @ ${profile.
 md.push('Status: NOT AUTHORITATIVE. Proposed contracts only. Nothing here is an operator approval, and no outcome below is a confirmed defect.', '');
 md.push(`- Git tree ${profile.gitTree}; ARIMA tree ${profile.treeSha256}; baseline image ${imageId}`);
 md.push(`- Session: ${outcomes.map(o => `${o.batchId}=${o.state}${o.reason ? `(${o.reason})` : ''}`).join(', ')}${stopped ? `; stopped at ${stopped}` : ''}`);
-md.push(`- Provider requests: ${reported ?? 'uncertain'} reported of ${SESSION_REQUESTS} reserved (authorization ceiling 16)`);
+md.push(`- Provider requests: ${reported ?? 'uncertain'} reported of ${SESSION_REQUESTS} reserved (authorization ${authorization}, ceiling ${maxSessionRequests})`);
+md.push(`- Docker time: ${containerMs} ms this run; ${dockerMsUsed + containerMs} ms of the 30-minute cumulative budget${phase.signal.aborted ? ' (phase limit reached)' : ''}`);
 md.push(`- Contract-check containers: ${budget.used - containersUsed} this run; ${budget.used} of 64 in total`);
 md.push(`- Rejected proposals: ${rejected.length ? rejected.map(r => `${r.batch}#${r.index} ${r.reason}`).join('; ') : 'none'}`, '');
 for (const item of reviewed) {
@@ -181,7 +214,13 @@ for (const item of reviewed) {
   md.push(`## ${p.id}`, '', p.statement, '', `Digest: \`${item.digest}\` (batch ${item.batch})`, '');
   md.push('### Citations (independently re-read from the staged pinned tree)', '');
   for (const c of item.citations) md.push(`- ${c.path}:${c.line}, ${c.verified ? 'verified' : 'NOT VERIFIED'}`, `  - quote: ${JSON.stringify(c.quote)}`, `  - line: ${JSON.stringify(c.citedLine)}`);
-  md.push('', '### Executable semantics', '', '```json', JSON.stringify({ modules: p.modules, steps: p.steps, assertions: p.assertions }, null, 2), '```', '');
+  md.push('', '### Preconditions', '',
+    'Schema v1 has no explicit precondition field. The input domain is given only by the examples; during exploration, an ' +
+    'exception the contract does not anticipate is classified ambiguous (input outside the domain), never a violation.', '');
+  md.push('### Relational semantics', '', contractAllowsVariants(p)
+    ? 'Relational: every value expectation is derived from the inputs (or is same-value/raises), so exploration may mutate inputs.'
+    : 'Examples-only: at least one assertion expects a literal value, so the oracle is input-specific and exploration will not mutate inputs.', '');
+  md.push('### Exact executable contract', '', '```json', JSON.stringify(p, null, 2), '```', '');
   if (!item.validation) { md.push(`Validation: ${item.note}`, ''); continue; }
   md.push(`### Validation: ${item.validation.classification}${item.validation.reasons.length ? ` (${item.validation.reasons.join(', ')})` : ''}`, '');
   for (const e of item.examples) {

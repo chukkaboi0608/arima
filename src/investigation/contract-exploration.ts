@@ -98,7 +98,7 @@ function mutate(value: InvocationValue, random: () => number): InvocationValue {
 
 /** Literal expected values make an oracle input-specific: mutating the inputs would make it wrong, so such contracts are
  * examples-only. Relational contracts (input-derived expectations, same-value, raises) may be explored with variants. */
-const allowsVariants = (proposal: ContractProposal): boolean => proposal.assertions.every(assertion =>
+export const contractAllowsVariants = (proposal: ContractProposal): boolean => proposal.assertions.every(assertion =>
   assertion.kind !== 'value-equals' || (isRecord(assertion.expected) && 'input' in assertion.expected));
 
 function memoryOutcome(proposal: ContractProposal, status: ExampleOutcome['status'], steps: readonly StepRecord[]): MemoryOutcome {
@@ -242,7 +242,7 @@ export function contractExplorationSource(options: ContractExplorationOptions): 
   /** One new relational variant of `source`, or null after GENERATION_TRIES duplicates or invalid instantiations. */
   const variant = (source: Planned): Planned | null => {
     const proposal = contracts.get(source.contractId)!;
-    if (!allowsVariants(proposal)) return null;
+    if (!contractAllowsVariants(proposal)) return null;
     const keys = Object.keys(source.inputs).sort(byCodeUnit);
     if (keys.length === 0) return null;
     for (let attempt = 0; attempt < GENERATION_TRIES; attempt++) {
