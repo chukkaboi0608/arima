@@ -35,12 +35,45 @@ test('unknown defects and omitted dossier count render', () => {
   const empty = emptySections();
   assert.match(renderInvestigationSectionsHtml(empty), /Distinct defects: not determined \(review required\)/u);
   const html = renderInvestigationSectionsHtml({ ...empty, findings: { ...empty.findings,
-    dossiers: Array.from({ length: 30 }, (_, i) => dossier('x', `f${i}`)), dossiersOmitted: 5 } });
+    // Six properties with five instances each: five shown per property until the overall cap of 25.
+    dossiers: Array.from({ length: 30 }, (_, i) => ({ ...dossier('x', `f${i}`), propertyId: `P-${i % 6}` })), dossiersOmitted: 5 } });
   assert.equal((html.match(/<article class="dossier">/gu) ?? []).length, 25);
   assert.match(html, /… and 10 more/u);
+});
+test('scope note reflects overview and ledger adjudication counts', () => {
+  const sections = { ...emptySections(), findings: { ...emptySections().findings, adjudications: 2 } };
+  const note = 'The overview above counts only Omega mission-workflow events';
+  assert.ok(renderInvestigationSectionsHtml(sections, { overviewAdjudicated: 0 }).includes(note));
+  assert.ok(!renderInvestigationSectionsHtml(sections).includes(note));
+  assert.ok(!renderInvestigationSectionsHtml(sections, { overviewAdjudicated: 2 }).includes(note));
+  assert.ok(!renderInvestigationSectionsHtml(emptySections(), { overviewAdjudicated: 0 }).includes(note));
+});
+test('glance terms are ordered', () => {
+  const html = renderInvestigationSectionsHtml(emptySections());
+  const terms = ['Distinct defects', 'Violation instances', 'Distinct behaviour keys', 'Experiments adjudicated', 'Recorded runs', 'Contract experiments', 'Repair verdicts'];
+  const positions = terms.map(term => html.indexOf(`<dt>${term}</dt>`));
+  assert.ok(positions.every(position => position >= 0), 'every term is present');
+  assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
+});
+test('groups dossiers and limits articles per property and overall', () => {
+  const empty = emptySections();
+  const items = [...Array.from({ length: 7 }, (_, i) => ({ ...dossier('x', `a${i}`), propertyId: 'P-A' })),
+    ...Array.from({ length: 2 }, (_, i) => ({ ...dossier('x', `b${i}`), propertyId: 'P-B' }))];
+  const html = renderInvestigationSectionsHtml({ ...empty, findings: { ...empty.findings, dossiers: items } });
+  assert.ok(html.indexOf('P-A — 7 violation instances') < html.indexOf('P-B — 2 violation instances'));
+  assert.equal((html.match(/<article class="dossier">/gu) ?? []).length, 7);
+  assert.match(html, /… and 2 more/u);
+  assert.equal((html.match(/<article class="dossier"><h4>a/gu) ?? []).length, 5, 'at most five per property');
+  assert.doesNotMatch(html, /<p>(?:(?!<\/p>).)*<pre/su, 'no pre element inside a paragraph');
+});
+test('run ids are abbreviated with full id in title', () => {
+  const id = 'a'.repeat(64);
+  const empty = emptySections();
+  const html = renderInvestigationSectionsHtml({ ...empty, findings: { ...empty.findings, dossiers: [{ ...dossier('x'), runIds: [id] }] } });
+  assert.ok(html.includes(`<code title="${id}">${id.slice(0, 12)}</code>`));
 });
 test('section ids render in required order', () => {
   const html = renderInvestigationSectionsHtml(emptySections());
   const ids = [...html.matchAll(/<section aria-labelledby="([^"]+)"/gu)].map(match => match[1]);
-  assert.deepEqual(ids, ['dossiers', 'repairs', 'coverage', 'contract-discovery', 'recovery', 'provenance']);
+  assert.deepEqual(ids, ['at-a-glance', 'dossiers', 'repairs', 'coverage', 'contract-discovery', 'recovery', 'provenance']);
 });

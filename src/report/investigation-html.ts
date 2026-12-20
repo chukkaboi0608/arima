@@ -4,10 +4,42 @@ import { escapeHtml } from './morning-verdict.js';
 const esc = (value: string | number): string => escapeHtml(String(value));
 const yesNo = (value: boolean): string => value ? 'yes' : 'no';
 
+function glance(s: InvestigationSections, context: { readonly overviewAdjudicated: number | null }): string {
+  const f = s.findings;
+  const note = context.overviewAdjudicated === 0 && f.adjudications > 0
+    ? '<p class="scope-note">The overview above counts only Omega mission-workflow events, and this ledger records none: its zeros mean "not recorded", not "nothing found". The investigation evidence in this ledger is summarized below.</p>'
+    : '';
+  const contractPlanned = s.coverage.contract.reduce((total, row) => total + row.planned, 0);
+  const items: readonly [string, string | number, string][] = [
+    ['Distinct defects', f.distinctDefects.value ?? 'not determined', f.distinctDefects.basis],
+    ['Violation instances', f.violationInstances, 'property instances whose verified adjudication violated the property; many instances can share one defect'],
+    ['Distinct behaviour keys', f.distinctBehaviourKeys, 'distinct observed behaviours among the violation instances'],
+    ['Experiments adjudicated', f.adjudications, 'property experiments with a recorded adjudication'],
+    ['Recorded runs', f.recordedRuns, 'isolated container runs recorded for those experiments (two per experiment)'],
+    ['Contract experiments', contractPlanned, 'contract-based experiments planned (leads only, never findings)'],
+    ['Repair verdicts', s.repairs.verdicts.length, 'Judge decisions; see Behavioural repair verdicts'],
+  ];
+  const rows = items.map(([term, value, definition]) => `<dt>${esc(term)}</dt><dd>${esc(value)}<span class="def">${esc(definition)}</span></dd>`).join('');
+  return `<section aria-labelledby="at-a-glance"><h2 id="at-a-glance">At a glance</h2>${note}<dl class="glance">${rows}</dl></section>`;
+}
 function dossiers(s: InvestigationSections): string {
   const f = s.findings;
-  const rows = f.dossiers.slice(0, 25).map(d => `<article class="dossier"><h3>${esc(d.findingId)}</h3><p>${esc(d.classification)} · ${esc(d.source)} · ${esc(d.propertyId ?? '—')}</p><p>Expected: ${esc(d.expected)} · Observed: ${esc(d.observed)}</p><p>Frequency: ${esc(d.frequency ?? 'unknown')} · Runs: ${esc(d.runIds.join(', '))} · Exploratory: ${esc(d.exploratory ?? '—')}</p></article>`).join('');
-  const more = f.dossiers.length > 25 ? `<p>… and ${esc(f.dossiers.length - 25 + f.dossiersOmitted)} more violation instances in investigation-sections.json</p>` : '';
+  const groups = new Map<string, typeof f.dossiers[number][]>();
+  for (const dossier of f.dossiers) {
+    const property = dossier.propertyId ?? '(no property)';
+    groups.set(property, [...(groups.get(property) ?? []), dossier]);
+  }
+  const ordered = [...groups].sort(([a, left], [b, right]) => right.length - left.length || (a < b ? -1 : a > b ? 1 : 0));
+  let shown = 0;
+  const rows = ordered.map(([property, items]) => {
+    if (shown >= 25) return '';
+    const visible = items.slice(0, Math.min(5, 25 - shown));
+    shown += visible.length;
+    const articles = visible.map(d => `<article class="dossier"><h4>${esc(d.findingId)}</h4><p>${esc(d.classification)} · ${esc(d.source)} · ${esc(d.propertyId ?? '—')}</p><div>Expected:<pre class="trace">${esc(d.expected)}</pre>Observed:<pre class="trace">${esc(d.observed)}</pre></div><p>Frequency: ${esc(d.frequency ?? 'unknown')} · Runs: ${d.runIds.map(id => `<code title="${esc(id)}">${esc(id.slice(0, 12))}</code>`).join(' ')} · Exploratory: ${esc(d.exploratory ?? '—')}</p></article>`).join('');
+    return `<h3>${esc(property)} — ${esc(items.length)} violation instances</h3>${articles}`;
+  }).join('');
+  const moreCount = f.dossiers.length - shown + f.dossiersOmitted;
+  const more = moreCount > 0 ? `<p>… and ${esc(moreCount)} more violation instances in investigation-sections.json</p>` : '';
   return `<section aria-labelledby="dossiers"><h2 id="dossiers">Finding dossiers</h2>${s.seededBenchmark ? '<p class="seeded">SEEDED BENCHMARK: the defect was planted deliberately; it is not an upstream discovery.</p>' : ''}<p>Violation instances: ${esc(f.violationInstances)} · Distinct behaviour keys: ${esc(f.distinctBehaviourKeys)} · Distinct defects: ${esc(f.distinctDefects.value ?? 'not determined')} (${esc(f.distinctDefects.basis)}) · Recorded runs: ${esc(f.recordedRuns)}</p>${rows || '<p>No violation instances were recorded.</p>'}${more}</section>`;
 }
 function repairs(s: InvestigationSections): string {
@@ -34,6 +66,6 @@ function provenance(s: InvestigationSections): string {
   const unreadable = Object.entries(s.unreadable).map(([k, n]) => `${k}=${n}`).join(', ');
   return `<section aria-labelledby="provenance"><h2 id="provenance">Evidence provenance</h2><dl><dt>Discovery images</dt><dd>${list(p.discoveryImages)}</dd><dt>Property approval digests</dt><dd>${list(p.propertyApprovalSha256)}</dd><dt>Planner digests</dt><dd>${list(p.explorationPlannerDigests)}</dd><dt>Repair plans</dt><dd>${list(plans)}</dd></dl>${unreadable ? `<p class="warning">Unreadable ledger payloads: ${esc(unreadable)}</p>` : ''}</section>`;
 }
-export function renderInvestigationSectionsHtml(s: InvestigationSections): string {
-  return [dossiers(s), repairs(s), coverage(s), discovery(s), recovery(s), provenance(s)].join('');
+export function renderInvestigationSectionsHtml(s: InvestigationSections, context: { readonly overviewAdjudicated: number | null } = { overviewAdjudicated: null }): string {
+  return [glance(s, context), dossiers(s), repairs(s), coverage(s), discovery(s), recovery(s), provenance(s)].join('');
 }

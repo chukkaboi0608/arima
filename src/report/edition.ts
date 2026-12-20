@@ -44,10 +44,12 @@ function render(snapshot: ReturnType<typeof readMorningVerdict>, options: Render
   const p = buildPresentation(snapshot, { generatedAtUtc: options.generatedAtUtc,
     ...(options.repository ? { repository: options.repository } : {}),
     ...(options.operationCodename ? { operationCodename: options.operationCodename } : {}) });
+  const metric = p.metrics.find(m => m.id === 'distinct-behaviours');
+  const overviewAdjudicated = metric && metric.value.state === 'value' && typeof metric.value.value === 'number' ? metric.value.value : null;
   const assets = { bannerUrl: null, avatarUrl: null };
   const email = emailMessage(p, assets);
   return { p, files: {
-    'investigator-verdict.html': renderVerdictHtml(p, { artwork, sections: renderInvestigationSectionsHtml(sections) }),
+    'investigator-verdict.html': renderVerdictHtml(p, { artwork, sections: renderInvestigationSectionsHtml(sections, { overviewAdjudicated }) }),
     'investigation-sections.json': JSON.stringify(sections, null, 2) + '\n',
     'channels/discord.json': JSON.stringify(discordPayload(p, assets), null, 2) + '\n',
     'channels/google-chat.json': JSON.stringify(googleChatPayload(p, assets), null, 2) + '\n',
