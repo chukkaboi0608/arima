@@ -4,6 +4,7 @@ import { sep } from 'node:path';
 import { executionProfileDigest, parseExecutionProfile, type ExecutionProfile } from './profile.js';
 
 export interface ProfileApproval { readonly profileSha256: string; readonly approvedBy: string; readonly basis: string; readonly approvedUtc: string; readonly scope: { readonly maxContainers: number; readonly maxRequests: number; readonly maxExperiments: number }; readonly fileSha256: string }
+export const MAX_APPROVED_G2_CONTAINERS = 2048;
 const cmp = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 function content(raw: string): Omit<ProfileApproval, 'fileSha256'> {
@@ -11,7 +12,7 @@ function content(raw: string): Omit<ProfileApproval, 'fileSha256'> {
   if (!record(x) || Object.keys(x).sort(cmp).join('|') !== ['approvedBy','approvedUtc','basis','kind','profileSha256','schemaVersion','scope'].sort(cmp).join('|') || x.schemaVersion !== 1 || x.kind !== 'arima-execution-profile-approval' || typeof x.profileSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(x.profileSha256) || typeof x.approvedBy !== 'string' || x.approvedBy.length < 1 || x.approvedBy.length > 200 || typeof x.basis !== 'string' || x.basis.length < 1 || x.basis.length > 2000 || typeof x.approvedUtc !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(x.approvedUtc) || !record(x.scope) || Object.keys(x.scope).sort(cmp).join('|') !== ['maxContainers','maxExperiments','maxRequests'].sort(cmp).join('|')) throw new Error('content');
   const d = new Date(x.approvedUtc); if (!Number.isFinite(d.getTime()) || d.toISOString().replace('.000Z','Z') !== x.approvedUtc) throw new Error('content');
   const scope = x.scope;
-  if (![['maxContainers',256],['maxRequests',32],['maxExperiments',16]].every(([k, max]) => Number.isInteger(scope[String(k)]) && Number(scope[String(k)]) >= 1 && Number(scope[String(k)]) <= Number(max))) throw new Error('content');
+  if (![['maxContainers',MAX_APPROVED_G2_CONTAINERS],['maxRequests',32],['maxExperiments',16]].every(([k, max]) => Number.isInteger(scope[String(k)]) && Number(scope[String(k)]) >= 1 && Number(scope[String(k)]) <= Number(max))) throw new Error('content');
   return { profileSha256: x.profileSha256, approvedBy: x.approvedBy, basis: x.basis, approvedUtc: x.approvedUtc, scope: { maxContainers: Number(scope.maxContainers), maxRequests: Number(scope.maxRequests), maxExperiments: Number(scope.maxExperiments) } };
 }
 export function loadApprovedProfile(profilePath: string, approvalPath: string, operatorRoot: string): { readonly profile: ExecutionProfile; readonly approval: ProfileApproval; readonly profileFileSha256: string } {
