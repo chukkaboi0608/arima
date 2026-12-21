@@ -35,6 +35,7 @@ export interface G2AdaptiveConfig {
 export interface G2AdaptiveSource {
   prepare(): Promise<void>;
   next(): readonly ScheduledMissionTask[];
+  obligations(): readonly string[];
   close(): Promise<void>;
 }
 export const NON_NOVEL_BATCH_LIMIT = 3;
@@ -145,6 +146,38 @@ export function g2AdaptiveSource(c: G2AdaptiveConfig): G2AdaptiveSource {
       reconcileIndeterminate: () => all('g2.batch-completed').some(event => Number(data(event).batch) === n) ? 'completed' : 'not-started',
       execute: async () => { await runG2Batch(ctx, opts); await adjudicateG2Batch(ctx, opts); return { status: 'completed' }; } };
   };
+  const obligations = (): readonly string[] => {
+    const result: string[] = [];
+    const stopped = all('g2.stopped');
+    if (!stopped.length) result.push('g2-not-stopped');
+    if (stopped.some(event => data(event).reason === 'batch-uncertain')) result.push('g2-stopped-uncertain');
+    const completed = new Set(all('g2.batch-completed').map(event => Number(data(event).batch)).filter(Number.isInteger));
+    const started = new Set<number>();
+    for (const event of [...all('g2.novelty'), ...all('g2.experiments-proposed'), ...all('g2.investigator-failed'),
+      ...all('g2.investigator-uncertain'), ...all('g2.investigator-succeeded')]) {
+      const batch = Number(data(event).batch);
+      if (Number.isInteger(batch)) started.add(batch);
+    }
+    for (const attempt of c.store.listInferenceAttempts(c.missionId)) {
+      const match = /^g2-investigator-b(\d+)$/u.exec(attempt.id);
+      if (match) started.add(Number(match[1]));
+    }
+    for (const batch of started) if (!completed.has(batch)) result.push(`batch-incomplete:${batch}`);
+    const findings = all('g2.finding');
+    for (const event of all('g2.experiment')) {
+      const item = data(event);
+      const id = String(item.id ?? '');
+      if (!findings.some(f => Number(data(f).batch) === Number(item.batch) && String(data(f).experimentId) === id)) {
+        result.push(`experiment-undisposed:${id}`);
+      }
+    }
+    for (const event of findings) {
+      const item = data(event);
+      if (item.classification === 'infrastructure') result.push(`observation-incomplete:${String(item.experimentId)}`);
+    }
+    for (const row of c.store.listUnresolved(c.missionId)) if (row.kind.startsWith('g2.')) result.push(`unresolved:${row.id}`);
+    return result.sort(cmp);
+  };
   const close = async (): Promise<void> => {
     await reconcileG2Containers({ store: c.store, missionId: c.missionId }, c.deps.docker);
     if (all('g2.environment').length && !all('g2.environment-removed').length) {
@@ -153,5 +186,5 @@ export function g2AdaptiveSource(c: G2AdaptiveConfig): G2AdaptiveSource {
       append('g2.environment-removed', { tag: imageTag });
     }
   };
-  return { prepare, next, close };
+  return { prepare, next, obligations, close };
 }

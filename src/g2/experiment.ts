@@ -84,6 +84,7 @@ export function importedSpecifiers(content: string, language = 'typescript'): re
 }
 export function checkProposal(p: ExperimentProposal, profile: ExecutionProfile, source: SourceView): readonly string[] {
   const problems: string[]=[]; if(p.artifact.language!==profile.experiment.language)problems.push('language-mismatch');
+  if(profile.experiment.language==='python'&&!p.artifact.content.includes('TAP version 13'))problems.push('artifact:tap-report-missing');
   if(p.artifact.claimedSha256 !== null && p.artifact.claimedSha256 !== p.artifact.sha256)problems.push('artifact-digest-mismatch');
   if(new TextEncoder().encode(p.artifact.content).length>profile.experiment.maxArtifactBytes)problems.push('artifact-too-large'); if(p.resources.timeoutMs>profile.experiment.timeoutMs)problems.push('timeout-exceeds-profile');
   for(const spec of importedSpecifiers(p.artifact.content,p.artifact.language))for(const f of profile.evidence.forbiddenImports){const s=spec.startsWith('node:')?spec.slice(5):spec;const matches=s===f||s.startsWith(`${f}/`)||(p.artifact.language==='python'&&s.startsWith(`${f}.`));if(matches)problems.push(`forbidden-import:${spec}`);}

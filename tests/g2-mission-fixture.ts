@@ -95,6 +95,7 @@ export function daemon(o: { hangOnExperimentStart?: number } = {}) {
         experimentStarts += 1;
         if (o.hangOnExperimentStart === experimentStarts) return new Promise<BaselineDockerExecResult>(() => undefined);
         const text = Buffer.from(options.stdin ?? new Uint8Array()).toString('utf8');
+        if (text.includes('EMPTY')) return ok('', { exitCode: 0 });
         const failing = text.includes('FAIL') || (text.includes('FLAKY') && flaky++ % 2 === 1);
         c.exit = failing ? 1 : 0; return ok(failing ? FAIL_TAP : HOLD_TAP, { exitCode: c.exit });
       }

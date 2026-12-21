@@ -341,7 +341,7 @@ export interface ScheduledMissionOptions {
   }>;
   /** Adaptive (AI-proposed) investigation, offered only after exploration and every post-exploration stage are done and
    * when none of its own tasks is outstanding. An empty batch ends the stage. */
-  readonly adaptive?: Readonly<{ next: () => readonly ScheduledMissionTask[] }>;
+  readonly adaptive?: Readonly<{ next: () => readonly ScheduledMissionTask[]; obligations?: () => readonly string[] }>;
   readonly resources: () => ResourceSnapshot;
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
@@ -698,6 +698,8 @@ export async function runScheduledMissionWorkflow(
                 unattendedInterval,
                 providerBudgetOverrun: finalized.providerBudgetOverrun,
                 remainingRequests: finalized.remainingRequests,
+                ...((options.adaptive?.obligations?.() ?? []).length > 0
+                  ? { unmetObligations: [...(options.adaptive?.obligations?.() ?? [])] } : {}),
               });
               return finalized;
             };
@@ -843,6 +845,7 @@ export async function runScheduledMissionWorkflow(
               return !scheduler.hasCompletedOperation(operation) && !scheduler.hasUncertainOperation(operation);
             }).length;
             for (;;) {
+              let polled = false;
               if (options.exploration && !explorationDone) {
                 const lowWater = options.exploration.lowWater ?? 2;
                 const outstanding = [...explorationIds].filter(taskId => {
@@ -858,6 +861,8 @@ export async function runScheduledMissionWorkflow(
                   // useful-work accounting). exhausted: it offered none with nothing outstanding; nothing can change, so exploration closes.
                   const state: 'available' | 'waiting' | 'exhausted' = added.length > 0 ? 'available' : outstanding > 0 ? 'waiting' : 'exhausted';
                   if (state === 'exhausted') explorationDone = true;
+                  // Only a poll that changed something counts: a waiting source must not spin an empty queue.
+                  if (added.length > 0 || state === 'exhausted') polled = true;
                   for (const task of added) {
                     if (task.kind !== 'discovery' || task.deterministic !== true || !task.execute || task.blackBox || task.requiresAi || taskById.has(task.id)) {
                       throw new Error('Invalid exploration task.');
@@ -869,6 +874,7 @@ export async function runScheduledMissionWorkflow(
               }
               const after = options.exploration?.afterExploration;
               if (after && explorationDone && !afterDone && outstandingOf(explorationIds) === 0 && outstandingOf(afterIds) === 0) {
+                polled = true;
                 const batch = after();
                 if (batch.length === 0) afterDone = true;
                 for (const task of batch) {
@@ -882,6 +888,7 @@ export async function runScheduledMissionWorkflow(
               if (options.adaptive && !adaptiveDone && (options.exploration === undefined ||
                   (explorationDone && (options.exploration.afterExploration === undefined || afterDone))) &&
                   outstandingOf(explorationIds) === 0 && outstandingOf(afterIds) === 0 && outstandingOf(adaptiveIds) === 0) {
+                polled = true;
                 const batch = options.adaptive.next();
                 if (batch.length === 0) adaptiveDone = true;
                 for (const task of batch) {
@@ -902,7 +909,11 @@ export async function runScheduledMissionWorkflow(
                 break;
               }
               if (decision.action === 'defer') {
-                deferReason = decision.reason;
+                const sourceOpen = (options.exploration !== undefined && !explorationDone) ||
+                  (options.exploration?.afterExploration !== undefined && !afterDone) ||
+                  (options.adaptive !== undefined && !adaptiveDone);
+                if (decision.reason === 'queue-empty' && sourceOpen && polled) continue;
+                deferReason = decision.reason === 'queue-empty' && sourceOpen ? 'source-open' : decision.reason;
                 break;
               }
               const task = taskById.get(decision.task.id)!;
@@ -1115,7 +1126,9 @@ export async function runScheduledMissionWorkflow(
               !scheduler.degraded &&
               !scheduler.providerBudgetOverrun &&
               scheduler.uncertainOperationIds.length === 0 &&
-              scheduler.queueSize === 0;
+              scheduler.queueSize === 0 &&
+              (options.adaptive === undefined ||
+                (adaptiveDone && (options.adaptive.obligations?.() ?? []).length === 0));
             const terminalState: MissionState = finalizeReason === 'human-stop'
               ? 'STOPPED'
               : (cleanCompletion ? 'COMPLETED' : 'PARTIAL');

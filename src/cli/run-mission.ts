@@ -474,7 +474,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
         heldM2Task = undefined;
         return m2 ? [m2] : [];
       } } } : {}),
-      ...(adaptive ? { adaptive: { next: () => adaptive!.next() } } : {}),
+      ...(adaptive ? { adaptive: { next: () => adaptive!.next(), obligations: () => adaptive!.obligations() } } : {}),
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
