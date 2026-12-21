@@ -13,8 +13,37 @@
 ![Node](https://img.shields.io/badge/Node.js-22.24.0-339933)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-[Quick start](#quick-start) · [Supported targets](#supported-targets--current-scope) · [Architecture](#architecture) · [Morning Verdict](#morning-verdict) · [Operator guide](docs/OPERATIONS.md)
+[Setup prompt](#try-arima-with-a-coding-agent) · [Quick start](#quick-start) · [Supported targets](#supported-targets--current-scope) · [Architecture](#architecture) · [Morning Verdict](#morning-verdict) · [Operator guide](docs/OPERATIONS.md)
 </div>
+
+---
+
+## Try ARIMA with a coding agent
+
+Copy this prompt into a coding agent with terminal access. It builds ARIMA and runs three local tests that show how ARIMA handles passing, failing and incomplete Python observations. No Docker daemon, API keys or live model calls are needed for these tests.
+
+```text
+Set up https://github.com/chukkaboi0608/arima.git for a local demo.
+Use Linux or WSL. Check for Git, Node.js 22.24.0, npm and python3.
+If a prerequisite is missing, give me the exact setup steps and stop.
+
+Use a clean ARIMA checkout or clone the repo into a new directory.
+Preserve existing work. From the repository root, run in order:
+
+git rev-parse HEAD
+npm ci
+npm run build
+node dist/src/cli/index.js --version
+node dist/src/cli/index.js --help
+node --test dist/tests/g2-python-failure.test.js
+
+Stop at the first error and explain the fix. Otherwise report the commit,
+CLI version and test results. Explain why a failing assertion with exit 0
+is treated as an infrastructure problem. Do not create approvals, request
+secrets, start a live mission or push changes.
+```
+
+**Expected result:** three passing tests. The [test suite](tests/g2-python-failure.test.ts) executes real Python snippets with a simulated Docker adapter and Judge. For manual setup, follow the [quick start](#quick-start). For a live mission, read the [operator guide](docs/OPERATIONS.md#production-mission).
 
 ---
 
@@ -44,7 +73,7 @@ While you sleep, ARIMA investigates the hidden behaviors of your software — ch
 
 ### 1. Install prerequisites
 
-- Git
+- Git and Python 3 (available as `python3` for the tests)
 - Node.js **22.24.0** and npm
 - Docker for target execution (not required merely to print CLI help)
 
