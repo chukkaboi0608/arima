@@ -43,6 +43,49 @@ interaction features and must not repeat an experiment structure already explore
 
 `--hypotheses` is an optional operator-guided investigation file (`schemaVersion`, approved `invariants`, `hypotheses` whose session IDs start with `operator-`); it does not replace autonomous discovery. `--readiness` supplies the operator-verified launch prerequisites and makes the overnight readiness gate mandatory.
 
+## Adaptive experiments with Omega
+
+These options describe [run-mission at 0033d2d](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/cli/run-mission.ts). Build from that revision or a compatible version of main. An older checkout of the documentation branch may lack these options.
+
+Use `investigate` for reviewed contracts and `g2 investigate` for a standalone model-proposed experiment run. To schedule adaptive batches alongside structured exploration, extend the production `run-mission` command above. Standalone runs have separate evidence and do not extend a mission's unattended interval.
+
+### Before launch
+
+1. Match the execution profile's source commit to the mission baseline. A property approval and a G2 execution approval cover different operations. If the property catalogue digest changes, obtain a matching approval before starting a new run.
+2. To narrow structured exploration, pass a comma-separated subset such as `--explore-properties P-N4` when approved. P-N4 checks immediate execution of an unqueued nested trigger. P-N6 explores queue handling after an exception and cannot establish a confirmed defect.
+3. Supply all seven G2 options together. The following Bash array is an argument fragment for the existing mission command. Use absolute paths for the six file or directory arguments.
+
+```bash
+g2_args=(
+  --g2-profile "$G2_PROFILE"
+  --g2-approval "$G2_APPROVAL"
+  --g2-operator-root "$G2_OPERATOR_ROOT"
+  --g2-repo "$G2_REPO"
+  --g2-tirion-installation "$G2_TIRION_INSTALLATION"
+  --g2-auth-source "$G2_AUTH_SOURCE"
+  --g2-limits "$G2_LIMITS"
+)
+```
+
+Append `"${g2_args[@]}"` to the command. Set `G2_AUTH_SOURCE` to the configured Tirion source label. Keep credentials out of the argument list. The private limits JSON must contain exactly these keys.
+
+| Keys | Meaning |
+| --- | --- |
+| `maxBatches`, `maxExperimentsPerBatch` | Bound the number of batches and proposals per batch |
+| `maxContainers`, `maxDockerMs` | Limit G2 container reservations and accumulated Docker time |
+| `requestsPerCall`, `batchEstimateMs` | Set the per-call request allowance and estimated batch duration in milliseconds |
+| `focus`, `contextPaths` | Provide an investigation goal and an array of repository-relative source paths for context |
+
+### Check the budget
+
+The [approval loader](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/g2/approval.ts) accepts at most 2,048 G2 containers. The signed scope and configured limits can be smaller. Include environment setup and recovery in the estimate. Four batches of two experiments run twice require up to 16 experiment containers before setup.
+
+The [adaptive scheduler](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/g2/omega-source.ts) checks `requestsPerCall × (1 + maxExperimentsPerBatch)` against the approval's per-batch `maxRequests`. With two requests per call and two experiments, allow six requests per batch for the investigator and up to two Judge calls. Four batches can therefore require 24 requests. Budget other roles separately within the mission's total request limit. Check shared provider quotas before launch. A per-batch approval alone cannot enforce a daily quota.
+
+### Resume and interpret results
+
+Resume with the same ledger, mission identity, property selection and G2 configuration. Reconcile interrupted work before continuing. An interrupted experiment stays recorded and uncertain calls are never replayed. Check the G2 section of the report for rejected proposals, duplicates, completed experiments and the recorded stop reason. Three consecutive batches without a novel accepted experiment end adaptive exploration. A recovery drill demonstrates restart behavior and cannot establish uninterrupted overnight execution.
+
 ## Morning Verdict — Investigator Edition
 
 `arima report edition` renders an additional, offline edition of the Morning Verdict from the same ledger snapshot as the standard
