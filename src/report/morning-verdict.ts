@@ -278,6 +278,7 @@ export interface MorningVerdictSnapshot {
     readonly ledgerState: string;
     readonly unresolvedOperations: number;
     readonly instructions: string;
+    readonly evidence?: Readonly<{ supported: boolean; status: 'not-exercised' | 'attempted' | 'successful'; hostSuspensionRecorded: boolean }>;
   };
   readonly timeline: readonly { readonly seq: number; readonly kind: string; readonly timeUtc: string }[];
   /** Key events left out of the rendered timeline (heartbeats are never listed, only counted). */
@@ -306,6 +307,9 @@ export interface MorningVerdictSnapshot {
     readonly terminalState: string;
     readonly finalizeReason: string | null;
     readonly deferReason: string | null;
+    readonly investigationStopReason?: string | null;
+    readonly monitoringStopReason?: string | null;
+    readonly unmetObligations?: readonly string[];
     readonly unattended: {
       readonly longestContinuousMs: number;
       readonly startUtc: string | null;
@@ -597,6 +601,40 @@ export function readMorningVerdict(
       }
     }
     const red = { allocation, rounds };
+    const recoveryOperations = new Set<string>();
+    let recoveryAttempted = false;
+    let recoverySuccessful = false;
+    let g2Interrupted = false;
+    let hostSuspensionRecorded = false;
+    for (const event of events) {
+      if (event.kind === 'mission.host-suspension') hostSuspensionRecorded = true;
+      if (event.kind === 'mission.task-recovery') {
+        const payload = object(event.payload);
+        if (typeof payload.operationId === 'string' &&
+            (payload.decision === 'restart-deterministic' || payload.decision === 'settle-from-journal' ||
+              (payload.decision === 'uncertain' && payload.reason === 'indeterminate-external-effect'))) {
+          recoveryAttempted = true;
+          recoveryOperations.add(payload.operationId);
+        }
+      }
+      if (event.kind === 'mission.task-completed' && recoveryOperations.size) {
+        const payload = object(event.payload);
+        if (typeof payload.operationId === 'string' && recoveryOperations.has(payload.operationId)) recoverySuccessful = true;
+      }
+      if (event.kind === 'g2.reconciled') {
+        const { owners } = object(event.payload);
+        if (Array.isArray(owners) && owners.length > 0) {
+          recoveryAttempted = true;
+          g2Interrupted = true;
+        }
+      }
+      if (g2Interrupted && event.kind === 'g2.experiment-run') recoverySuccessful = true;
+    }
+    const recoveryEvidence: NonNullable<MorningVerdictSnapshot['recovery']['evidence']> = {
+      supported: recoveryAttempted || kindCounts.has('mission.task-attempt') || kindCounts.has('g2.adaptive-configured'),
+      status: recoverySuccessful ? 'successful' : recoveryAttempted ? 'attempted' : 'not-exercised',
+      hostSuspensionRecorded,
+    };
     const finalizedEvent = latestFirst.find(event => event.kind === 'mission.finalized');
     let finish: MorningVerdictSnapshot['finish'] = null;
     if (finalizedEvent) {
@@ -623,11 +661,19 @@ export function readMorningVerdict(
           brokenByInterventions: u.brokenByInterventions,
         };
       }
+      const g2StopEvent = latestFirst.find(event => event.kind === 'g2.stopped');
+      const watchStopEvent = latestFirst.find(event => event.kind === 'night-watch.stopped');
+      const obligation = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/u;
+      const rawObligations = f.unmetObligations ?? [];
+      if (!Array.isArray(rawObligations) || !rawObligations.every(value => matches(value, obligation))) return invalid();
       finish = {
         event: Number(finalizedEvent.seq),
         terminalState: String(f.terminalState),
         finalizeReason: reason(f.finalizeReason),
         deferReason: reason(f.deferReason),
+        investigationStopReason: reason(f.investigationStopReason ?? (g2StopEvent ? object(g2StopEvent.payload).reason : null)),
+        monitoringStopReason: reason(f.monitoringStopReason ?? (watchStopEvent ? object(watchStopEvent.payload).reason : null)),
+        unmetObligations: [...new Set(rawObligations)],
         unattended,
       };
     }
@@ -994,6 +1040,7 @@ export function readMorningVerdict(
         ledgerState: String(m.state),
         unresolvedOperations: opsUnresolved,
         instructions: recoveryNote,
+        evidence: recoveryEvidence,
       },
       timeline,
       timelineOmitted,
@@ -1076,6 +1123,50 @@ export function renderMissingLedgerHandover(missionId: string, reason: string): 
   return { json: JSON.stringify(payload, null, 2) + '\n', markdown, html, socialDigest };
 }
 
+function obligationExplanation(code: string): string {
+  if (code.startsWith('observation-incomplete:')) return 'The experiment did not produce an admissible complete observation.';
+  if (code.startsWith('experiment-undisposed:')) return 'The accepted experiment lacks a durable disposition.';
+  if (code.startsWith('batch-incomplete:')) return 'The adaptive batch has no durable completion.';
+  if (code.startsWith('unresolved:')) return 'An external operation still needs reconciliation.';
+  if (code === 'g2-not-stopped') return 'Adaptive investigation did not record a stop.';
+  if (code === 'g2-stopped-uncertain') return 'Adaptive investigation stopped with unresolved inference evidence.';
+  return 'Review the matching durable evidence before retrying.';
+}
+
+export function missionFinishLines(snapshot: MorningVerdictSnapshot): readonly string[] {
+  const { finish } = snapshot;
+  if (!finish) return ['Mission finalization has not been recorded.'];
+  const obligations = finish.unmetObligations;
+  return [
+    `Mission terminal state ${finish.terminalState} at event ${finish.event}.`,
+    `Scheduler stop reason ${finish.deferReason ?? finish.finalizeReason ?? 'not recorded'}.`,
+    ...(finish.finalizeReason && finish.deferReason ? [`Finalization reason ${finish.finalizeReason}.`] : []),
+    `Investigation stop reason ${finish.investigationStopReason ?? 'not recorded'}.`,
+    `Monitoring stop reason ${finish.monitoringStopReason ?? 'not recorded'}.`,
+    ...(obligations?.length ? obligations.map(code => `Outstanding obligation ${code}. ${obligationExplanation(code)}`) :
+      ['No outstanding obligations were recorded in the finalization event.']),
+  ];
+}
+
+export function missionRecoveryLine(snapshot: MorningVerdictSnapshot): string {
+  const evidence = snapshot.recovery.evidence;
+  if (!evidence) return 'Recovery evidence was not recorded.';
+  const status = evidence.status === 'successful' ? 'successful' :
+    evidence.status === 'attempted' ? 'attempted, with success unverified' : 'not exercised';
+  return `Recovery ${status}. Recovery support ${evidence.supported ? 'recorded' : 'unverified'}. Host suspension ${evidence.hostSuspensionRecorded ? 'recorded' : 'not established by the ledger'}.`;
+}
+
+export function renderMissionOutcome(snapshot: MorningVerdictSnapshot): string {
+  return [...missionFinishLines(snapshot), missionRecoveryLine(snapshot)]
+    .map(line => '<p>' + escapeHtml(line) + '</p>').join('');
+}
+
+export function verdictNextAction(snapshot: MorningVerdictSnapshot): string {
+  if (snapshot.recovery.unresolvedOperations > 0) return snapshot.recovery.instructions;
+  if (snapshot.finish?.unmetObligations?.length) return 'Review the outstanding obligations and preserve their evidence before authorizing any retry.';
+  return snapshot.humanReviewQueue[0]?.nextAction ?? snapshot.recovery.instructions;
+}
+
 /** Render the same immutable factual snapshot in JSON, Markdown, self-contained HTML, and redacted social digest. */
 export function renderMorningVerdict(
   snapshot: MorningVerdictSnapshot,
@@ -1090,7 +1181,7 @@ export function renderMorningVerdict(
   const behavioralSummary = caseFiles.filter(item => item.id.startsWith('behavioural-repair-')).map(item =>
     `${item.verdict}${item.reason === 'exact-candidate-gate-passed' ? ' (exact-candidate gate passed)' : item.verdict === 'blocked' ? ` (${item.reason})` : ''}`).join(', ');
   const repoLabel = redactReportText(options?.repository ?? 'not-recorded-in-ledger', 160);
-  const topAction = humanReviewQueue[0]?.nextAction ?? recovery.instructions;
+  const topAction = verdictNextAction(snapshot);
   const durationLabel = formatDuration(timing.wallElapsedMs);
   const { discovery, red, finish } = snapshot;
   const o = discovery.outcomes;
@@ -1115,13 +1206,11 @@ export function renderMorningVerdict(
     ? `Unattended interval (longest continuous, measured from heartbeats and useful activity): ${formatDuration(unattended.longestContinuousMs)}` +
       `${unattended.startUtc ? ` from ${unattended.startUtc} to ${unattended.endUtc}` : ''}, ${unattended.usefulActivityCount} useful activities. ` +
       (unattended.qualifiesSixHours
-        ? `Qualifies for the six-hour unattended requirement${unattended.reachesSevenHourTarget ? ' and reaches the seven-hour target' : ''}.`
-        : `Does not qualify as an overnight run (${unattended.disqualificationReason ?? 'not qualified'}).`)
+        ? `Meets the recorded internal six-hour interval criterion${unattended.reachesSevenHourTarget ? ' and reaches the seven-hour target' : ''}.`
+        : `Below the recorded internal interval criterion (${unattended.disqualificationReason ?? 'not qualified'}).`)
     : 'Unattended interval: not measured (no finalization record).';
-  const finishLine = finish
-    ? `Mission finished ${finish.terminalState} at event ${finish.event}; finalize reason ${finish.finalizeReason ?? 'none'}, ` +
-      `early-finish reason ${finish.deferReason ?? 'none'}.`
-    : 'Mission has not recorded a finalization event.';
+  const finishLines = missionFinishLines(snapshot);
+  const recoveryLine = missionRecoveryLine(snapshot);
   const safeArtifactLinks = (options?.artifactLinks ?? [])
     .map(link => ({ label: redactReportText(link.label, 128), href: safeHref(link.href) }))
     .filter((link): link is { label: string; href: string } => link.href !== null);
@@ -1135,7 +1224,8 @@ export function renderMorningVerdict(
     'Accepted for human review does not mean merged. Auto-merge is prohibited.',
     `Timing (UTC): start=${timing.startUtc ?? 'unknown'}, end=${timing.endUtc ?? 'unknown'}, wall elapsed=${durationLabel} (active time not separately measured; planned max 7h).`,
     unattendedLine,
-    finishLine,
+    ...finishLines,
+    recoveryLine,
     verdict ? `Latest verdict: ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : (hasBehavioral ? `Behavioural repair verdict: ${behavioralSummary}.` : 'Verdict pending.'),
     ...(candidate?.sealed && candidate.generator === 'tirion' ? ['Tirion generated the candidate and the broker sealed it locally.'] : []),
     baseline ? `Baseline Docker: ${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped. Proof ${baseline.evidenceSha256}.` :
@@ -1372,6 +1462,11 @@ textarea{width:100%;min-height:11rem;background:#0B1220;color:var(--text);border
   </div>
   <div class="notice"><strong>Top human action:</strong> ${escapeHtml(topAction)}<br><span class="muted">Accepted for review never means merged. Auto-merge is prohibited.</span></div>
 </header>
+
+<section class="card" id="mission-finish">
+  <h2>Mission outcome</h2>
+  ${renderMissionOutcome(snapshot)}
+</section>
 
 <section class="card" id="cases">
   <h2>Case files</h2>

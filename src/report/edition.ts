@@ -6,7 +6,7 @@ import { identifier, matches } from '../m2/contracts.js';
 import { artworkSlot, type ArtworkSlot } from './brand.js';
 import { discordPayload, emailMessage, googleChatPayload, webhookPayload } from './channels.js';
 import { buildPresentation, presentationDigest } from './presentation.js';
-import { readMorningVerdict } from './morning-verdict.js';
+import { readMorningVerdict, renderMissionOutcome } from './morning-verdict.js';
 import { readInvestigationSections, type InvestigationSections } from './investigation-sections.js';
 import { renderInvestigationSectionsHtml } from './investigation-html.js';
 import { renderVerdictHtml } from './verdict-html.js';
@@ -21,7 +21,7 @@ export interface EditionOptions {
   readonly reviewedContractsPath?: string;
 }
 
-export const EDITION_RENDERER = Object.freeze({ id: 'arima-investigator-edition', version: 3 });
+export const EDITION_RENDERER = Object.freeze({ id: 'arima-investigator-edition', version: 4 });
 
 export const EDITION_FILES = ['investigator-verdict.html', 'channels/discord.json', 'channels/google-chat.json',
   'channels/email.txt', 'channels/email.html', 'channels/webhook.json', 'investigation-sections.json'] as const;
@@ -53,7 +53,7 @@ function render(snapshot: ReturnType<typeof readMorningVerdict>, options: Render
   const assets = { bannerUrl: null, avatarUrl: null };
   const email = emailMessage(p, assets);
   return { p, files: {
-    'investigator-verdict.html': renderVerdictHtml(p, { artwork, sections: renderInvestigationSectionsHtml(sections, { overviewRecorded }) }),
+    'investigator-verdict.html': renderVerdictHtml(p, { artwork, sections: `<section aria-labelledby="mission-outcome"><h2 id="mission-outcome">Mission outcome</h2>${renderMissionOutcome(snapshot)}</section>` + renderInvestigationSectionsHtml(sections, { overviewRecorded }) }),
     'investigation-sections.json': JSON.stringify(sections, null, 2) + '\n',
     'channels/discord.json': JSON.stringify(discordPayload(p, assets), null, 2) + '\n',
     'channels/google-chat.json': JSON.stringify(googleChatPayload(p, assets), null, 2) + '\n',

@@ -74,8 +74,8 @@ test('Morning Verdict counts discovery outcomes separately and projects the meas
   assert.match(markdown, /Confirmed defects: 2\. Suspected \(unstable across runs\): 0\. Rejected hypotheses \(approved invariant held\): 2\./);
   assert.match(markdown, /Infrastructure failures \(prove nothing\): 1\./);
   assert.match(markdown, /not separable\): 1\./);
-  assert.match(markdown, /Does not qualify as an overnight run \(duration-below-6h\)\./);
-  assert.match(markdown, /early-finish reason queue-empty/);
+  assert.match(markdown, /Below the recorded internal interval criterion \(duration-below-6h\)\./);
+  assert.match(markdown, /Scheduler stop reason queue-empty/);
   assert.match(markdown, /Verified repairs: 0/);
   assert.doesNotMatch(markdown, /Verified findings/);
   assert.match(html, /Confirmed defects<\/div><div class="val">2</);

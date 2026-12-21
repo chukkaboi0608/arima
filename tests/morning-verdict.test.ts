@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runReportCli } from '../src/cli/report.js';
 import { LedgerStore } from '../src/ledger/store.js';
+import { deriveOutcome } from '../src/report/presentation.js';
 import {
   parseProviderDiagnostic,
   readMorningVerdict,
@@ -236,4 +237,55 @@ test('Report CLI writes and independently verifies bundle, failing on mismatch o
   assert.equal(verifyMissing.ok, false);
   assert.deepEqual((verifyMissing.payload as { mismatches: string[] }).mismatches,
     ['mismatch:morning-verdict.html', 'missing:social-digest.md']);
+});
+
+test('PARTIAL report projects the ledger obligation and the separate investigation and scheduler stops', t => {
+  const root = mkdtempSync(join(tmpdir(), 'arima-report-partial-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const missionId = 'partial-obligation';
+  const { ledger, store } = createFixtureLedger(root, missionId);
+  const checkpoint = { state: 'PARTIAL', checkpoint: null } as const;
+  store.appendEvent(missionId, 0, 'g2.stopped', JSON.stringify({ reason: 'batch-limit' }), checkpoint);
+  store.appendEvent(missionId, 1, 'mission.finalized', JSON.stringify({
+    terminalState: 'PARTIAL', deferReason: 'queue-empty', unmetObligations: ['observation-incomplete:exp-readiness'],
+  }), checkpoint);
+  store.close();
+  const snap = readMorningVerdict(ledger, missionId);
+  assert.deepEqual(snap.finish?.unmetObligations, ['observation-incomplete:exp-readiness']);
+  const report = renderMorningVerdict(snap);
+  for (const output of [report.html, report.markdown]) {
+    assert.match(output, /Mission terminal state PARTIAL/u);
+    assert.match(output, /Scheduler stop reason queue-empty/u);
+    assert.match(output, /Investigation stop reason batch-limit/u);
+    assert.match(output, /Monitoring stop reason not recorded/u);
+    assert.match(output, /observation-incomplete:exp-readiness/u);
+    assert.match(output, /did not produce an admissible complete observation/u);
+  }
+});
+
+test('a blocked Scout contributes no recovery evidence, while continued work after real reconciliation does', t => {
+  const root = mkdtempSync(join(tmpdir(), 'arima-report-recovery-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const missionId = 'recovery-evidence';
+  const { ledger, store } = createFixtureLedger(root, missionId);
+  const checkpoint = { state: 'COMPLETED', checkpoint: null } as const;
+  try {
+    store.appendEvent(missionId, 0, 'm2.scout-blocked', JSON.stringify({
+      verdict: { decision: 'blocked', reason: 'scout-mcp-unavailable', headSha: null, simulated: false },
+    }), checkpoint);
+    store.appendEvent(missionId, 1, 'g2.adaptive-configured', '{}', checkpoint);
+    const degraded = readMorningVerdict(ledger, missionId);
+    assert.equal(degraded.recovery.evidence?.status, 'not-exercised');
+    assert.equal(degraded.recovery.evidence?.supported, true);
+    assert.notEqual(deriveOutcome(degraded), 'recovered');
+
+    store.appendEvent(missionId, 2, 'g2.reconciled', JSON.stringify({ owners: ['owned-container'] }), checkpoint);
+    assert.equal(readMorningVerdict(ledger, missionId).recovery.evidence?.status, 'attempted');
+    store.appendEvent(missionId, 3, 'g2.experiment-run', JSON.stringify({ experimentId: 'exp-after-resume', batch: 1 }), checkpoint);
+    store.appendEvent(missionId, 4, 'mission.host-suspension', '{}', checkpoint);
+    const recovered = readMorningVerdict(ledger, missionId);
+    assert.equal(recovered.recovery.evidence?.status, 'successful');
+    assert.equal(recovered.recovery.evidence?.hostSuspensionRecorded, true);
+    assert.equal(deriveOutcome(recovered), 'recovered');
+  } finally { store.close(); }
 });

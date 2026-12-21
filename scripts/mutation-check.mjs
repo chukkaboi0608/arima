@@ -14,6 +14,14 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SUITES = {
+  'report-accuracy': [
+    { id: "degraded-looks-like-recovery", file: "src/report/presentation.ts",
+      from: "if (snapshot.recovery.evidence?.status === 'successful') return 'recovered';",
+      to: "if (snapshot.degradedPeriods.length > 0) return 'recovered';", tests: ["morning-verdict"] },
+    { id: "partial-obligations-omitted", file: "src/report/morning-verdict.ts",
+      from: "unmetObligations: [...new Set(rawObligations)],",
+      to: "unmetObligations: [],", tests: ["morning-verdict"] },
+  ],
   'g2-omega': [
     { id: "duplicate-executed", file: "src/g2/batch.ts",
       from: "if (prior.some(x => x.exact === identity.exact)) verdict = 'exact-duplicate';",

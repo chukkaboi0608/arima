@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { MorningVerdictSnapshot } from './morning-verdict.js';
-import { redactReportText, safeHref } from './morning-verdict.js';
+import { redactReportText, safeHref, verdictNextAction } from './morning-verdict.js';
 
 export const PRESENTATION_SCHEMA_VERSION = 2;
 export type Availability<T> =
@@ -60,7 +60,7 @@ export const RECONCILE_NEXT_ACTION = 'Reconcile unresolved owned external operat
 export function canonicalNextAction(snapshot: MorningVerdictSnapshot): string {
   if (snapshot.recovery.unresolvedOperations > 0) return RECONCILE_NEXT_ACTION;
   if (snapshot.verdict?.simulated === true) return SIMULATED_NEXT_ACTION;
-  return snapshot.humanReviewQueue[0]?.nextAction ?? snapshot.recovery.instructions;
+  return verdictNextAction(snapshot);
 }
 
 export function deriveOutcome(snapshot: MorningVerdictSnapshot): MissionOutcome {
@@ -71,7 +71,7 @@ export function deriveOutcome(snapshot: MorningVerdictSnapshot): MissionOutcome 
   if (snapshot.verdict?.decision === 'verified' && snapshot.verdict.simulated === false) return 'verified-repair';
   if (snapshot.verdict?.decision === 'rejected') return 'rejected-repair';
   if (snapshot.discovery.outcomes.confirmed > 0) return 'defects-unrepaired';
-  if (snapshot.degradedPeriods.length > 0) return 'recovered';
+  if (snapshot.recovery.evidence?.status === 'successful') return 'recovered';
   return 'no-confirmed-defects';
 }
 
