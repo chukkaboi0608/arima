@@ -1,4 +1,5 @@
-import { projectNightWatch, type NightWatchProjection } from './night-watch.js';\nimport { createHash } from 'node:crypto';
+import { projectNightWatch, type NightWatchProjection } from './night-watch.js';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
