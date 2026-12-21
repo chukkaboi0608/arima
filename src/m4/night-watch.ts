@@ -55,7 +55,7 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
   const sonarApproved = config.baselineSha === scannerBaselineSha && baselinePins[scannerBaselineSha]?.sonar?.project === config.sonarProjectKey;
   const hasObjective = Boolean(watch?.upstreamBranch || (watch?.sonarBranch && sonarApproved));
   if (watch?.sonarBranch && !sonarApproved) return stop('invalid-scope', 'night-watch:invalid-scope');
-  const stop = async (reason: string, obligation?: string): Promise<WatchResult> => { if (obligation) obligations.push(obligation); const result = [...new Set(obligations)]; await append(store, mission!, PREFIX + 'stop', { reason, obligations: result, endedAtMs: clock.now() }); return { reason, obligations: result }; };
+  async function stop(reason: string, obligation?: string): Promise<WatchResult> { if (obligation) obligations.push(obligation); const result = [...new Set(obligations)]; await append(store, mission!, PREFIX + 'stop', { reason, obligations: result, endedAtMs: clock.now() }); return { reason, obligations: result }; }
   if (!watch || !hasObjective || !input.investigationStopReason) return stop('invalid-scope', 'night-watch:invalid-scope');
   if (mission.baselineSha !== config.baselineSha || !Number.isFinite(Date.parse(mission.deadlineUtc))) return stop('scope-mismatch', 'night-watch:scope-mismatch');
   const cadence = watch.intervalMinutes ?? 15;
@@ -73,7 +73,7 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
   const lastIntent = intents.at(-1); const lastFinished = [...completions, ...missedEvents].map(x => x?.seq ?? 0).reduce((a, b) => Math.max(a, b), 0);
   if (lastIntent && Number(lastIntent.seq ?? 0) > lastFinished) { slot = Number(lastIntent.slot) || slot; nextDueMs = Number(lastIntent.dueMs) + intervalMs; await append(store, mission, PREFIX + 'missed', { slot, count: 1, nextDueMs, reason: 'orphan-intent' }); obligations.push('night-watch:missed-polls'); }
   const previous: Partial<Record<Lane, Observation>> = {};
-  for (const c of completions) for (const o of Array.isArray(c.observations) ? c.observations : []) if ((o.lane === 'github' || o.lane === 'sonar') && (o.headSha === undefined || validSha(o.headSha)) && (o.analysisId === undefined || typeof o.analysisId === 'string')) previous[o.lane] = o;
+  for (const c of completions) for (const o of Array.isArray(c.observations) ? c.observations : []) if ((o.lane === 'github' || o.lane === 'sonar') && (o.headSha === undefined || validSha(o.headSha)) && (o.analysisId === undefined || typeof o.analysisId === 'string')) previous[o.lane as Lane] = o;
   if (events.some(e => e.kind === PREFIX + 'missed')) obligations.push('night-watch:missed-polls');
   let consecutiveFailures = 0;
   while (slot < 84 && clock.now() < limit && !input.signal?.aborted) {
