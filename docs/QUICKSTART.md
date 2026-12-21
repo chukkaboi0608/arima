@@ -29,10 +29,13 @@ docker info
 
 ## 2. Choose a workflow
 
+For the optional adaptive stage on main, see [G2 setup and budgeting](OPERATIONS.md#adaptive-experiments-with-omega).
+
 | Command | Purpose | Required preparation |
 | --- | --- | --- |
 | preflight | Validate mission inputs | Configuration and matching approval |
 | investigate | Execute reviewed behavioral contracts | Supported profile, pinned target artifacts, reviewed contracts, private operator root |
+| `g2 investigate` | Run standalone model-proposed experiments | Approved execution profile and isolated target environment |
 | run-mission | Baseline, discovery, repair evaluation and reporting | Approved mission, staged baseline, configured role tools and resource limits |
 | report edition | Render existing evidence | Mission ledger and ID |
 
