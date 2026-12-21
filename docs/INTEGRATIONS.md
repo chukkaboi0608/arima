@@ -16,7 +16,7 @@ The locked dependency is @future-agi/omega-core 1.4.0. Omega coordinates durable
 
 Scout reads assigned static-analysis evidence through the protected hosted MCP route. The [worker](../src/adapters/sonar-worker.ts), [receipt validation](../src/adapters/sonar-receipt.ts) and [submission gate](../src/adapters/submission-gate.ts) separate analysis evidence from candidate acceptance.
 
-A baseline scan or a green project badge is not proof of an exact candidate quality gate. The seeded benchmark does not establish remote acceptance.
+A baseline scan or a green project badge is not proof of an exact candidate quality gate. The offline fixture has no remote gate. The [separate live benchmark](EVIDENCE.md#separate-live-runs) used a driver-created draft PR.
 
 ## Evidence policy
 
