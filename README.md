@@ -1,101 +1,189 @@
-# arima
+<div align="center">
+<img src="https://raw.githubusercontent.com/chukkaboi0608/arima/611925c0fc617ce29c2e1bd25902506f9af777cc/assets/brand/arima-banner.png" width="100%" alt="ARIMA — The White Reaper. You sleep. I investigate. Tokyo Ghoul inspired manga banner.">
 
-<img src="assets/brand/investigator-sigil.svg" alt="ARIMA Investigator Sigil" width="96" height="96">
+# A R I M A
 
-ARIMA — Autonomous software reliability engineer. While you sleep, it investigates.
+### You sleep. I investigate.
 
-*You sleep. I investigate.* — *Every finding challenged. Every repair proven.*
+**Autonomous software reliability engineering.**
 
-## Manual baseline restart drill
+*Investigate behavior. Reproduce failures. Review the evidence.*
 
-This local drill uses Node 22.24.0, Docker with the pinned offline baseline image, an approved public target checkout, the verified source snapshot and wheelhouse, and a private evidence directory. No model or remote publication is involved. Prepare a baseline-only mission and its byte-hash approval for the exact target commit. Keep both files outside the target checkout.
+[![CI](https://github.com/chukkaboi0608/arima/actions/workflows/arima.yml/badge.svg?branch=main)](https://github.com/chukkaboi0608/arima/actions/workflows/arima.yml)
+![Node](https://img.shields.io/badge/Node.js-22.24.0-339933)
+![License](https://img.shields.io/badge/license-MIT-blue)
 
-Clone ARIMA locally, select the exact revision under test, install the locked dependencies, and build. With a complete npm cache, use `npm ci --offline --ignore-scripts --no-audit`. If the cache is incomplete, copy an independently installed dependency tree for an identical lockfile and validate it with `npm ls --all --offline`. Stage the verified source under `.nemesis/baseline/source` and the pinned wheels under `.nemesis/baseline/wheels` in the clone.
+[Quick start](#quick-start) · [Supported targets](#supported-targets--current-scope) · [Architecture](#architecture) · [Morning Verdict](#morning-verdict) · [Operator guide](docs/OPERATIONS.md)
+</div>
 
-From the clean clone, run the driver with absolute paths and a new private evidence directory:
+---
 
-```sh
-node /absolute/path/to/arima/scripts/m1-restart-drill.mjs interrupt "$CONFIG" "$APPROVAL" "$EVIDENCE"
-node /absolute/path/to/arima/scripts/m1-restart-drill.mjs recover "$CONFIG" "$APPROVAL" "$EVIDENCE"
-node /absolute/path/to/arima/scripts/m1-restart-drill.mjs recover "$CONFIG" "$APPROVAL" "$EVIDENCE"
-node /absolute/path/to/arima/scripts/m1-restart-drill.mjs resume "$CONFIG" "$APPROVAL" "$EVIDENCE"
+## What if every test passes, but your software is still wrong?
+
+Static analysis and existing tests are essential. Neither can guarantee that unexplored behavior is correct.
+
+ARIMA is an autonomous investigator designed to discover behavioral defects, challenge potential findings and evaluate repairs against independent evidence. It works within operator-approved scope and returns a verdict for human review rather than merging changes automatically.
+
+| Discover | Challenge | Repair | Prove |
+| --- | --- | --- | --- |
+| Generate behavioral experiments | Corroborate findings against approved invariants | Propose bounded candidate fixes | Independently verify and report |
+
+## Why ARIMA?
+
+ARIMA takes its name from **Kishou Arima (有馬 貴将)**, the legendary investigator known as the *White Reaper* in Sui Ishida's manga, **Tokyo Ghoul**.
+
+His precision, analytical discipline and relentless pursuit inspired the project's identity.
+
+While you sleep, ARIMA investigates the hidden behaviors of your software — challenging assumptions, uncovering defects and demanding evidence before accepting a repair.
+
+**You sleep. I investigate.**
+
+*An independent, fan-inspired open-source project. Not affiliated with Tokyo Ghoul, Sui Ishida or its rights holders.*
+
+## Quick start
+
+### 1. Install prerequisites
+
+- Git
+- Node.js **22.24.0** and npm
+- Docker for target execution (not required merely to print CLI help)
+
+### 2. Clone and build
+
+```bash
+git clone https://github.com/chukkaboi0608/arima.git
+cd arima
+npm ci
+npm run build
+node dist/src/cli/index.js --version
+node dist/src/cli/index.js --help
 ```
 
-The interrupt command uses the durable pytest intent and independent Docker inspection to identify the exact running container before sending SIGKILL to its own worker. It records the worker PID, resource IDs, and checkpoint hash in `interruption.json`. The separate recovery command reopens the same ledger and asks the production broker to reconcile the exact owned container and image. The expected evidence is unchanged mission identity and checkpoint, zero unresolved operations, absent owned Docker resources, and no additional operations on the second restart. Reconciliation alone stops at the restored preflight checkpoint. The `resume` command then continues the same mission ID and ledger from that reconciled checkpoint to `BASELINED` (`resumeFromPreflight`), runs the pinned offline baseline once more under fresh owned resources, and writes `resume.json`. It verifies that every operation recorded before the resume is byte-identical afterwards, that new operations have fresh IDs and are all resolved, that model request accounting is unchanged, that the owned pytest container and image are absent, and that a further restart is refused without changing the ledger. Keep the evidence directory for review. The drill is manual restart evidence only and never counts toward the unattended interval.
+### 3. Verify the implementation
 
-## Production mission
-
-`arima run-mission` is the operator entry point for a full mission. It runs the production baseline (or reconciles and continues a PREFLIGHT checkpoint of the same mission), then the integrated Omega scheduled mission workflow, then writes the Morning Verdict bundle to `--report-dir`. Discovery tasks run before the single M2 repair task, which performs Scout, Blue, independent challenge and the Judge on the approved scope. Repair and Judge dispatch is accepted only in post-baseline active states and still requires the production baseline proof, the pinned approval and zero unresolved operations. The first SIGINT or SIGTERM requests a safe stop; the mission finalizes as `STOPPED`. Rerunning the same command continues the same ledger without replaying completed operations.
-
-```sh
-arima run-mission --config "$CONFIG" --approval "$APPROVAL" --ledger "$LEDGER" --mission-id "$MISSION" \
-  --baseline-workspace "$ARIMA" --report-dir "$REPORT" \
-  --role-root "$SONAR_ROLE" --omega "$OMEGA" --tirion "$TIRION" --model-auth-root "$MODEL_ROLE" --scratch "$SCRATCH" \
-  [--red-rounds N] [--hypotheses "$GUIDED" --black-red-root "$BLACK_RED"] [--readiness "$READINESS"]
+```bash
+npm test
 ```
 
-`--red-rounds N` (1–20, default 1) asks White Red and Black Red for up to N rounds each. Rounds per role are capped at
-`floor((requestLimit - 6) / 2)` and never go below zero, so the six requests the repair path needs (Scout three, investigation, blue,
-challenge) are always kept. Red rounds are skipped entirely (recorded as `redSkippedReason: repair-reserve`) when the request limit cannot
-cover the six-request reserve plus one request per role. A later round runs only if the previous round of the same role produced at least
-one new experiment, so a saturated or failing role stops without further model calls. Each Red hypothesis must combine at least two
-interaction features and must not repeat an experiment structure already explored in the mission.
+This runs the development test suite, not a live overnight mission.
 
-`--hypotheses` is an optional operator-guided investigation file (`schemaVersion`, approved `invariants`, `hypotheses` whose session IDs start with `operator-`); it does not replace autonomous discovery. `--readiness` supplies the operator-verified launch prerequisites and makes the overnight readiness gate mandatory.
+### 4. Choose your workflow
 
-## Morning Verdict — Investigator Edition
+| Workflow | Entry point | Requirements |
+| --- | --- | --- |
+| Configuration validation | `preflight` | Mission configuration and matching approval |
+| Behavioral exploration | `investigate` | Supported target profile, staged artifacts, reviewed contracts |
+| Model-proposed experiments | `g2 investigate` | Pinned execution profile, matching approval and a sandboxed target |
+| Full mission | `run-mission` | Approved scope, baseline, private ledger and configured role tools |
+| Evidence rendering | `report edition` | Existing mission ledger |
 
-`arima report edition` renders an additional, offline edition of the Morning Verdict from the same ledger snapshot as the standard
-bundle. The standard four-file bundle and `arima report verify` are unchanged.
+ARIMA is currently an operator-configured research prototype. It does not yet offer a zero-configuration investigation of arbitrary repositories. See the [operator runbook](docs/OPERATIONS.md) for production commands, prerequisites, recovery and reporting. Start with the [developer onboarding guide](docs/QUICKSTART.md) for command templates, prerequisites and troubleshooting. For adaptive batches, use the [Omega setup guide](docs/OPERATIONS.md#adaptive-experiments-with-omega) with the linked revision of `main`.
 
-```sh
-arima report edition --ledger "$LEDGER" --mission-id "$MISSION" --out "$EDITION" --generated-at 2026-12-20T07:00:00Z \
-  [--repository OWNER/NAME] [--codename "OPERATION NAME"] [--artwork ABS.png --artwork-alt TEXT --artwork-provenance TEXT]
-arima report edition verify --ledger "$LEDGER" --mission-id "$MISSION" --dir "$EDITION" [--artwork ... as above]
+## Supported targets & current scope
+
+ARIMA is designed around a repository-independent investigation engine, with target-specific execution adapters and operator-approved behavioral contracts.
+
+| Target | Validated capabilities |
+| --- | --- |
+| PyTransitions | Behavioral exploration, controlled seeded-defect reproduction and local repair verification |
+| python-semver | Generic behavioral investigation, adaptive exploration and live crash recovery |
+
+**Example investigation.** If a callback starts a second transition, does it run immediately or wait in a queue? ARIMA can check that question against an approved property. With adaptive G2 enabled, Omega also schedules new experiments informed by earlier results. The [Morning Verdict](#morning-verdict) records what ran and why investigation stopped.
+
+### Onboarding a new repository
+
+New targets currently require a reproducible build and execution environment, a compatible target adapter, defined interfaces for exploration and operator-approved behavioral contracts. Once configured, ARIMA can investigate within its approved scope and resource budget.
+
+### Capability maturity
+
+- **Validated:** Behavioral exploration on the targets above, including bounded live recovery and controlled seeded-defect experiments.
+- **Integrated on main.** Omega can schedule adaptive G2 batches. Confirmed G2 findings go to human review. Only eligible repair paths can invoke Blue. A qualifying overnight run remains unverified here.
+- **Roadmap:** Zero-configuration onboarding of arbitrary repositories, broader language and environment support, and automated contract discovery and preparation with operator approval.
+
+Defect discovery is not guaranteed. Unexplored behavior is not certified as correct. A planted-defect benchmark does not establish discovery of a naturally occurring upstream bug.
+
+ARIMA prioritizes verifiable findings over speculative claims. When evidence is insufficient, it reports uncertainty rather than declaring success.
+
+See the [configuration guide](docs/CONFIGURATION.md) and [evidence guide](docs/EVIDENCE.md) for prerequisites and acceptance boundaries.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A["Pinned target + approved scope"] --> B["Baseline verification"]
+    B --> C["Commander / Omega"]
+    C --> D["White Red: source-aware"]
+    C --> E["Black Red: interface-aware"]
+    C --> F["Scout: SonarQube"]
+    D --> G["Isolated behavioral experiments"]
+    E --> G
+    G --> H{"Eligible repair evidence?"}
+    F --> H
+    H -->|Yes| I["Blue: Tirion candidate"]
+    I --> J["Judge: independent verification"]
+    J --> K["Morning Verdict"]
+    H -->|No| K
+    C <--> L[("Durable ledger")]
+    J --> L
 ```
 
-- **Output:**
-  - `investigator-verdict.html`: a self-contained report with no scripts or external requests, honouring reduced motion;
-  - `channels/`: Discord, Google Chat, email (text and HTML) and generic-webhook payloads;
-  - `edition-manifest.json`, which records the event cutoff, the presentation digest and per-file sha256, plus `offline: true`,
-    `published: false` and `notificationsSent: 0`.
-- **Verification:** `verify` re-renders the edition from the ledger and compares every file byte for byte. If the ledger has advanced past
-  the recorded cutoff, verification fails.
-- **Outcomes:** the headline is derived from evidence only. A repair is reported as verified only with exact-head gate evidence and a
-  completed mission; simulated runs are labelled as such, and a metric without evidence is shown as unknown, not evaluated or not
-  applicable, never as zero.
-- **Artwork:** the banner slot accepts only an operator-supplied PNG, JPEG or WebP. The file type is checked against its magic bytes,
-  the file is limited to 2 MiB, and alt text and provenance are required. Without an approved asset the banner stays text-only with
-  "Banner artwork pending an operator-approved asset". ARIMA never generates or substitutes artwork, and this command never marks an
-  asset for public distribution. When the banner holds artwork, `verify` must be given the same asset again; otherwise it fails closed.
-- **Notifications:** the edition command sends nothing. The notification dispatcher in `src/report/notify.ts` is not wired into any
-  command. It is disabled by default, and dispatch requires an explicit operator configuration. Each delivery is reserved in the ledger
-  operation journal before sending. An uncertain delivery is recorded and never blindly retried. Destinations are validated: HTTPS only,
-  no credentials in the URL, no IP-literal, `localhost`, `.local` or `.internal` hosts, and Discord and Google Chat are restricted to
-  their official webhook hosts and paths. The HTTPS transport in `src/report/pinned-transport.ts` also resolves every hostname before
-  reserving a delivery and refuses it if any address is not globally routable (private, loopback, link-local, CGNAT, metadata,
-  documentation, multicast, mapped or translation ranges). At send time it resolves the hostname again and connects only to the vetted
-  address, while TLS still verifies the certificate for the hostname. It never follows redirects.
+Conceptual full-mission flow. Contract exploration can also run separately. Repair depends on evidence, approval and resource availability.
 
-Palette: background `#F5F6F8`, surface `#FFFFFF`, border `#DDE1E6`, text `#181B20`, accent `#A71930`, success `#16784C`,
-warning `#A66B14`, muted `#626B78`. The sigil above is generated from `investigatorSigil()`, and a test keeps the committed SVG
-identical to the code.
+[Read the architecture and trust boundaries](docs/ARCHITECTURE.md).
 
-## Development verification
+## Reliability by design
 
-Enable the pre-push gate once per clone:
+- **Approved scope:** pinned source and operator-reviewed invariants.
+- **Reproducibility:** isolated Docker experiments and repeatable evidence.
+- **Recovery:** durable task attempts, resource reservations and reconciliation.
+- **Independent verification:** candidate regression checks, challenge experiments and quality gates.
+- **Honest outcomes:** ambiguous, rejected, partial and failed work remains visible.
 
-```sh
+## Morning Verdict
+
+The Investigator Edition produces a self-contained HTML report and offline payloads for Discord, Google Chat, email and generic webhooks.
+
+Reports describe the observed findings, coverage, limitations and next human action. Rendering does not send notifications. Report integrity and reproduction can be checked against the mission ledger.
+
+[Generate and verify a report](docs/OPERATIONS.md#morning-verdict--investigator-edition)
+
+## Built for Night Shift
+
+| Integration | Role |
+| --- | --- |
+| Tirion | Model-assisted investigation and repair |
+| Omega | Durable scheduled mission execution |
+| SonarQube | Static-analysis evidence and quality gates |
+
+[Integration details and evidence boundaries](docs/INTEGRATIONS.md).
+
+## Evidence and benchmarks
+
+[SD-001](benchmarks/sd-001/README.md) demonstrates detection of a deliberately seeded behavioral defect that the existing upstream test suite misses. The published fixture reverses the seed deterministically. A separate operator-reported run used Tirion and a driver-created draft PR. The [evidence guide](docs/EVIDENCE.md#separate-live-runs) explains what each run demonstrated.
+
+[Read the benchmark and evidence guide](docs/EVIDENCE.md).
+
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Developer quick start](docs/QUICKSTART.md) | Installation, workflow selection, investigation inputs and troubleshooting |
+| [Configuration and authentication](docs/CONFIGURATION.md) | Mission schema, approval, role credentials and target preparation |
+| [Architecture](docs/ARCHITECTURE.md) | Components, execution flow and trust boundaries |
+| [Sponsor integrations](docs/INTEGRATIONS.md) | Tirion, Omega and SonarQube |
+| [Evidence and benchmarks](docs/EVIDENCE.md) | Public results and acceptance boundaries |
+| [Operator runbook](docs/OPERATIONS.md) | Production missions, recovery drills, reports and transport restrictions |
+| [Development verification](docs/OPERATIONS.md#development-verification) | Type checking, tests and pre-push checks |
+
+## Development
+
+```bash
+npm run typecheck
+npm test
 git config core.hooksPath .githooks
 ```
 
-`scripts/verify.sh` then runs before every push. It checks, in order:
-1. its own self-test;
-2. that tracked files have no uncommitted changes;
-3. strict type checking;
-4. a fresh build;
-5. the full test suite;
-6. whitespace in the commits being pushed;
-7. secret scanning (gitleaks) of the commits being pushed.
+## License
 
-Each check's own exit status decides. Output is shown only after the status is captured, so filtering output cannot hide a failure. Any failed check blocks the push. `bash scripts/verify.sh --self-test` proves the runner cannot be masked.
+MIT.
