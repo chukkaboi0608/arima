@@ -18,6 +18,11 @@ flowchart LR
   T --> V[Independent Judge]
   J -->|No eligible repair| L[(Ledger)]
   V --> L
+  C --> A[Adaptive G2 batches]
+  A --> D{Repeated failure?}
+  D -->|Yes| G[Independent G2 Judge]
+  D -->|No| L
+  G --> L
   C <--> L
   L --> M[Morning Verdict]
 ```
@@ -35,6 +40,12 @@ flowchart LR
 | Presentation | Offline reports and payloads | [report](../src/report) |
 
 White Red is source-aware; Black Red is limited to public contracts and interfaces. Their hypotheses are not authority. Operator-reviewed invariants and reproducible observations determine whether a behavioral finding is eligible for repair. The Judge is separate from the repair proposal.
+
+## Adaptive investigation
+
+In [the integrated implementation](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/g2/omega-source.ts), Omega can schedule G2 batches after structured exploration. Each batch uses prior outcomes to guide the next proposals. The executor checks citations and artifact identity, filters duplicates and runs accepted experiments twice in isolated containers. Duplicate checks are heuristic and cannot establish semantic equivalence for arbitrary programs.
+
+Only matching reproducible failures reach the G2 Judge. Its prompt includes the expected behavior, evidence, artifact and observations, and omits the investigator's hypothesis. G2 findings go to the report for human review. They cannot trigger Blue repairs. See [operator setup](OPERATIONS.md#adaptive-experiments-with-omega).
 
 ## Recovery and trust boundaries
 
