@@ -342,6 +342,14 @@ export interface ScheduledMissionOptions {
   /** Adaptive (AI-proposed) investigation, offered only after exploration and every post-exploration stage are done and
    * when none of its own tasks is outstanding. An empty batch ends the stage. */
   readonly adaptive?: Readonly<{ next: () => readonly ScheduledMissionTask[]; obligations?: () => readonly string[] }>;
+  /** Opt-in read-only monitoring, started only once normal investigation, exploration and every adaptive
+   * stage have cleanly exhausted. Receives the obligations recorded by the investigation and its own
+   * defer/stop reason; returns the monitoring stop reason and the obligations to carry into finalization.
+   * A non-empty result keeps the mission PARTIAL instead of COMPLETED. */
+  readonly nightWatch?: (context: Readonly<{
+    readonly priorObligations: readonly string[];
+    readonly investigationStopReason: string;
+  }>) => Promise<{ reason: string; obligations: readonly string[] }>;
   readonly resources: () => ResourceSnapshot;
   readonly readiness?: OvernightReadinessInput;
   readonly requireOvernightReadiness?: boolean;
@@ -646,6 +654,7 @@ export async function runScheduledMissionWorkflow(
               requestedState: MissionState,
               finalizeReason: string | null,
               deferReason: string | null,
+              extraObligations: readonly string[] = [],
             ): ScheduledMissionResult => {
               if (finalizeReason === 'human-stop' && canTransitionMissionState(current.state, 'STOPPING')) {
                 emitHeartbeat('STOPPING');
@@ -698,8 +707,8 @@ export async function runScheduledMissionWorkflow(
                 unattendedInterval,
                 providerBudgetOverrun: finalized.providerBudgetOverrun,
                 remainingRequests: finalized.remainingRequests,
-                ...((options.adaptive?.obligations?.() ?? []).length > 0
-                  ? { unmetObligations: [...(options.adaptive?.obligations?.() ?? [])] } : {}),
+                ...((unmet => unmet.length > 0 ? { unmetObligations: unmet } : {})(
+                  [...(options.adaptive?.obligations?.() ?? []), ...extraObligations])),
               });
               return finalized;
             };
@@ -1121,7 +1130,7 @@ export async function runScheduledMissionWorkflow(
             }
 
             await releaseHeld();
-            const cleanCompletion = finalizeReason === null &&
+            const investigationCleanExhaustion = finalizeReason === null &&
               (deferReason === null || deferReason === 'queue-empty') &&
               !scheduler.degraded &&
               !scheduler.providerBudgetOverrun &&
@@ -1129,10 +1138,19 @@ export async function runScheduledMissionWorkflow(
               scheduler.queueSize === 0 &&
               (options.adaptive === undefined ||
                 (adaptiveDone && (options.adaptive.obligations?.() ?? []).length === 0));
+            let watchObligations: readonly string[] = [];
+            if (options.nightWatch && investigationCleanExhaustion) {
+              const watch = await options.nightWatch({
+                priorObligations: options.adaptive?.obligations?.() ?? [],
+                investigationStopReason: deferReason ?? 'queue-empty',
+              });
+              watchObligations = watch.obligations;
+            }
+            const cleanCompletion = investigationCleanExhaustion && watchObligations.length === 0;
             const terminalState: MissionState = finalizeReason === 'human-stop'
               ? 'STOPPED'
               : (cleanCompletion ? 'COMPLETED' : 'PARTIAL');
-            outcome = finalizeSafely(terminalState, finalizeReason, deferReason);
+            outcome = finalizeSafely(terminalState, finalizeReason, deferReason, watchObligations);
             return { ok: true };
           } catch (error) {
             failure = { error };
