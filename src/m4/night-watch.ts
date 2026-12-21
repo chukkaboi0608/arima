@@ -1,75 +1,98 @@
 import type { LedgerStore, Mission } from '../ledger/store.js';
+import type { MissionConfig } from '../contracts/mission.js';
+import { FINALIZATION_RESERVE_MS, DEFAULT_RESOURCE_LIMITS, type ResourceSnapshot } from './scheduler.js';
+import { publicSonarRevisionReader } from '../m2/sonar-scout.js';
+import { scannerBaselineSha, baselinePins } from '../contracts/baseline-pins.js';
+import { setTimeout as sleep } from 'node:timers/promises';
 
-/** Read-only evidence returned by a trusted fixed-origin adapter. Persisted observations contain IDs only. */
-export type WatchObservation =
-  | Readonly<{ lane: 'github'; headSha: string }>
-  | Readonly<{ lane: 'sonar'; analysisId: string; gate: 'OK' | 'ERROR' | 'WARN' | 'NONE' }>;
+type Lane = 'github' | 'sonar';
+type Observation = { lane: Lane; status: 'initial' | 'changed' | 'unchanged'; headSha?: string; previousHeadSha?: string; analysisId?: string; previousAnalysisId?: string; gate?: string };
+type Failure = { lane: Lane; reason: string };
+export type WatchResult = { reason: string; obligations: readonly string[] };
+type Event = { seq: number; kind: string; payload: string | null; timestampUtc: string };
+type Clock = { now: () => number; mono: () => number; wait: (ms: number, signal?: AbortSignal) => Promise<void> };
+const defaultClock: Clock = { now: Date.now, mono: () => performance.now(), wait: async (ms, signal) => { await sleep(ms, undefined, { signal }); } };
+const PREFIX = 'night-watch.';
+const validSha = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{40}$/.test(s);
+const json = (e: Event): any => { try { return e.payload ? JSON.parse(e.payload) : null; } catch { return null; } };
 
-export interface WatchClock {
-  now(): number;
-  mono(): number;
-  wait(ms: number, signal?: AbortSignal): Promise<void>;
+async function append(store: LedgerStore, mission: Mission, kind: string, payload: unknown): Promise<void> {
+  const fresh = store.getMission(mission.id);
+  if (!fresh || fresh.seq !== mission.seq || fresh.baselineSha !== mission.baselineSha || fresh.deadlineUtc !== mission.deadlineUtc || fresh.configSha256 !== mission.configSha256) throw new Error('mission scope changed');
+  mission.seq = store.appendEvent(mission.id, mission.seq, kind, JSON.stringify(payload), { state: mission.state, checkpoint: mission.checkpoint });
 }
 
-const SHA = /^[a-f0-9]{40}$/;
-const ID = /^[A-Za-z0-9_-]{1,128}$/;
-const LIMIT = 84;
-
-function safeObservation(value: WatchObservation): boolean {
-  if (!value || typeof value !== 'object') return false;
-  return value.lane === 'github' ? SHA.test(value.headSha) : value.lane === 'sonar' &&
-    ID.test(value.analysisId) && ['OK', 'ERROR', 'WARN', 'NONE'].includes(value.gate);
+export function hasNightWatchStarted(store: LedgerStore, id: string): boolean {
+  return store.listEventsOfKinds(id, [PREFIX + 'start'], 0, 1).length > 0;
 }
 
-/** Event-backed, bounded slot bookkeeping. Intent is durable before a caller performs a GET. */
-export class NightWatchSource {
-  constructor(private readonly store: LedgerStore, private readonly mission: Mission) {}
-
-  private append(kind: string, payload: unknown): void {
-    const current = this.store.getMission(this.mission.id);
-    if (!current) throw new Error('Night Watch mission disappeared.');
-    this.store.appendEvent(current.id, current.seq, kind, JSON.stringify(payload),
-      { state: current.state, checkpoint: current.checkpoint });
-  }
-
-  events() {
-    return this.store.listEventsOfKinds(this.mission.id,
-      ['night-watch.started', 'night-watch.intent', 'night-watch.completed', 'night-watch.stopped'], 0, 1000);
-  }
-
-  start(stopReason: string, nextDueMs: number): void {
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(stopReason) || !Number.isSafeInteger(nextDueMs)) throw new Error('Invalid watch start.');
-    if (this.events().some(event => event.kind === 'night-watch.started')) return;
-    this.append('night-watch.started', { stopReason, nextDueUtc: new Date(nextDueMs).toISOString() });
-  }
-
-  begin(slot: number, dueMs: number): void {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= LIMIT || !Number.isSafeInteger(dueMs)) throw new Error('Watch slot cap reached.');
-    const events = this.events();
-    const completed = events.filter(event => event.kind === 'night-watch.completed').length;
-    const intents = events.filter(event => event.kind === 'night-watch.intent').length;
-    if (slot !== intents || intents !== completed) throw new Error('Watch slot is already pending or consumed.');
-    this.append('night-watch.intent', { slot, dueUtc: new Date(dueMs).toISOString() });
-  }
-
-  complete(slot: number, observations: readonly WatchObservation[], nextDueMs: number): void {
-    if (observations.length > 2 || observations.some(value => !safeObservation(value)) || !Number.isSafeInteger(nextDueMs)) {
-      throw new Error('Invalid watch observations.');
-    }
-    const intents = this.events().filter(event => event.kind === 'night-watch.intent');
-    const completed = this.events().filter(event => event.kind === 'night-watch.completed');
-    if (intents.length !== completed.length + 1 || JSON.parse(intents.at(-1)!.payload ?? 'null').slot !== slot) {
-      throw new Error('No matching watch intent.');
-    }
-    this.append('night-watch.completed', { slot, observations, nextDueUtc: new Date(nextDueMs).toISOString() });
-  }
-
-  stop(reason: string, obligations: readonly string[]): void {
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(reason) || obligations.length > 16 || obligations.some(x => !/^[a-z][a-z0-9-]{0,63}$/.test(x))) {
-      throw new Error('Invalid watch stop.');
-    }
-    this.append('night-watch.stopped', { reason, obligations });
-  }
+async function boundedGet(url: string, send: typeof fetch, signal: AbortSignal): Promise<any> {
+  const response = await send(url, { method: 'GET', redirect: 'error', credentials: 'omit', signal, headers: { accept: 'application/json', 'user-agent': 'Night-Watch' } });
+  if (!response.ok || response.redirected) throw new Error(`http-${response.status}`);
+  const length = Number(response.headers.get('content-length'));
+  if (Number.isFinite(length) && length > 65536) throw new Error('response-too-large');
+  if (!response.body) throw new Error('empty-response');
+  const reader = response.body.getReader(); let size = 0; const chunks: Uint8Array[] = [];
+  try { while (true) { const { done, value } = await reader.read(); if (done) break; size += value.byteLength; if (size > 65536) { await reader.cancel(); throw new Error('response-too-large'); } chunks.push(value); } } finally { reader.releaseLock(); }
+  try { return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))); } catch { throw new Error('invalid-json'); }
 }
 
-export const NIGHT_WATCH_SLOT_LIMIT = LIMIT;
+export async function runNightWatch(input: { store: LedgerStore; missionId: string; config: MissionConfig; resources: () => ResourceSnapshot; priorObligations: readonly string[]; investigationStopReason: string | null; signal?: AbortSignal; clock?: Clock; send?: typeof fetch }): Promise<WatchResult> {
+  const { store, missionId, config } = input; const clock = input.clock ?? defaultClock; const send = input.send ?? fetch;
+  let mission = store.getMission(missionId); const obligations = [...new Set(input.priorObligations)];
+  if (!mission) return { reason: 'mission-missing', obligations: [...obligations, 'night-watch:mission-missing'] };
+  const kinds = [PREFIX + 'start', PREFIX + 'intent', PREFIX + 'complete', PREFIX + 'missed', PREFIX + 'stop', PREFIX + 'gap', PREFIX + 'pulse', PREFIX + 'wait'];
+  const events = store.listEventsOfKinds(missionId, kinds, 0, 10000);
+  const priorStop = [...events].reverse().find(e => e.kind === PREFIX + 'stop');
+  if (priorStop) { const p = json(priorStop); return { reason: p?.reason ?? 'stopped', obligations: Array.isArray(p?.obligations) ? p.obligations : ['night-watch:invalid-stop'] }; }
+  const watch = config.nightWatch;
+  const sonarApproved = config.baselineSha === scannerBaselineSha && baselinePins[scannerBaselineSha]?.sonar?.project === config.sonarProjectKey;
+  const hasObjective = Boolean(watch?.upstreamBranch || (watch?.sonarBranch && sonarApproved));
+  const stop = async (reason: string, obligation?: string): Promise<WatchResult> => { if (obligation) obligations.push(obligation); const result = [...new Set(obligations)]; await append(store, mission!, PREFIX + 'stop', { reason, obligations: result, endedAtMs: clock.now() }); return { reason, obligations: result }; };
+  if (!watch || !hasObjective || !input.investigationStopReason) return stop('invalid-scope', 'night-watch:invalid-scope');
+  if (mission.baselineSha !== config.baselineSha || !Number.isFinite(Date.parse(mission.deadlineUtc))) return stop('scope-mismatch', 'night-watch:scope-mismatch');
+  const intervalMs = Math.max(60_000, Math.min(86_400_000, (watch.intervalMinutes ?? 60) * 60_000));
+  const startEvent = events.find(e => e.kind === PREFIX + 'start');
+  let cursor = startEvent ? json(startEvent) : null;
+  if (!cursor || !Number.isFinite(cursor.nextDueMs)) { const startedAtMs = clock.now(); cursor = { nextDueMs: startedAtMs, slot: 0, investigationStopReason: input.investigationStopReason, priorObligations: [...input.priorObligations], upstreamBranch: watch.upstreamBranch ?? null, sonarBranch: watch.sonarBranch ?? null, intervalMs, startedAtMs }; await append(store, mission, PREFIX + 'start', cursor); }
+  let slot = Number(cursor.slot) || 0; let nextDueMs = Number(cursor.nextDueMs);
+  const limit = Date.parse(mission.deadlineUtc) - FINALIZATION_RESERVE_MS;
+  const completions = events.filter(e => e.kind === PREFIX + 'complete').map(json).filter(Boolean);
+  const previous: Partial<Record<Lane, Observation>> = {};
+  for (const c of completions) for (const o of Array.isArray(c.observations) ? c.observations : []) if ((o.lane === 'github' || o.lane === 'sonar') && (o.headSha === undefined || validSha(o.headSha)) && (o.analysisId === undefined || typeof o.analysisId === 'string')) previous[o.lane] = o;
+  if (events.some(e => e.kind === PREFIX + 'missed')) obligations.push('night-watch:missed-polls');
+  let consecutiveFailures = 0;
+  while (slot < 84 && clock.now() < limit && !input.signal?.aborted) {
+    let now = clock.now();
+    if (now < nextDueMs) {
+      const waitMs = Math.min(nextDueMs - now, limit - now, 60_000); if (waitMs <= 0) break;
+      const fromMs = now, mono = clock.mono();
+      try { await clock.wait(waitMs, input.signal); } catch { break; }
+      now = clock.now(); const activeMs = clock.mono() - mono;
+      await append(store, mission, PREFIX + 'pulse', { fromMs, toMs: now, waitingMs: Math.max(0, activeMs) });
+      await append(store, mission, PREFIX + 'wait', { fromMs, toMs: now, waitingMs: Math.max(0, activeMs) });
+      if (now < fromMs || activeMs < 0 || Math.abs((now - fromMs) - activeMs) > Math.max(30_000, waitMs * .5)) { await append(store, mission, PREFIX + 'gap', { fromMs, toMs: now, reason: 'clock-discontinuity' }); obligations.push('night-watch:continuity-gap'); }
+      continue;
+    }
+    if (now - nextDueMs >= intervalMs) { const count = Math.floor((now - nextDueMs) / intervalMs); const firstSlot = slot; slot += count; nextDueMs += count * intervalMs; await append(store, mission, PREFIX + 'missed', { firstSlot, count, nextDueMs, reason: 'overdue' }); obligations.push('night-watch:missed-polls'); }
+    slot++; const dueMs = nextDueMs; const startedAtMs = clock.now(); await append(store, mission, PREFIX + 'intent', { slot, dueMs, startedAtMs });
+    const resource = input.resources();
+    if (resource.missionStorageBytes >= DEFAULT_RESOURCE_LIMITS.missionStorageBytes || resource.freeDiskBytes <= 0 || store.listUnresolved(missionId, '', 1).length) return stop('resource-or-unresolved', 'night-watch:resource-or-unresolved');
+    const controller = new AbortController(); const abort = () => controller.abort(); input.signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(() => controller.abort(), Math.max(0, limit - clock.now()));
+    const observations: Observation[] = []; const failures: Failure[] = [];
+    const attempt = async (lane: Lane, fn: () => Promise<Observation>) => { try { observations.push(await fn()); } catch (e) { failures.push({ lane, reason: e instanceof Error ? e.name === 'AbortError' ? 'aborted' : e.message.slice(0, 120) : 'read-failed' }); } };
+    try {
+      if (watch.upstreamBranch) await attempt('github', async () => { const d = await boundedGet(`https://api.github.com/repos/pytransitions/transitions/branches/${encodeURIComponent(watch.upstreamBranch!)}`, send, controller.signal); if (d?.name !== watch.upstreamBranch || !validSha(d?.commit?.sha)) throw new Error('invalid-upstream-scope'); const old = previous.github?.headSha; return { lane: 'github', status: !old ? 'initial' : old === d.commit.sha ? 'unchanged' : 'changed', headSha: d.commit.sha, ...(old ? { previousHeadSha: old } : {}) }; });
+      if (watch.sonarBranch && sonarApproved) await attempt('sonar', async () => { const snap = await publicSonarRevisionReader(config.sonarProjectKey!, mission!.deadlineUtc, send).snapshot(controller.signal); if (snap.branch !== watch.sonarBranch || snap.revision !== config.baselineSha || typeof snap.analysisId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(snap.analysisId)) throw new Error('invalid-sonar-scope'); const gate = await boundedGet(`https://sonarqube.us/api/qualitygates/project_status?analysisId=${encodeURIComponent(snap.analysisId)}`, send, controller.signal); const status = gate?.projectStatus?.status; if (!['OK', 'WARN', 'ERROR', 'NONE'].includes(status)) throw new Error('invalid-quality-gate'); const old = previous.sonar?.analysisId; return { lane: 'sonar', status: !old ? 'initial' : old === snap.analysisId ? 'unchanged' : 'changed', analysisId: snap.analysisId, ...(old ? { previousAnalysisId: old } : {}), gate: status }; });
+    } finally { clearTimeout(timer); input.signal?.removeEventListener('abort', abort); }
+    const endedAtMs = clock.now(); await append(store, mission, PREFIX + 'complete', { slot, nextDueMs: dueMs + intervalMs, observations, failures, startedAtMs, endedAtMs, activeMs: Math.max(0, clock.mono()) });
+    if (failures.length && observations.length === 0) { consecutiveFailures++; obligations.push('night-watch:poll-failed'); } else consecutiveFailures = 0;
+    if (consecutiveFailures >= 3) return stop('consecutive-read-failures');
+    nextDueMs = dueMs + intervalMs;
+  }
+  if (input.signal?.aborted) return stop('operator-stop', 'night-watch:interrupted');
+  if (slot >= 84) obligations.push('night-watch:slot-limit');
+  if (!completions.length && slot > 0) obligations.push('night-watch:no-observation');
+  return stop(slot >= 84 ? 'slot-limit' : 'deadline');
+}
