@@ -41,6 +41,7 @@ import { FINALIZATION_RESERVE_MS, M1_WORKER_STATES } from '../m4/scheduler.js';
 import { execBaselineDocker } from '../adapters/baseline-docker-exec.js';
 import { loadApprovedProfile } from '../g2/approval.js';
 import { g2AdaptiveSource, type G2AdaptiveLimits } from '../g2/omega-source.js';
+import { reconcileG2Containers } from '../g2/sandbox.js';
 import { preflightDiscoveryTirion, productionDiscoveryInvoker, type DiscoveryTirionInstallation } from '../local/production-discovery-tirion.js';
 import { writeMorningVerdictBundle } from './report.js';
 
@@ -293,6 +294,7 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       throw new Error('Property approval differs from the mission\'s recorded approval.');
     }
     if (origin === 'live' && (redEnabled || tasks.length || exploreSeed !== null)) {
+      if (values.has('--g2-profile')) await reconcileG2Containers({ store, missionId }, execBaselineDocker);
       const before = store.listUnresolved(missionId, '', 100);
       if (before.length) throw new Error('Mission has unresolved operations before discovery image staging.');
       image = await buildBaselineImage(workspace, signal, journal, pinnedSha);
