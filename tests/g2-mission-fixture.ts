@@ -61,7 +61,9 @@ export function setup() {
 }
 
 /** Stateful fake daemon; experiment outcomes come from the artifact's marker (HOLD, FAIL, FLAKY). */
-export function daemon(o: { hangOnExperimentStart?: number } = {}) {
+export function daemon(o: { hangOnExperimentStart?: number;
+  /** Controlled evidence: output captured from a real executed fixture, chosen by the artifact text. */
+  experimentOutput?: (artifact: string) => { stdout: string; exitCode: number } | undefined } = {}) {
   const containers = new Map<string, { argv: string[]; state: string; exit: number }>();
   const images = new Set<string>(); const log: string[] = []; let flaky = 0, experimentStarts = 0;
   const docker: G2Docker = async (command, args, options) => {
@@ -96,6 +98,8 @@ export function daemon(o: { hangOnExperimentStart?: number } = {}) {
         if (o.hangOnExperimentStart === experimentStarts) return new Promise<BaselineDockerExecResult>(() => undefined);
         const text = Buffer.from(options.stdin ?? new Uint8Array()).toString('utf8');
         if (text.includes('EMPTY')) return ok('', { exitCode: 0 });
+        const captured = o.experimentOutput?.(text);
+        if (captured) { c.exit = captured.exitCode; return ok(captured.stdout, { exitCode: captured.exitCode }); }
         const failing = text.includes('FAIL') || (text.includes('FLAKY') && flaky++ % 2 === 1);
         c.exit = failing ? 1 : 0; return ok(failing ? FAIL_TAP : HOLD_TAP, { exitCode: c.exit });
       }
