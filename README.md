@@ -7,7 +7,7 @@
 
 **Autonomous software reliability engineering.**
 
-*Every finding challenged. Every repair proven.*
+*Investigate behavior. Reproduce failures. Review the evidence.*
 
 [![CI](https://github.com/chukkaboi0608/arima/actions/workflows/arima.yml/badge.svg?branch=main)](https://github.com/chukkaboi0608/arima/actions/workflows/arima.yml)
 ![Node](https://img.shields.io/badge/Node.js-22.24.0-339933)
@@ -73,10 +73,11 @@ This runs the development test suite, not a live overnight mission.
 | --- | --- | --- |
 | Configuration validation | `preflight` | Mission configuration and matching approval |
 | Behavioral exploration | `investigate` | Supported target profile, staged artifacts, reviewed contracts |
+| Model-proposed experiments | `g2 investigate` | Pinned execution profile, matching approval and a sandboxed target |
 | Full mission | `run-mission` | Approved scope, baseline, private ledger and configured role tools |
 | Evidence rendering | `report edition` | Existing mission ledger |
 
-ARIMA is currently an operator-configured research prototype. It does not yet offer a zero-configuration investigation of arbitrary repositories. See the [operator runbook](docs/OPERATIONS.md) for production commands, prerequisites, recovery and reporting. Start with the [developer onboarding guide](docs/QUICKSTART.md) for command templates, prerequisites and troubleshooting. A complete fresh-machine mission walkthrough is still pending validation.
+ARIMA is currently an operator-configured research prototype. It does not yet offer a zero-configuration investigation of arbitrary repositories. See the [operator runbook](docs/OPERATIONS.md) for production commands, prerequisites, recovery and reporting. Start with the [developer onboarding guide](docs/QUICKSTART.md) for command templates, prerequisites and troubleshooting. For adaptive batches, use the [Omega setup guide](docs/OPERATIONS.md#adaptive-experiments-with-omega) with the linked revision of `main`.
 
 ## Supported targets & current scope
 
@@ -87,6 +88,8 @@ ARIMA is designed around a repository-independent investigation engine, with tar
 | PyTransitions | Behavioral exploration, controlled seeded-defect reproduction and local repair verification |
 | python-semver | Generic behavioral investigation, adaptive exploration and live crash recovery |
 
+**Example investigation.** If a callback starts a second transition, does it run immediately or wait in a queue? ARIMA can check that question against an approved property. With adaptive G2 enabled, Omega also schedules new experiments informed by earlier results. The [Morning Verdict](#morning-verdict) records what ran and why investigation stopped.
+
 ### Onboarding a new repository
 
 New targets currently require a reproducible build and execution environment, a compatible target adapter, defined interfaces for exploration and operator-approved behavioral contracts. Once configured, ARIMA can investigate within its approved scope and resource budget.
@@ -94,7 +97,7 @@ New targets currently require a reproducible build and execution environment, a 
 ### Capability maturity
 
 - **Validated:** Behavioral exploration on the targets above, including bounded live recovery and controlled seeded-defect experiments.
-- **Implemented, acceptance ongoing:** Full-mission model-assisted repair and remote evidence-bound quality-gate verification. Complete live repair acceptance and a qualifying overnight mission are not yet claimed.
+- **Integrated on main.** Omega can schedule adaptive G2 batches. Confirmed G2 findings go to human review. Only eligible repair paths can invoke Blue. A qualifying overnight run remains unverified here.
 - **Roadmap:** Zero-configuration onboarding of arbitrary repositories, broader language and environment support, and automated contract discovery and preparation with operator approval.
 
 Defect discovery is not guaranteed. Unexplored behavior is not certified as correct. A planted-defect benchmark does not establish discovery of a naturally occurring upstream bug.
@@ -156,7 +159,7 @@ Reports describe the observed findings, coverage, limitations and next human act
 
 ## Evidence and benchmarks
 
-[SD-001](benchmarks/sd-001/README.md) demonstrates detection of a deliberately seeded behavioral defect that the existing upstream test suite misses. Its candidate is a deterministic fixture reversal, not an autonomous model repair; the remote gate was not verified.
+[SD-001](benchmarks/sd-001/README.md) demonstrates detection of a deliberately seeded behavioral defect that the existing upstream test suite misses. The published fixture reverses the seed deterministically. A separate operator-reported run used Tirion and a driver-created draft PR. The [evidence guide](docs/EVIDENCE.md#separate-live-runs) explains what each run demonstrated.
 
 [Read the benchmark and evidence guide](docs/EVIDENCE.md).
 
