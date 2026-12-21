@@ -53,7 +53,7 @@ export function projectNightWatch(events: readonly Event[], totalWallMs: number 
   if (!startEvent) return undefined;
   const start = payload(startEvent);
   if (!start) return undefined;
-  const stopEvent = events.findLast(event => event.kind === 'night-watch.stop');
+  const stopEvent = [...events].reverse().find(event => event.kind === 'night-watch.stop');
   const observations = [];
   const gaps = [];
   let missedChecks = 0, scheduledWaitingMs = 0, activeMonitoringMs = 0, providerFailures = 0, humanInterventions = 0;
