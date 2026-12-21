@@ -43,6 +43,7 @@ import { loadApprovedProfile } from '../g2/approval.js';
 import { g2AdaptiveSource, type G2AdaptiveLimits } from '../g2/omega-source.js';
 import { reconcileG2Containers } from '../g2/sandbox.js';
 import { preflightDiscoveryTirion, productionDiscoveryInvoker, type DiscoveryTirionInstallation } from '../local/production-discovery-tirion.js';
+import { hasNightWatchStarted, runNightWatch } from '../m4/night-watch.js';
 import { writeMorningVerdictBundle } from './report.js';
 
 const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -236,6 +237,29 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
   let adaptive: ReturnType<typeof g2AdaptiveSource> | undefined;
   let repairVerdict: Verdict | null = null;
   try {
+    if (config.nightWatch && hasNightWatchStarted(store, missionId)) {
+      const watchLedgerBytes = () => ['', '-wal', '-shm'].reduce((sum, suffix) => {
+        try { return sum + statSync(ledgerPath + suffix).size; } catch { return sum; }
+      }, 0) + ['', '-wal', '-shm'].reduce((sum, suffix) => {
+        try { return sum + statSync(journalPath + suffix).size; } catch { return sum; }
+      }, 0);
+      const watchFreeDisk = () => { const s = statfsSync(dirname(ledgerPath)); return Number(s.bavail) * Number(s.bsize); };
+      const watchResources = () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0,
+        missionStorageBytes: watchLedgerBytes(), freeDiskBytes: watchFreeDisk() });
+      const scheduled = await runScheduledMissionWorkflow(store, pins, config, {
+        origin, tasks: [], taskJournal, signal: signal ?? new AbortController().signal,
+        resources: watchResources,
+        nightWatch: ({ priorObligations, investigationStopReason }) => runNightWatch({
+          store, missionId, config, resources: watchResources, priorObligations, investigationStopReason,
+          signal: signal ?? new AbortController().signal,
+        }),
+      });
+      const { readiness: _watchReadiness, findings: watchFindings, degradedIntervals: _watchDegraded,
+        providerFailureDecisions: _watchProviderFailures, ...watchSummary } = scheduled;
+      return { missionId, origin, phase: 'scheduled', state: scheduled.terminalState,
+        scheduled: { ...watchSummary, adjudications: watchFindings.length, readinessBlockers: scheduled.readiness?.blockers ?? [] },
+        repairVerdict: null, report: report() };
+    }
     await reconcileOwnedImageLifetimes(store, missionId, signal);
     const journal: BaselineJournalBinding = Object.freeze({ missionId, journal: Object.freeze<BaselineJournal>({
       recordIntent(operation, descriptor) { store.recordIntent(missionId, store.getMission(missionId)!.seq, operation, descriptor); },
@@ -477,6 +501,10 @@ export async function runMissionCli(args: readonly string[], signal?: AbortSigna
       ...(adaptive ? { adaptive: { next: () => adaptive!.next(), obligations: () => adaptive!.obligations() } } : {}),
       resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0, missionStorageBytes: ledgerBytes(),
         freeDiskBytes: freeDisk() }),
+      ...(config.nightWatch ? { nightWatch: ({ priorObligations, investigationStopReason }: { priorObligations: readonly string[]; investigationStopReason: string }) =>
+        runNightWatch({ store, missionId, config, resources: () => ({ activeExperimentContainers: 0, activeRepairWorkers: 0,
+          missionStorageBytes: ledgerBytes(), freeDiskBytes: freeDisk() }), priorObligations, investigationStopReason,
+          signal: signal ?? new AbortController().signal }) } : {}),
       ...(readiness ? { readiness, requireOvernightReadiness: true } : {}),
       ...(guided ? { memory: { schemaVersion: 1, invariants: guided.invariants, knownFindingFingerprints: [], rejectedPaths: [] } } : {}),
       ...(image && heldImageOperationIds.length ? { heldImageOperationIds, releaseHeldImages: releaseImage } : {}),
