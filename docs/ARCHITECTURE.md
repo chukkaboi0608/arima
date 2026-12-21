@@ -43,9 +43,15 @@ White Red is source-aware; Black Red is limited to public contracts and interfac
 
 ## Adaptive investigation
 
-In [the integrated implementation](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/g2/omega-source.ts), Omega can schedule G2 batches after structured exploration. Each batch uses prior outcomes to guide the next proposals. The executor checks citations and artifact identity, filters duplicates and runs accepted experiments twice in isolated containers. Duplicate checks are heuristic and cannot establish semantic equivalence for arbitrary programs.
+In [the integrated implementation](https://github.com/chukkaboi0608/arima/blob/17750a3433b2079e4a8a68476f6e395422453280/src/g2/omega-source.ts), Omega can schedule G2 batches after structured exploration. Each batch uses prior outcomes to guide the next proposals. The executor checks citations and artifact identity, filters duplicates and runs accepted experiments twice in isolated containers. Duplicate checks are heuristic and cannot establish semantic equivalence for arbitrary programs.
 
 Only matching reproducible failures reach the G2 Judge. Its prompt includes the expected behavior, evidence, artifact and observations, and omits the investigator's hypothesis. G2 findings go to the report for human review. They cannot trigger Blue repairs. See [operator setup](OPERATIONS.md#adaptive-experiments-with-omega).
+
+## When the queue empties
+
+On resume, Omega may encounter a repair task that already finished. If polling made progress and a work source remains open, the scheduler polls again so pending G2 work can continue. Before reporting completion, the [G2 source](../src/g2/omega-source.ts) checks the stop record, started batches, accepted experiments, observations and unresolved operations. See [how to interpret the result](OPERATIONS.md#resume-and-interpret-results).
+
+The [planned monitoring phase](NIGHT-WATCH.md) would begin only after investigation stops and an approved watch objective remains. It would preserve the original stop reason.
 
 ## Recovery and trust boundaries
 

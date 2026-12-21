@@ -98,6 +98,7 @@ New targets currently require a reproducible build and execution environment, a 
 
 - **Validated:** Behavioral exploration on the targets above, including bounded live recovery and controlled seeded-defect experiments.
 - **Integrated on main.** Omega can schedule adaptive G2 batches. Confirmed G2 findings go to human review. Only eligible repair paths can invoke Blue. A qualifying overnight run remains unverified here.
+- **Planned.** [Night Watch](docs/NIGHT-WATCH.md) would monitor approved sources after investigation ends and report scheduled waits separately from active work.
 - **Roadmap:** Zero-configuration onboarding of arbitrary repositories, broader language and environment support, and automated contract discovery and preparation with operator approval.
 
 Defect discovery is not guaranteed. Unexplored behavior is not certified as correct. A planted-defect benchmark does not establish discovery of a naturally occurring upstream bug.
@@ -161,7 +162,7 @@ Reports describe the observed findings, coverage, limitations and next human act
 
 [SD-001](benchmarks/sd-001/README.md) demonstrates detection of a deliberately seeded behavioral defect that the existing upstream test suite misses. The published fixture reverses the seed deterministically. A separate operator-reported run used Tirion and a driver-created draft PR. The [evidence guide](docs/EVIDENCE.md#separate-live-runs) explains what each run demonstrated.
 
-[Read the benchmark and evidence guide](docs/EVIDENCE.md).
+[Review the integrated PyTransitions results](docs/EVIDENCE.md#integrated-pytransitions-runs) to see why a completed run can still leave recovery untested.
 
 
 ## Documentation
@@ -173,6 +174,7 @@ Reports describe the observed findings, coverage, limitations and next human act
 | [Architecture](docs/ARCHITECTURE.md) | Components, execution flow and trust boundaries |
 | [Sponsor integrations](docs/INTEGRATIONS.md) | Tirion, Omega and SonarQube |
 | [Evidence and benchmarks](docs/EVIDENCE.md) | Public results and acceptance boundaries |
+| [Night Watch design](docs/NIGHT-WATCH.md) | Proposed monitoring scope, recovery and time accounting |
 | [Operator runbook](docs/OPERATIONS.md) | Production missions, recovery drills, reports and transport restrictions |
 | [Development verification](docs/OPERATIONS.md#development-verification) | Type checking, tests and pre-push checks |
 
