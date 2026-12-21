@@ -19,7 +19,7 @@ const SUITES = {
       from: "if (snapshot.recovery.evidence?.status === 'successful') return 'recovered';",
       to: "if (snapshot.degradedPeriods.length > 0) return 'recovered';", tests: ["morning-verdict"] },
     { id: "partial-obligations-omitted", file: "src/report/morning-verdict.ts",
-      from: "unmetObligations: [...new Set(rawObligations)],",
+      from: "...(rawObligations.length ? { unmetObligations: [...new Set(rawObligations)] } : {}),",
       to: "unmetObligations: [],", tests: ["morning-verdict"] },
   ],
   'g2-omega': [

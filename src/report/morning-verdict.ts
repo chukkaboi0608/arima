@@ -666,14 +666,16 @@ export function readMorningVerdict(
       const obligation = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/u;
       const rawObligations = f.unmetObligations ?? [];
       if (!Array.isArray(rawObligations) || !rawObligations.every(value => matches(value, obligation))) return invalid();
+      const investigationStopReason = reason(f.investigationStopReason ?? (g2StopEvent ? object(g2StopEvent.payload).reason : null));
+      const monitoringStopReason = reason(f.monitoringStopReason ?? (watchStopEvent ? object(watchStopEvent.payload).reason : null));
       finish = {
         event: Number(finalizedEvent.seq),
         terminalState: String(f.terminalState),
         finalizeReason: reason(f.finalizeReason),
         deferReason: reason(f.deferReason),
-        investigationStopReason: reason(f.investigationStopReason ?? (g2StopEvent ? object(g2StopEvent.payload).reason : null)),
-        monitoringStopReason: reason(f.monitoringStopReason ?? (watchStopEvent ? object(watchStopEvent.payload).reason : null)),
-        unmetObligations: [...new Set(rawObligations)],
+        ...(investigationStopReason ? { investigationStopReason } : {}),
+        ...(monitoringStopReason ? { monitoringStopReason } : {}),
+        ...(rawObligations.length ? { unmetObligations: [...new Set(rawObligations)] } : {}),
         unattended,
       };
     }
