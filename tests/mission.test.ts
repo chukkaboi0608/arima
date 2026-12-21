@@ -138,6 +138,23 @@ test('rejects deviations from the mission policy even when the bytes are approve
   rejects(undefined, undefined, NaN);
 });
 
+test('accepts only a bounded, concrete Night Watch objective in the approved bytes', linux, t => {
+  const { config, configPath, approvalPath, sign, rejects } = fixture(t);
+  const watch = { upstreamBranch: 'master', intervalMinutes: 15 };
+  sign(JSON.stringify({ ...config, nightWatch: watch }));
+  assert.deepEqual(preflight(configPath, approvalPath, now).nightWatch, watch);
+  for (const invalid of [
+    { upstreamBranch: 'https://example.test/repo' }, { upstreamBranch: '../main' },
+    { upstreamBranch: 'main..evil' }, { upstreamBranch: '-flag' }, { upstreamBranch: 'a//b' },
+    { upstreamBranch: 'main', extra: true }, { upstreamBranch: 'main', intervalMinutes: 4 },
+    { upstreamBranch: 'main', intervalMinutes: 61 }, { sonarBranch: 'main' },
+    { upstreamBranch: 'master', sonarBranch: 'm1-baseline' }, { upstreamBranch: '' }, { upstreamBranch: 'main!' },
+  ]) {
+    sign(JSON.stringify({ ...config, nightWatch: invalid }));
+    rejects();
+  }
+});
+
 test('rejects Git metadata and leading-dash components in both relative path lists', linux, t => {
   const { config, sign, rejects } = fixture(t);
   for (const field of ['publicContractPaths', 'allowedPaths'] as const) {

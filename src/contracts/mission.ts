@@ -27,6 +27,16 @@ export interface MissionConfig {
   readonly inference?: Partial<RuntimeInferenceConfig>;
   /** Base-only attestation from the authenticated operator scanner workflow. */
   readonly verifiedBaseScan?: VerifiedBaseScan;
+  /** Opts into read-only Night Watch for pytransitions/transitions; this is a concrete upstream repo, never a URL. */
+  readonly nightWatch?: NightWatchConfig;
+}
+
+export interface NightWatchConfig {
+  /** Branch/ref in the pinned upstream pytransitions/transitions repository. */
+  readonly upstreamBranch?: string;
+  /** Branch in the already-pinned scanner project; never selects a project or baseline. */
+  readonly sonarBranch?: string;
+  readonly intervalMinutes?: number;
 }
 
 export interface VerifiedBaseScan {
@@ -56,7 +66,7 @@ const CONFIG_KEYS = [
   'allowedPaths', 'testProfile', 'deadlineUtc', 'requestLimit', 'concurrency',
   'paidInr', 'publish', 'sonarRegion', 'sonarProjectKey', 'sonarOrganization',
 ] as const satisfies readonly (keyof MissionConfig)[];
-const OPTIONAL_CONFIG_KEYS = ['inference', 'dataClassification', 'verifiedBaseScan'] as const satisfies readonly (keyof MissionConfig)[];
+const OPTIONAL_CONFIG_KEYS = ['inference', 'dataClassification', 'verifiedBaseScan', 'nightWatch'] as const satisfies readonly (keyof MissionConfig)[];
 
 function reject(): never {
   throw new Error('Invalid mission preflight.');
@@ -107,6 +117,21 @@ function futureUtc(value: unknown, nowMs: number): value is string {
 
 function positive(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max;
+}
+
+function validNightWatch(value: unknown): value is NightWatchConfig {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  const keys = Object.keys(row);
+  if (!keys.length || keys.some(key => !['upstreamBranch', 'sonarBranch', 'intervalMinutes'].includes(key))) return false;
+  const ref = (v: unknown) => typeof v === 'string' && v.length <= 128 && !v.includes('..') &&
+    v.split('/').every(part => /^[A-Za-z0-9_][A-Za-z0-9._-]*(?![\s\S])/u.test(part) &&
+      !part.endsWith('.') && !part.endsWith('.lock'));
+  return (Object.hasOwn(row, 'upstreamBranch') || Object.hasOwn(row, 'sonarBranch')) &&
+    (row.upstreamBranch === undefined || ref(row.upstreamBranch)) &&
+    (row.sonarBranch === undefined || row.sonarBranch === 'm1-baseline') &&
+    (row.intervalMinutes === undefined || (typeof row.intervalMinutes === 'number' && Number.isInteger(row.intervalMinutes) &&
+      row.intervalMinutes >= 5 && row.intervalMinutes <= 60));
 }
 
 function validBaseScan(value: unknown): value is VerifiedBaseScan {
@@ -200,6 +225,7 @@ export function preflightWithPins(configPath: string, approvalPath: string, nowM
         !matches(config.sonarProjectKey, /^(?=[A-Za-z0-9_.:-]*[A-Za-z_.:-])[A-Za-z0-9_.:-]{1,400}(?![\s\S])/) ||
         !matches(config.sonarOrganization, /^[a-z0-9](?:[a-z0-9-]{0,253}[a-z0-9])?(?![\s\S])/) ||
         (Object.hasOwn(config, 'inference') && !validInference(config.inference)) ||
+        (Object.hasOwn(config, 'nightWatch') && (!validNightWatch(config.nightWatch) || (config.nightWatch.sonarBranch !== undefined && baselineSha !== scannerBaselineSha))) ||
         (Object.hasOwn(config, 'verifiedBaseScan') &&
           (baselineSha !== scannerBaselineSha || !validBaseScan(config.verifiedBaseScan))) ||
         (config.dataClassification !== undefined && config.dataClassification !== 'private' &&
