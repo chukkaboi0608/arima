@@ -67,11 +67,30 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
   let slot = Number(cursor.slot) || 0; let nextDueMs = Number(cursor.nextDueMs);
   obligations.push(...(Array.isArray(cursor.priorObligations) ? cursor.priorObligations : []));
   const limit = Date.parse(mission.deadlineUtc) - FINALIZATION_RESERVE_MS;
-  const completions = events.filter(e => e.kind === PREFIX + 'complete').map(json).filter(Boolean);
-  const missedEvents = events.filter(e => e.kind === PREFIX + 'missed').map(json).filter(Boolean);
-  const intents = events.filter(e => e.kind === PREFIX + 'intent').map(json).filter(Boolean);
-  const lastIntent = intents.at(-1); const lastFinished = [...completions, ...missedEvents].map(x => x?.seq ?? 0).reduce((a, b) => Math.max(a, b), 0);
-  if (lastIntent && Number(lastIntent.seq ?? 0) > lastFinished) { slot = Number(lastIntent.slot) || slot; nextDueMs = Number(lastIntent.dueMs) + intervalMs; await append(store, mission, PREFIX + 'missed', { slot, count: 1, nextDueMs, reason: 'orphan-intent' }); obligations.push('night-watch:missed-polls'); }
+  const completionEvents = events.filter(e => e.kind === PREFIX + 'complete');
+  const missedRawEvents = events.filter(e => e.kind === PREFIX + 'missed');
+  const pulseEvents = events.filter(e => e.kind === PREFIX + 'pulse');
+  const intentEvents = events.filter(e => e.kind === PREFIX + 'intent');
+  const completions = completionEvents.map(json).filter(Boolean);
+  const missedEvents = missedRawEvents.map(json).filter(Boolean);
+  const checkpoints = [...pulseEvents, ...missedRawEvents]
+    .map(e => ({ seq: e.seq, payload: json(e) }))
+    .filter((c): c is { seq: number; payload: { slot: unknown; nextDueMs: unknown } } => c.payload !== null);
+  const lastCheckpoint = checkpoints.reduce<typeof checkpoints[number] | null>(
+    (best, c) => (!best || c.seq > best.seq) ? c : best, null);
+  if (lastCheckpoint && Number.isFinite(lastCheckpoint.payload.slot) && Number.isFinite(lastCheckpoint.payload.nextDueMs)) {
+    slot = Number(lastCheckpoint.payload.slot); nextDueMs = Number(lastCheckpoint.payload.nextDueMs);
+  }
+  const lastIntentEvent = intentEvents.at(-1);
+  const lastSettledSeq = Math.max(0, ...completionEvents.map(e => e.seq), ...missedRawEvents.map(e => e.seq));
+  if (lastIntentEvent && lastIntentEvent.seq > lastSettledSeq) {
+    const p = json(lastIntentEvent);
+    if (p && Number.isFinite(p.slot) && Number.isFinite(p.dueMs)) {
+      slot = Number(p.slot); nextDueMs = Number(p.dueMs) + intervalMs;
+      await append(store, mission, PREFIX + 'missed', { slot, count: 1, nextDueMs, reason: 'orphan-intent' });
+      obligations.push('night-watch:missed-polls');
+    }
+  }
   const previous: Partial<Record<Lane, Observation>> = {};
   for (const c of completions) for (const o of Array.isArray(c.observations) ? c.observations : []) if ((o.lane === 'github' || o.lane === 'sonar') && (o.headSha === undefined || validSha(o.headSha)) && (o.analysisId === undefined || typeof o.analysisId === 'string')) previous[o.lane as Lane] = o;
   if (events.some(e => e.kind === PREFIX + 'missed')) obligations.push('night-watch:missed-polls');
