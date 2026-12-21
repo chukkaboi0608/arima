@@ -45,7 +45,7 @@ interaction features and must not repeat an experiment structure already explore
 
 ## Adaptive experiments with Omega
 
-These options describe [run-mission at 0033d2d](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/cli/run-mission.ts). Build from that revision or a compatible version of main. An older checkout of the documentation branch may lack these options.
+These options describe [run-mission at 17750a3](https://github.com/chukkaboi0608/arima/blob/17750a3433b2079e4a8a68476f6e395422453280/src/cli/run-mission.ts). Build from that revision or a compatible version of main.
 
 Use `investigate` for reviewed contracts and `g2 investigate` for a standalone model-proposed experiment run. To schedule adaptive batches alongside structured exploration, extend the production `run-mission` command above. Standalone runs have separate evidence and do not extend a mission's unattended interval.
 
@@ -78,13 +78,32 @@ Append `"${g2_args[@]}"` to the command. Set `G2_AUTH_SOURCE` to the configured 
 
 ### Check the budget
 
-The [approval loader](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/g2/approval.ts) accepts at most 2,048 G2 containers. The signed scope and configured limits can be smaller. Include environment setup and recovery in the estimate. Four batches of two experiments run twice require up to 16 experiment containers before setup.
+The [approval loader](https://github.com/chukkaboi0608/arima/blob/17750a3433b2079e4a8a68476f6e395422453280/src/g2/approval.ts) accepts at most 2,048 G2 containers. The signed scope and configured limits can be smaller. Include environment setup and recovery in the estimate. Four batches of two experiments run twice require up to 16 experiment containers before setup.
 
-The [adaptive scheduler](https://github.com/chukkaboi0608/arima/blob/0033d2d82eb9b555ad084e36e6de382d465a5bee/src/g2/omega-source.ts) checks `requestsPerCall × (1 + maxExperimentsPerBatch)` against the approval's per-batch `maxRequests`. With two requests per call and two experiments, allow six requests per batch for the investigator and up to two Judge calls. Four batches can therefore require 24 requests. Budget other roles separately within the mission's total request limit. Check shared provider quotas before launch. A per-batch approval alone cannot enforce a daily quota.
+The [adaptive scheduler](https://github.com/chukkaboi0608/arima/blob/17750a3433b2079e4a8a68476f6e395422453280/src/g2/omega-source.ts) checks `requestsPerCall × (1 + maxExperimentsPerBatch)` against the approval's per-batch `maxRequests`. With two requests per call and two experiments, allow six requests per batch for the investigator and up to two Judge calls. Four batches can therefore require 24 requests. Budget other roles separately within the mission's total request limit. Check shared provider quotas before launch. A per-batch approval alone cannot enforce a daily quota.
+
+### Python observation contract
+
+The Python launcher executes the artifact as a script. Call every case explicitly. Catch failures per case, print one numbered TAP result per case to standard output, then print the plan. Exit with status 0 if every case passes and 1 if any fails. Put a deterministic, indented `error:` line of at most 300 characters immediately below each failure.
+
+Example output from a controlled failing case (exit 1):
+
+```text
+TAP version 13
+not ok 1 - example_transition
+  error: AssertionError: expected ready, observed idle
+1..1
+```
+
+A TAP header in the script cannot establish that a test ran. Check both executions. Matching failures with valid nonzero exits can reach the independent Judge. Empty output or a failure paired with exit 0 is an infrastructure outcome. See the [controlled Python tests](../tests/g2-python-failure.test.ts).
 
 ### Resume and interpret results
 
 Resume with the same ledger, mission identity, property selection and G2 configuration. Reconcile interrupted work before continuing. An interrupted experiment stays recorded and uncertain calls are never replayed. Check the G2 section of the report for rejected proposals, duplicates, completed experiments and the recorded stop reason. Three consecutive batches without a novel accepted experiment end adaptive exploration. A recovery drill demonstrates restart behavior and cannot establish uninterrupted overnight execution.
+
+Read the scheduler stop reason, G2 stop reason and terminal state separately. For example, `queue-empty` can coexist with `batch-limit` and a `PARTIAL` result. Check the finalization record's `unmetObligations` if the report omits the explanation. An entry such as `observation-incomplete:exp-example` identifies the experiment to inspect.
+
+To verify recovery, match the interruption to the resumed mission and show which pending work continued. A clean resource inventory alone proves cleanup. If no interruption occurred, record recovery as untested.
 
 ## Morning Verdict — Investigator Edition
 
