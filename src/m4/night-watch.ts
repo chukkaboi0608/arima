@@ -26,8 +26,14 @@ export function hasNightWatchStarted(store: LedgerStore, id: string): boolean {
   return store.listEventsOfKinds(id, [PREFIX + 'start'], 0, 1).length > 0;
 }
 
-async function boundedGet(url: string, send: typeof fetch, signal: AbortSignal): Promise<any> {
-  const response = await send(url, { method: 'GET', redirect: 'error', credentials: 'omit', signal, headers: { accept: 'application/json', 'user-agent': 'Night-Watch' } });
+async function boundedGet(url: string, send: typeof fetch, signal: AbortSignal, deadlineMs: number, clock: Clock): Promise<any> {
+  if (signal.aborted || clock.now() >= deadlineMs) throw new Error('deadline');
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, Math.min(10_000, Math.max(0, deadlineMs - clock.now())));
+  let response: Response;
+  try { response = await send(url, { method: 'GET', redirect: 'error', credentials: 'omit', signal: controller.signal, headers: { accept: 'application/json', 'user-agent': 'Night-Watch' } }); } finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
   if (!response.ok || response.redirected) throw new Error(`http-${response.status}`);
   const length = Number(response.headers.get('content-length'));
   if (Number.isFinite(length) && length > 65536) throw new Error('response-too-large');
@@ -42,22 +48,30 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
   let mission = store.getMission(missionId); const obligations = [...new Set(input.priorObligations)];
   if (!mission) return { reason: 'mission-missing', obligations: [...obligations, 'night-watch:mission-missing'] };
   const kinds = [PREFIX + 'start', PREFIX + 'intent', PREFIX + 'complete', PREFIX + 'missed', PREFIX + 'stop', PREFIX + 'gap', PREFIX + 'pulse', PREFIX + 'wait'];
-  const events = store.listEventsOfKinds(missionId, kinds, 0, 10000);
+  const events = store.listEventsOfKinds(missionId, kinds, 0, 1000);
   const priorStop = [...events].reverse().find(e => e.kind === PREFIX + 'stop');
   if (priorStop) { const p = json(priorStop); return { reason: p?.reason ?? 'stopped', obligations: Array.isArray(p?.obligations) ? p.obligations : ['night-watch:invalid-stop'] }; }
   const watch = config.nightWatch;
   const sonarApproved = config.baselineSha === scannerBaselineSha && baselinePins[scannerBaselineSha]?.sonar?.project === config.sonarProjectKey;
   const hasObjective = Boolean(watch?.upstreamBranch || (watch?.sonarBranch && sonarApproved));
+  if (watch?.sonarBranch && !sonarApproved) return stop('invalid-scope', 'night-watch:invalid-scope');
   const stop = async (reason: string, obligation?: string): Promise<WatchResult> => { if (obligation) obligations.push(obligation); const result = [...new Set(obligations)]; await append(store, mission!, PREFIX + 'stop', { reason, obligations: result, endedAtMs: clock.now() }); return { reason, obligations: result }; };
   if (!watch || !hasObjective || !input.investigationStopReason) return stop('invalid-scope', 'night-watch:invalid-scope');
   if (mission.baselineSha !== config.baselineSha || !Number.isFinite(Date.parse(mission.deadlineUtc))) return stop('scope-mismatch', 'night-watch:scope-mismatch');
-  const intervalMs = Math.max(60_000, Math.min(86_400_000, (watch.intervalMinutes ?? 60) * 60_000));
+  const cadence = watch.intervalMinutes ?? 15;
+  if (!Number.isInteger(cadence) || cadence < 5 || cadence > 60) return stop('invalid-cadence', 'night-watch:invalid-cadence');
+  const intervalMs = cadence * 60_000;
   const startEvent = events.find(e => e.kind === PREFIX + 'start');
   let cursor = startEvent ? json(startEvent) : null;
   if (!cursor || !Number.isFinite(cursor.nextDueMs)) { const startedAtMs = clock.now(); cursor = { nextDueMs: startedAtMs, slot: 0, investigationStopReason: input.investigationStopReason, priorObligations: [...input.priorObligations], upstreamBranch: watch.upstreamBranch ?? null, sonarBranch: watch.sonarBranch ?? null, intervalMs, startedAtMs }; await append(store, mission, PREFIX + 'start', cursor); }
   let slot = Number(cursor.slot) || 0; let nextDueMs = Number(cursor.nextDueMs);
+  obligations.push(...(Array.isArray(cursor.priorObligations) ? cursor.priorObligations : []));
   const limit = Date.parse(mission.deadlineUtc) - FINALIZATION_RESERVE_MS;
   const completions = events.filter(e => e.kind === PREFIX + 'complete').map(json).filter(Boolean);
+  const missedEvents = events.filter(e => e.kind === PREFIX + 'missed').map(json).filter(Boolean);
+  const intents = events.filter(e => e.kind === PREFIX + 'intent').map(json).filter(Boolean);
+  const lastIntent = intents.at(-1); const lastFinished = [...completions, ...missedEvents].map(x => x?.seq ?? 0).reduce((a, b) => Math.max(a, b), 0);
+  if (lastIntent && Number(lastIntent.seq ?? 0) > lastFinished) { slot = Number(lastIntent.slot) || slot; nextDueMs = Number(lastIntent.dueMs) + intervalMs; await append(store, mission, PREFIX + 'missed', { slot, count: 1, nextDueMs, reason: 'orphan-intent' }); obligations.push('night-watch:missed-polls'); }
   const previous: Partial<Record<Lane, Observation>> = {};
   for (const c of completions) for (const o of Array.isArray(c.observations) ? c.observations : []) if ((o.lane === 'github' || o.lane === 'sonar') && (o.headSha === undefined || validSha(o.headSha)) && (o.analysisId === undefined || typeof o.analysisId === 'string')) previous[o.lane] = o;
   if (events.some(e => e.kind === PREFIX + 'missed')) obligations.push('night-watch:missed-polls');
@@ -66,30 +80,33 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
     let now = clock.now();
     if (now < nextDueMs) {
       const waitMs = Math.min(nextDueMs - now, limit - now, 60_000); if (waitMs <= 0) break;
-      const fromMs = now, mono = clock.mono();
+      const fromMs = now, monoStart = clock.mono();
       try { await clock.wait(waitMs, input.signal); } catch { break; }
-      now = clock.now(); const activeMs = clock.mono() - mono;
-      await append(store, mission, PREFIX + 'pulse', { fromMs, toMs: now, waitingMs: Math.max(0, activeMs) });
-      await append(store, mission, PREFIX + 'wait', { fromMs, toMs: now, waitingMs: Math.max(0, activeMs) });
-      if (now < fromMs || activeMs < 0 || Math.abs((now - fromMs) - activeMs) > Math.max(30_000, waitMs * .5)) { await append(store, mission, PREFIX + 'gap', { fromMs, toMs: now, reason: 'clock-discontinuity' }); obligations.push('night-watch:continuity-gap'); }
+      now = clock.now(); const activeMs = clock.mono() - monoStart; const utcElapsed = now - fromMs;
+      const gap = utcElapsed < 0 || activeMs < 0 || Math.abs(utcElapsed - activeMs) >= 30_000 || utcElapsed > waitMs + 30_000 || activeMs > waitMs + 30_000;
+      if (gap) { await append(store, mission, PREFIX + 'gap', { fromMs, toMs: now, reason: 'possible-suspension-or-clock-change' }); obligations.push('night-watch:continuity-gap'); }
+      else await append(store, mission, PREFIX + 'wait', { fromMs, toMs: now, waitingMs: activeMs });
       continue;
     }
-    if (now - nextDueMs >= intervalMs) { const count = Math.floor((now - nextDueMs) / intervalMs); const firstSlot = slot; slot += count; nextDueMs += count * intervalMs; await append(store, mission, PREFIX + 'missed', { firstSlot, count, nextDueMs, reason: 'overdue' }); obligations.push('night-watch:missed-polls'); }
-    slot++; const dueMs = nextDueMs; const startedAtMs = clock.now(); await append(store, mission, PREFIX + 'intent', { slot, dueMs, startedAtMs });
+    if (now - nextDueMs >= intervalMs) { const count = Math.floor((now - nextDueMs) / intervalMs); const firstSlot = slot; slot += count; nextDueMs += count * intervalMs; await append(store, mission, PREFIX + 'missed', { firstSlot, count, slot, nextDueMs, reason: 'overdue' }); obligations.push('night-watch:missed-polls'); }
+    if (slot >= 84) break;
     const resource = input.resources();
-    if (resource.missionStorageBytes >= DEFAULT_RESOURCE_LIMITS.missionStorageBytes || resource.freeDiskBytes <= 0 || store.listUnresolved(missionId, '', 1).length) return stop('resource-or-unresolved', 'night-watch:resource-or-unresolved');
+    if (resource.missionStorageBytes >= DEFAULT_RESOURCE_LIMITS.maxMissionStorageBytes || resource.freeDiskBytes < DEFAULT_RESOURCE_LIMITS.minFreeDiskBytes || store.listUnresolved(missionId, '', 1).length) return stop('resource-or-unresolved', 'night-watch:resource-or-unresolved');
+    slot++; const dueMs = nextDueMs; const startedAtMs = clock.now(); await append(store, mission, PREFIX + 'intent', { slot, dueMs, startedAtMs });
     const controller = new AbortController(); const abort = () => controller.abort(); input.signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => controller.abort(), Math.max(0, limit - clock.now()));
-    const observations: Observation[] = []; const failures: Failure[] = [];
-    const attempt = async (lane: Lane, fn: () => Promise<Observation>) => { try { observations.push(await fn()); } catch (e) { failures.push({ lane, reason: e instanceof Error ? e.name === 'AbortError' ? 'aborted' : e.message.slice(0, 120) : 'read-failed' }); } };
+    const observations: Observation[] = []; const failures: Failure[] = []; const monoStart = clock.mono();
+    const attempt = async (lane: Lane, fn: () => Promise<Observation>) => { try { observations.push(await fn()); } catch (e) { failures.push({ lane, reason: e instanceof Error && e.name === 'AbortError' ? 'aborted' : 'read-failed' }); } };
     try {
-      if (watch.upstreamBranch) await attempt('github', async () => { const d = await boundedGet(`https://api.github.com/repos/pytransitions/transitions/branches/${encodeURIComponent(watch.upstreamBranch!)}`, send, controller.signal); if (d?.name !== watch.upstreamBranch || !validSha(d?.commit?.sha)) throw new Error('invalid-upstream-scope'); const old = previous.github?.headSha; return { lane: 'github', status: !old ? 'initial' : old === d.commit.sha ? 'unchanged' : 'changed', headSha: d.commit.sha, ...(old ? { previousHeadSha: old } : {}) }; });
-      if (watch.sonarBranch && sonarApproved) await attempt('sonar', async () => { const snap = await publicSonarRevisionReader(config.sonarProjectKey!, mission!.deadlineUtc, send).snapshot(controller.signal); if (snap.branch !== watch.sonarBranch || snap.revision !== config.baselineSha || typeof snap.analysisId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(snap.analysisId)) throw new Error('invalid-sonar-scope'); const gate = await boundedGet(`https://sonarqube.us/api/qualitygates/project_status?analysisId=${encodeURIComponent(snap.analysisId)}`, send, controller.signal); const status = gate?.projectStatus?.status; if (!['OK', 'WARN', 'ERROR', 'NONE'].includes(status)) throw new Error('invalid-quality-gate'); const old = previous.sonar?.analysisId; return { lane: 'sonar', status: !old ? 'initial' : old === snap.analysisId ? 'unchanged' : 'changed', analysisId: snap.analysisId, ...(old ? { previousAnalysisId: old } : {}), gate: status }; });
+      if (watch.upstreamBranch) await attempt('github', async () => { const d = await boundedGet(`https://api.github.com/repos/pytransitions/transitions/branches/${encodeURIComponent(watch.upstreamBranch!)}`, send, controller.signal, limit, clock); if (d?.name !== watch.upstreamBranch || !validSha(d?.commit?.sha)) throw new Error('invalid-upstream-scope'); const old = previous.github?.headSha; return { lane: 'github', status: !old ? 'initial' : old === d.commit.sha ? 'unchanged' : 'changed', headSha: d.commit.sha, ...(old ? { previousHeadSha: old } : {}) }; });
+      if (watch.sonarBranch && sonarApproved) await attempt('sonar', async () => { const snap = await publicSonarRevisionReader(config.sonarProjectKey!, mission!.deadlineUtc, send).snapshot(controller.signal); if (snap.branch !== watch.sonarBranch || snap.revision !== config.baselineSha || typeof snap.analysisId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(snap.analysisId)) throw new Error('invalid-sonar-scope'); const gate = await boundedGet(`https://sonarqube.us/api/qualitygates/project_status?analysisId=${encodeURIComponent(snap.analysisId)}`, send, controller.signal, limit, clock); const status = gate?.projectStatus?.status; if (!['OK', 'WARN', 'ERROR', 'NONE'].includes(status)) throw new Error('invalid-quality-gate'); const old = previous.sonar?.analysisId; return { lane: 'sonar', status: !old ? 'initial' : old === snap.analysisId ? 'unchanged' : 'changed', analysisId: snap.analysisId, ...(old ? { previousAnalysisId: old } : {}), gate: status }; });
     } finally { clearTimeout(timer); input.signal?.removeEventListener('abort', abort); }
-    const endedAtMs = clock.now(); await append(store, mission, PREFIX + 'complete', { slot, nextDueMs: dueMs + intervalMs, observations, failures, startedAtMs, endedAtMs, activeMs: Math.max(0, clock.mono()) });
+    const endedAtMs = clock.now(); await append(store, mission, PREFIX + 'complete', { slot, nextDueMs: dueMs + intervalMs, observations, failures, startedAtMs, endedAtMs, activeMs: Math.max(0, clock.mono() - monoStart) });
+    for (const o of observations) previous[o.lane as Lane] = o;
     if (failures.length && observations.length === 0) { consecutiveFailures++; obligations.push('night-watch:poll-failed'); } else consecutiveFailures = 0;
     if (consecutiveFailures >= 3) return stop('consecutive-read-failures');
     nextDueMs = dueMs + intervalMs;
+    cursor.slot = slot; cursor.nextDueMs = nextDueMs; await append(store, mission, PREFIX + 'pulse', { slot, nextDueMs });
   }
   if (input.signal?.aborted) return stop('operator-stop', 'night-watch:interrupted');
   if (slot >= 84) obligations.push('night-watch:slot-limit');
