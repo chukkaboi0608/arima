@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { projectNightWatch, type NightWatchProjection } from './night-watch.js';\nimport { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { hashBaselineEvidence, type ProductionBaselineProof } from '../adapters/omega.js';
@@ -322,6 +322,7 @@ export interface MorningVerdictSnapshot {
     } | null;
   } | null;
   readonly providerDiagnostic?: ProviderDiagnosticRecord;
+  readonly nightWatch?: NightWatchProjection;
 }
 
 export interface MorningVerdictArtifacts {
@@ -607,7 +608,8 @@ export function readMorningVerdict(
     let g2Interrupted = false;
     let hostSuspensionRecorded = false;
     for (const event of events) {
-      if (event.kind === 'mission.host-suspension') hostSuspensionRecorded = true;
+      if (event.kind === 'mission.host-suspension' ||
+          (event.kind === 'night-watch.gap' && object(event.payload).reason === 'host-suspension')) hostSuspensionRecorded = true;
       if (event.kind === 'mission.task-recovery') {
         const payload = object(event.payload);
         if (typeof payload.operationId === 'string' &&
@@ -680,6 +682,7 @@ export function readMorningVerdict(
       };
     }
     const wallElapsedMs = startUtc && endUtc ? Math.max(0, Date.parse(endUtc) - Date.parse(startUtc)) : null;
+    const nightWatch = projectNightWatch(events, wallElapsedMs);
 
     const degradedPeriods: DegradedPeriod[] = [];
     for (const ev of events) {
@@ -972,6 +975,7 @@ export function readMorningVerdict(
       'Accepted for human review never means merged; auto-merge is prohibited.',
       'Actual incremental cash spend is unknown when provider billing is not reported.',
       'Continuous activity is never inferred between recorded ledger events.',
+    ...(nightWatch ? ['Night Watch operational time can include evidenced scheduled waiting and does not establish official qualification.'] : []),
       'Hashes detect accidental inconsistency only, not host-administrator tampering.',
     ];
     if (hasBehavioral && events.some(e => e.kind === 'benchmark.seeded')) {
@@ -1051,6 +1055,7 @@ export function readMorningVerdict(
       red,
       finish,
       ...(diagnostic ? { providerDiagnostic: diagnostic } : {}),
+      ...(nightWatch ? { nightWatch } : {}),
     };
     return snapshot;
   } finally {
@@ -1163,9 +1168,43 @@ export function renderMissionOutcome(snapshot: MorningVerdictSnapshot): string {
     .map(line => '<p>' + escapeHtml(line) + '</p>').join('');
 }
 
+export function nightWatchLines(snapshot: MorningVerdictSnapshot): readonly string[] {
+  const watch = snapshot.nightWatch;
+  if (!watch) return [];
+  const durations = [
+    ['Wall elapsed', watch.totalWallMs], ['Longest operational interval', watch.longestOperationalMs],
+    ['Active investigation', watch.activeInvestigationMs], ['Active monitoring', watch.activeMonitoringMs],
+    ['Scheduled waiting', watch.scheduledWaitingMs], ['Ledger finalization', watch.finalizationMs],
+  ] as const;
+  return [
+    'Investigation closed at ' + watch.startedUtc + (watch.investigationStopReason ? ' (' + watch.investigationStopReason + ').' : '.'),
+    'Approved watch targets: ' + [
+      ...(watch.upstreamBranch ? ['PyTransitions upstream ' + watch.upstreamBranch] : []),
+      ...(watch.sonarBranch ? ['Sonar fork analysis on ' + watch.sonarBranch + ' for baseline ' + snapshot.baselineSha] : []),
+    ].join('; ') + '. Check interval ' + formatDuration(watch.intervalMs) + '.',
+    ...durations.map(([label, value]) => label + ': ' + (value === null ? 'unmeasured' : formatDuration(value)) + '.'),
+    'Completed checks ' + watch.completedChecks + '. Changed ' + watch.changedObservations + ', unchanged ' + watch.unchangedObservations +
+      ', missed ' + watch.missedChecks + ', provider failures ' + watch.providerFailures + ', human interventions ' + watch.humanInterventions + '.',
+    ...watch.gaps.map(gap => gap.occurredUtc + ' · continuity gap (' + (gap.reason ?? 'unexplained') + ').'),
+    ...watch.observations.map(row => row.observedUtc + ' · check ' + row.slot + ' · ' +
+      [...row.facts.map(fact => fact.lane + ' ' + fact.status + (
+        fact.lane === 'github' ? ' ' + (fact.previousHeadSha && fact.status === 'changed' ? fact.previousHeadSha + ' → ' : '') + fact.headSha :
+          ' ' + fact.analysisId + ', gate ' + fact.gate
+      )), ...row.failures.map(failure => failure.lane + ' ' + failure.reason)].join(', ')),
+    ...(watch.endedUtc ? ['Monitoring stopped at ' + watch.endedUtc + ' (' + (watch.stopReason ?? 'reason not recorded') + ').'] : []),
+  ];
+}
+
+export function renderNightWatch(snapshot: MorningVerdictSnapshot): string {
+  if (!snapshot.nightWatch) return '';
+  return '<section class="card" aria-label="Night Watch"><h2>Night Watch</h2>' +
+    nightWatchLines(snapshot).map(line => '<p>' + escapeHtml(line) + '</p>').join('') + '</section>';
+}
+
 export function verdictNextAction(snapshot: MorningVerdictSnapshot): string {
   if (snapshot.recovery.unresolvedOperations > 0) return snapshot.recovery.instructions;
   if (snapshot.finish?.unmetObligations?.length) return 'Review the outstanding obligations and preserve their evidence before authorizing any retry.';
+  if (snapshot.nightWatch?.changedObservations) return 'Review changed monitoring evidence. Any new investigation requires its own approved baseline.';
   return snapshot.humanReviewQueue[0]?.nextAction ?? snapshot.recovery.instructions;
 }
 
@@ -1228,6 +1267,7 @@ export function renderMorningVerdict(
     unattendedLine,
     ...finishLines,
     recoveryLine,
+    ...nightWatchLines(snapshot),
     verdict ? `Latest verdict: ${verdict.decision} (${verdict.reason}), candidate ${verdict.headSha ?? 'unavailable'}.` : (hasBehavioral ? `Behavioural repair verdict: ${behavioralSummary}.` : 'Verdict pending.'),
     ...(candidate?.sealed && candidate.generator === 'tirion' ? ['Tirion generated the candidate and the broker sealed it locally.'] : []),
     baseline ? `Baseline Docker: ${baseline.passed} passed, ${baseline.failed} failed, ${baseline.skipped} skipped. Proof ${baseline.evidenceSha256}.` :
@@ -1470,6 +1510,7 @@ textarea{width:100%;min-height:11rem;background:#0B1220;color:var(--text);border
   ${renderMissionOutcome(snapshot)}
 </section>
 
+${renderNightWatch(snapshot)}
 <section class="card" id="cases">
   <h2>Case files</h2>
   ${caseHtml}
