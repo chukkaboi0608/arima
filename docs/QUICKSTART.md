@@ -2,19 +2,23 @@
 
 [Back to ARIMA](../README.md) · [Operator runbook](OPERATIONS.md)
 
+Prefer a guided setup? Copy the [local demo prompt](../README.md#try-arima-with-a-coding-agent) into a coding agent with terminal access.
+
 ## 1. Install and verify locally
 
-Use a Linux shell (WSL with Docker integration is an option on Windows), Git, Node.js 22.24.0 and npm. Docker is needed for isolated target execution.
+Use a Linux shell (WSL with Docker integration is an option on Windows), Git, Python 3, Node.js 22.24.0 and npm. Docker is needed for isolated target execution.
 
 ```sh
 git clone https://github.com/chukkaboi0608/arima.git
 cd arima
+python3 --version
 node --version
 npm --version
 npm ci
 npm run typecheck
 npm run build
 node dist/src/cli/index.js --help
+node --test dist/tests/g2-python-failure.test.js
 npm test
 ```
 
