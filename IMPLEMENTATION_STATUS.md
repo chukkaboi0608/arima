@@ -118,14 +118,53 @@ risk: `local/m1-sonar` is fully contained in `origin/main` already (stale, safe 
 not touch. Pushing this branch to `origin/main` is a plain fast-forward, not a merge or force-push.
 
 ### Not done this session (explicitly out of scope / lower priority per the human's own ordering)
-- The 7-hour unattended mission approval package and short acceptance proposal the original
-  authorization asked to have *prepared for review* (explicitly: no live mission or recurring remote
-  monitoring authorized by that instruction). Not started this session — flagged for the human's
-  return rather than guessed at, since it requires their review before anything in it could be acted
-  on anyway.
 - Independent verification against the PRD's own N/R/F/H0x requirement IDs — none apply to Night
   Watch directly (see scope note above); not re-checked against the full matrix for regressions
   given the change's size and the mutation/regression evidence already gathered.
 
-### Next task
+### Next task (superseded — see "Acceptance and submission-prep" below)
 Push `tirion/night-watch` to `origin/main` (fast-forward). Nothing else blocks it.
+
+## Night Watch acceptance & submission-prep (2026-12-22, follow-up session)
+
+**Status:** paper preparation complete; nothing live has been run.
+
+### Commit verified
+Pushed Night Watch to `origin/main` as `8d8e28e3f352a61c5d269129e40b0c6fcc33ee5d`. CI run 50968613636
+(`tests` job 157348232265, `sonar` job 157349792007) succeeded. Independently re-queried the Sonar
+quality-gate API directly (not just trusting CI) for analysis `16057c2b-8d9d-4f7a-b8bd-83ea28f6886c`,
+revision `8d8e28e3f3...`: gate **OK**, all 6 new-code conditions OK. No gate failure; nothing to
+diagnose.
+
+While preparing this, found `origin/main` had moved (a parallel `docs/night-watch-and-g2-evidence`
+push, docs-only, no file overlap with this work) — merged it with a plain `git merge` (ort strategy,
+zero conflicts), re-verified, then pushed as a fast-forward.
+
+### Bounded acceptance proposal and seven-hour mission package
+Written to `.nemesis/approvals/night-watch-bounded-acceptance-proposal-2026-12-22.md` and
+`.nemesis/approvals/night-watch-seven-hour-mission-package-2026-12-22.md` (private, gitignored, 0600,
+not signed, nothing live started). Grounded in live, read-only queries made while preparing them:
+upstream `pytransitions/transitions` `master` HEAD is `bd42b38f3627e6bca7274fb4d9af2e105f75da7c`
+(= `upstreamBaselineSha`, unchanged since pinning); the scanner fork's Sonar branch `m1-baseline` has
+an analysis at `a4f4d815ea3cc7715e73e15a26852c22a179794e` (= `scannerBaselineSha`), gate OK — so the
+Sonar objective was kept in the proposal rather than dropped. Reference mission: `live-accept-b1`
+(COMPLETED, same baseline pin; already terminal, so the proposal defines a new mission rather than
+reopening it). Full pass/fail criteria for all 5 required tests (transition, ≥2 checks, accurate
+report, deadline stop, interrupt/resume no-replay) are in the bounded-acceptance file.
+
+### Documentation correction
+`docs/NIGHT-WATCH.md`, `README.md`, `docs/ARCHITECTURE.md` and `docs/EVIDENCE.md` called Night Watch
+"planned"/"proposed"; corrected to describe it as implemented and test-covered, explicit that no live
+run has been reviewed yet. Checked for stale command/flag references (none existed; Night Watch has
+no CLI flag, only a `nightWatch` config object, already documented correctly). Done on branch
+`docs/night-watch-shipped`, `scripts/verify.sh` passed, fast-forward-merged to `origin/main` as
+`a3a31c1831ea4ac43e2785daa89ab8da177785b8`, no `Co-Authored-By` trailer per standing instruction.
+
+### Blockers
+None found for the submission deadline. The bounded acceptance run and the 7-hour mission itself
+still require the operator's explicit approval and signature — neither is authorized by this
+preparation work.
+
+### Next task
+Operator reviews and (if accepted) signs `night-watch-bounded-acceptance-proposal-2026-12-22.md`,
+runs it, reviews its logs, then does the same for the seven-hour package.
