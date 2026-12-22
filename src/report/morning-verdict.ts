@@ -665,11 +665,12 @@ export function readMorningVerdict(
         };
       }
       const g2StopEvent = latestFirst.find(event => event.kind === 'g2.stopped');
-      const watchStopEvent = latestFirst.find(event => event.kind === 'night-watch.stopped');
+      const watchStartEvent = latestFirst.find(event => event.kind === 'night-watch.start');
+      const watchStopEvent = latestFirst.find(event => event.kind === 'night-watch.stop');
       const obligation = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/u;
       const rawObligations = f.unmetObligations ?? [];
       if (!Array.isArray(rawObligations) || !rawObligations.every(value => matches(value, obligation))) return invalid();
-      const investigationStopReason = reason(f.investigationStopReason ?? (g2StopEvent ? object(g2StopEvent.payload).reason : null));
+      const investigationStopReason = reason(f.investigationStopReason ?? (g2StopEvent ? object(g2StopEvent.payload).reason : null) ?? (watchStartEvent ? object(watchStartEvent.payload).investigationStopReason : null));
       const monitoringStopReason = reason(f.monitoringStopReason ?? (watchStopEvent ? object(watchStopEvent.payload).reason : null));
       finish = {
         event: Number(finalizedEvent.seq),

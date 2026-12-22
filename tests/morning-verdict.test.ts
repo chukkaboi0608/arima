@@ -61,6 +61,34 @@ test('Morning Verdict uses stable ledger facts, holds unknown attempts and block
   assert.match(unsafe.markdown, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/u);
 });
 
+test('Morning Verdict reads the real night-watch.stop event and falls back to night-watch.start.investigationStopReason', t => {
+  const root = mkdtempSync(join(tmpdir(), 'arima-report-nightwatch-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const missionId = 'night-watch-stop-reason-fixture';
+  const { ledger, store } = createFixtureLedger(root, missionId);
+  try {
+    const checkpoint = { state: 'COMPLETED', checkpoint: null } as const;
+    store.appendEvent(missionId, 0, 'night-watch.start', JSON.stringify({
+      nextDueMs: 0, slot: 0, investigationStopReason: 'queue-empty', priorObligations: [],
+      upstreamBranch: 'master', sonarBranch: 'm1-baseline', intervalMs: 300000, startedAtMs: 0,
+    }), checkpoint);
+    store.appendEvent(missionId, 1, 'night-watch.stop', JSON.stringify({
+      reason: 'deadline', obligations: [], endedAtMs: 1500000,
+    }), checkpoint);
+    store.appendEvent(missionId, 2, 'mission.finalized', JSON.stringify({
+      terminalState: 'COMPLETED', finalizeReason: null, deferReason: 'queue-empty',
+    }), checkpoint);
+  } finally { store.close(); }
+  const projection = readMorningVerdict(ledger, missionId);
+  assert.equal(projection.finish?.investigationStopReason, 'queue-empty');
+  assert.equal(projection.finish?.monitoringStopReason, 'deadline');
+  const rendered = renderMorningVerdict(projection);
+  assert.match(rendered.markdown, /Investigation stop reason queue-empty\./u);
+  assert.match(rendered.markdown, /Monitoring stop reason deadline\./u);
+  assert.doesNotMatch(rendered.markdown, /Investigation stop reason not recorded/u);
+  assert.doesNotMatch(rendered.markdown, /Monitoring stop reason not recorded/u);
+});
+
 test('R01-R03 & R08: design system tokens, offline self-containment, print rules, clipboard fallback, and <5s render', t => {
   const root = mkdtempSync(join(tmpdir(), 'arima-report-ds-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
