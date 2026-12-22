@@ -76,6 +76,11 @@ function makeClock(startMs: number) {
   return { now: () => t, mono: () => t, wait: async (ms: number) => { t += ms; } };
 }
 
+function makeOmegaClock(startMs: number) {
+  let utc = startMs, mono = 0;
+  return { nowMs: () => { const v = utc; utc += 10; return v; }, monotonicMs: () => { const v = mono; mono += 10; return v; } };
+}
+
 test('disabled Night Watch (no nightWatch config) stops immediately with invalid-scope and makes no network call', async t => {
   const { store, missionId, config } = setupMission(t);
   assert.equal(hasNightWatchStarted(store, missionId), false);
@@ -257,7 +262,7 @@ test('omega: an opt-in nightWatch callback keeps the mission PARTIAL and surface
   const mission = store.getMission(missionId)!;
   const pins: MissionPins = { id: mission.id, configSha256: mission.configSha256, baselineSha: mission.baselineSha, deadlineUtc: mission.deadlineUtc };
   const result = await runScheduledMissionWorkflow(store, pins, config, {
-    origin: 'simulated', tasks: [], resources: () => HEALTHY_RESOURCES,
+    origin: 'simulated', tasks: [], resources: () => HEALTHY_RESOURCES, clock: makeOmegaClock(START_MS),
     nightWatch: async () => ({ reason: 'deadline', obligations: ['night-watch:no-observation'] }),
   });
   assert.equal(result.terminalState, 'PARTIAL');
@@ -271,7 +276,7 @@ test('omega: an absent nightWatch callback leaves clean-exhaustion COMPLETED beh
   const mission = store.getMission(missionId)!;
   const pins: MissionPins = { id: mission.id, configSha256: mission.configSha256, baselineSha: mission.baselineSha, deadlineUtc: mission.deadlineUtc };
   const result = await runScheduledMissionWorkflow(store, pins, config, {
-    origin: 'simulated', tasks: [], resources: () => HEALTHY_RESOURCES,
+    origin: 'simulated', tasks: [], resources: () => HEALTHY_RESOURCES, clock: makeOmegaClock(START_MS),
   });
   assert.equal(result.terminalState, 'COMPLETED');
 });
