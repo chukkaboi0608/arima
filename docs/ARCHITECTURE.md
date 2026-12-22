@@ -51,7 +51,7 @@ Only matching reproducible failures reach the G2 Judge. Its prompt includes the 
 
 On resume, Omega may encounter a repair task that already finished. If polling made progress and a work source remains open, the scheduler polls again so pending G2 work can continue. Before reporting completion, the [G2 source](../src/g2/omega-source.ts) checks the stop record, started batches, accepted experiments, observations and unresolved operations. See [how to interpret the result](OPERATIONS.md#resume-and-interpret-results).
 
-The [planned monitoring phase](NIGHT-WATCH.md) would begin only after investigation stops and an approved watch objective remains. It would preserve the original stop reason.
+The [monitoring phase](NIGHT-WATCH.md) begins only after investigation stops and an approved watch objective remains; it preserves the original stop reason. It is implemented and test-covered; no live monitoring run has been reviewed yet.
 
 ## Recovery and trust boundaries
 

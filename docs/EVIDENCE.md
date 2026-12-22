@@ -31,7 +31,7 @@ These operator-reported results describe [engine a44adf7](https://github.com/chu
 | A · uninterrupted | Four batches proposed eight experiments. Five were accepted and produced ten complete TAP observations. Four held. One printed a failure but exited 0, leaving the mission `PARTIAL`. | The mismatch prevented Judge review. The longest recorded unattended segment was 7.8 minutes. |
 | B · recovery attempt | Only the first batch ran experiments. Six later proposals failed citation checks. G2 stopped at `novelty-exhausted`. The scheduler recorded `COMPLETED` with a blocked M2 verdict. | The planned interruption never fired. The host gap was excluded from continuity. A recovery headline cannot establish a successful restart. |
 
-The [Python regression tests](../tests/g2-python-failure.test.ts) exercise controlled failures through classification and Judge handling. Neither run demonstrates live adjudication on the corrected engine or six hours of continuous operation. [Night Watch](NIGHT-WATCH.md) describes a proposed monitoring workflow separately.
+The [Python regression tests](../tests/g2-python-failure.test.ts) exercise controlled failures through classification and Judge handling. Neither run demonstrates live adjudication on the corrected engine or six hours of continuous operation. [Night Watch](NIGHT-WATCH.md) describes the implemented monitoring workflow separately; it has regression and mutation coverage but no reviewed live run.
 
 ## How to read evidence
 

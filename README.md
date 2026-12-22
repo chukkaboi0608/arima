@@ -127,7 +127,7 @@ New targets currently require a reproducible build and execution environment, a 
 
 - **Validated:** Behavioral exploration on the targets above, including bounded live recovery and controlled seeded-defect experiments.
 - **Integrated on main.** Omega can schedule adaptive G2 batches. Confirmed G2 findings go to human review. Only eligible repair paths can invoke Blue. A qualifying overnight run remains unverified here.
-- **Planned.** [Night Watch](docs/NIGHT-WATCH.md) would monitor approved sources after investigation ends and report scheduled waits separately from active work.
+- **Implemented, unverified live.** [Night Watch](docs/NIGHT-WATCH.md) monitors approved sources after investigation ends and reports scheduled waits separately from active work. Regression- and mutation-tested; no live monitoring run has been reviewed yet.
 - **Roadmap:** Zero-configuration onboarding of arbitrary repositories, broader language and environment support, and automated contract discovery and preparation with operator approval.
 
 Defect discovery is not guaranteed. Unexplored behavior is not certified as correct. A planted-defect benchmark does not establish discovery of a naturally occurring upstream bug.
@@ -203,7 +203,7 @@ Reports describe the observed findings, coverage, limitations and next human act
 | [Architecture](docs/ARCHITECTURE.md) | Components, execution flow and trust boundaries |
 | [Sponsor integrations](docs/INTEGRATIONS.md) | Tirion, Omega and SonarQube |
 | [Evidence and benchmarks](docs/EVIDENCE.md) | Public results and acceptance boundaries |
-| [Night Watch design](docs/NIGHT-WATCH.md) | Proposed monitoring scope, recovery and time accounting |
+| [Night Watch design](docs/NIGHT-WATCH.md) | Implemented monitoring scope, recovery and time accounting; live status unverified |
 | [Operator runbook](docs/OPERATIONS.md) | Production missions, recovery drills, reports and transport restrictions |
 | [Development verification](docs/OPERATIONS.md#development-verification) | Type checking, tests and pre-push checks |
 

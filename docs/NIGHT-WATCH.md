@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Architecture](ARCHITECTURE.md) · [Evidence](EVIDENCE.md)
 
-**Proposed as of [17750a3](https://github.com/chukkaboi0608/arima/commit/17750a3433b2079e4a8a68476f6e395422453280).** That revision has no Night Watch launch option. The [operator runbook](OPERATIONS.md) covers the available workflows.
+**Implemented as of [8d8e28e](https://github.com/chukkaboi0608/arima/commit/8d8e28e3f352a61c5d269129e40b0c6fcc33ee5d)** (`src/m4/night-watch.ts`, wired into `src/adapters/omega.ts` and `src/cli/run-mission.ts`, reported via `src/report/night-watch.ts`). Enable it with `nightWatch: { upstreamBranch?, sonarBranch?, intervalMinutes? }` in the mission's `--config` JSON. Regression- and mutation-tested (`tests/night-watch.test.ts`, the `night-watch` suite in `scripts/mutation-check.mjs`); **no live monitoring run has been started or reviewed yet** — see the bounded-acceptance and seven-hour approval packages prepared for operator review. The [operator runbook](OPERATIONS.md) covers the available workflows.
 
 ## What happens after investigation ends?
 
@@ -37,4 +37,6 @@ Preserve the existing `unattendedInterval` and historical reports. A scheduled w
 
 ## Acceptance before use
 
-Verify that disabled monitoring leaves existing behavior intact, out-of-scope reads are refused, a moved branch cannot expand execution authority, and a restart preserves pending checks. Demonstrate changed, unchanged and unavailable results, bounded retries, suspension detection and deadline finalization. A future live run should link its sanitized timeline to the exact engine and target revisions.
+`tests/night-watch.test.ts` already demonstrates, against stubbed reads: disabled monitoring leaves existing behavior intact; out-of-scope and missing-stop-reason configurations are refused before any network call; a restart restores the cursor from its last durable checkpoint rather than replaying a completed check, and an orphaned intent from a crash is recorded exactly once; bounded consecutive read failures stop the watch; and a resource ceiling or unresolved operation stops it before any network call. The `night-watch` mutation suite confirms the restart and orphan-intent fixes are load-bearing, not incidental.
+
+What remains, and is not claimed here: a moved branch expanding execution authority has no code path to do so (Night Watch never checks out or executes anything), but this has not been exercised against a real moving upstream branch. No live run has produced a changed/unchanged/unavailable result against the real GitHub or Sonar APIs, and no live run's sanitized timeline has been linked to the exact engine and target revisions yet. See the bounded acceptance proposal for the specific live tests that would establish this.
