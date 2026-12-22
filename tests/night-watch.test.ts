@@ -53,6 +53,7 @@ function setupMission(t: { after(fn: () => void): void }, overrides: Partial<Mis
   const configSha256 = createHash('sha256').update(JSON.stringify(config)).digest('hex');
   const pins: MissionPins = { id: missionId, configSha256, baselineSha: config.baselineSha, deadlineUtc: config.deadlineUtc };
   store.createMission(pins);
+  store.appendEvent(missionId, store.getMission(missionId)!.seq, 'test.baselined', '{}', { state: 'BASELINED', checkpoint: null });
   return { dir, store, missionId, config };
 }
 
