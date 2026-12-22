@@ -522,6 +522,16 @@ const SUITES = {
       to: "        if (false as boolean) append(SELECTION, { selectionSeed, strategy: choice.strategy,",
       tests: ['investigation-contract-exploration'] },
   ],
+  'night-watch': [
+    { id: 'cursor-restore-skipped', file: 'src/m4/night-watch.ts',
+      from: "(best, c) => (!best || c.seq > best.seq) ? c : best, null);",
+      to: "(best, c) => best, null);",
+      tests: ['night-watch'] },
+    { id: 'orphan-intent-not-detected', file: 'src/m4/night-watch.ts',
+      from: "  if (lastIntentEvent && lastIntentEvent.seq > lastSettledSeq) {",
+      to: "  if (lastIntentEvent && lastIntentEvent.seq > Infinity) {",
+      tests: ['night-watch'] },
+  ],
 };
 
 const suite = process.argv[2] ?? 'contract-validator';
