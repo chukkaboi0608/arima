@@ -9,6 +9,7 @@ import { baselinePins, scannerBaselineSha, upstreamBaselineSha } from '../src/co
 import type { MissionConfig } from '../src/contracts/mission.js';
 import { LedgerStore, type MissionPins } from '../src/ledger/store.js';
 import { hasNightWatchStarted, runNightWatch } from '../src/m4/night-watch.js';
+import { MIN_QUALIFYING_UNATTENDED_MS, summarizeUnattendedInterval, type HeartbeatRecord, type UsefulActivityRecord } from '../src/m4/overnight-readiness.js';
 import { DEFAULT_RESOURCE_LIMITS, FINALIZATION_RESERVE_MS, type ResourceSnapshot } from '../src/m4/scheduler.js';
 
 const START_MS = Date.parse('2026-12-21T00:00:00.000Z');
@@ -80,6 +81,87 @@ function makeOmegaClock(startMs: number) {
   let utc = startMs, mono = 0;
   return { nowMs: () => { const v = utc; utc += 10; return v; }, monotonicMs: () => { const v = mono; mono += 10; return v; } };
 }
+
+test('clean wait and poll cycles emit heartbeats with the fake clock timestamps', async t => {
+  const deadlineUtc = new Date(START_MS + 60 * 60_000).toISOString();
+  const { store, missionId, config } = setupMission(t, { nightWatch: { upstreamBranch: 'master', intervalMinutes: 15 }, deadlineUtc });
+  const result = await runNightWatch({ store, missionId, config, resources: () => HEALTHY_RESOURCES,
+    priorObligations: [], investigationStopReason: 'queue-empty', clock: makeClock(START_MS), send: githubSend('master', 'a'.repeat(40)) });
+  assert.equal(result.reason, 'deadline');
+  const events = store.listEventsOfKinds(missionId, ['mission.heartbeat'], 0, 100);
+  const completes = store.listEventsOfKinds(missionId, ['night-watch.complete'], 0, 100);
+  const waits = store.listEventsOfKinds(missionId, ['night-watch.wait'], 0, 100);
+  assert.ok(completes.length >= 2);
+  assert.ok(waits.length >= 1);
+  assert.ok(events.length >= completes.length + waits.length);
+  const payloads = events.map(event => JSON.parse(event.payload!));
+  assert.ok(payloads.every(p => typeof p.utcMs === 'number' && typeof p.monotonicMs === 'number'));
+  assert.deepEqual(payloads.map(p => p.utcMs), [...payloads.map(p => p.utcMs)].sort((a, b) => a - b));
+  assert.ok(payloads.every(p => p.utcMs === p.monotonicMs));
+});
+
+test('a suspected Night Watch gap appends no heartbeat for its wait cycle', async t => {
+  const deadlineUtc = new Date(START_MS + 60 * 60_000).toISOString();
+  const { store, missionId, config } = setupMission(t, { nightWatch: { upstreamBranch: 'master', intervalMinutes: 15 }, deadlineUtc });
+  let utc = START_MS, mono = 0;
+  const clock = { now: () => utc, mono: () => mono, wait: async (ms: number) => { utc += ms; } };
+  const result = await runNightWatch({ store, missionId, config, resources: () => HEALTHY_RESOURCES,
+    priorObligations: [], investigationStopReason: 'queue-empty', clock, send: githubSend('master', 'a'.repeat(40)) });
+  assert.equal(result.reason, 'deadline');
+  const gaps = store.listEventsOfKinds(missionId, ['night-watch.gap'], 0, 10);
+  const waits = store.listEventsOfKinds(missionId, ['night-watch.wait'], 0, 10);
+  const heartbeats = store.listEventsOfKinds(missionId, ['mission.heartbeat'], 0, 10);
+  const completes = store.listEventsOfKinds(missionId, ['night-watch.complete'], 0, 10);
+  assert.ok(gaps.length > 0);
+  assert.equal(waits.length, 0);
+  assert.ok(heartbeats.length > 0);
+  assert.equal(heartbeats.length, completes.length);
+});
+
+function summarizeNightWatchEvents(store: LedgerStore, missionId: string) {
+  const heartbeats: HeartbeatRecord[] = store.listEventsOfKinds(missionId, ['mission.heartbeat'], 0, 1000)
+    .map(event => JSON.parse(event.payload!));
+  const activity: UsefulActivityRecord[] = store.listEventsOfKinds(missionId, ['night-watch.complete'], 0, 1000)
+    .map(event => ({ utcMs: JSON.parse(event.payload!).endedAtMs, kind: 'night-watch.complete' }));
+  return summarizeUnattendedInterval(heartbeats, [], undefined, activity);
+}
+
+test('continuous Night-Watch-only operation qualifies after six hours', async t => {
+  const deadlineUtc = new Date(START_MS + 6.5 * 60 * 60_000).toISOString();
+  const { store, missionId, config } = setupMission(t, { nightWatch: { upstreamBranch: 'master', intervalMinutes: 15 }, deadlineUtc });
+  const result = await runNightWatch({ store, missionId, config, resources: () => HEALTHY_RESOURCES,
+    priorObligations: [], investigationStopReason: 'queue-empty', clock: makeClock(START_MS), send: githubSend('master', 'a'.repeat(40)) });
+  assert.equal(result.reason, 'deadline');
+  assert.equal(store.listEventsOfKinds(missionId, ['night-watch.gap'], 0, 1000).length, 0);
+  const summary = summarizeNightWatchEvents(store, missionId);
+  assert.equal(summary.qualifiesSixHours, true);
+  assert.ok(summary.usefulActivityCount > 0);
+  assert.equal(summary.disqualificationReason, null);
+});
+
+test('a real Night-Watch gap breaks six-hour continuity', async t => {
+  const deadlineUtc = new Date(START_MS + 6.5 * 60 * 60_000).toISOString();
+  const { store, missionId, config } = setupMission(t, { nightWatch: { upstreamBranch: 'master', intervalMinutes: 15 }, deadlineUtc });
+  let utc = START_MS, mono = START_MS, gapInjected = false;
+  const clock = {
+    now: () => utc,
+    mono: () => mono,
+    wait: async (ms: number) => {
+      if (!gapInjected && utc >= START_MS + 3 * 60 * 60_000) {
+        gapInjected = true;
+        utc += ms + 6 * 60_000;
+        mono += ms + 6 * 60_000;
+      } else { utc += ms; mono += ms; }
+    },
+  };
+  const result = await runNightWatch({ store, missionId, config, resources: () => HEALTHY_RESOURCES,
+    priorObligations: [], investigationStopReason: 'queue-empty', clock, send: githubSend('master', 'a'.repeat(40)) });
+  assert.equal(result.reason, 'deadline');
+  assert.equal(store.listEventsOfKinds(missionId, ['night-watch.gap'], 0, 1000).length, 1);
+  const summary = summarizeNightWatchEvents(store, missionId);
+  assert.ok(summary.longestContinuousMs < MIN_QUALIFYING_UNATTENDED_MS);
+  assert.equal(summary.qualifiesSixHours, false);
+});
 
 test('disabled Night Watch (no nightWatch config) stops immediately with invalid-scope and makes no network call', async t => {
   const { store, missionId, config } = setupMission(t);

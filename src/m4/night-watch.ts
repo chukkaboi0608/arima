@@ -104,7 +104,10 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
       now = clock.now(); const activeMs = clock.mono() - monoStart; const utcElapsed = now - fromMs;
       const gap = utcElapsed < 0 || activeMs < 0 || Math.abs(utcElapsed - activeMs) >= 30_000 || utcElapsed > waitMs + 30_000 || activeMs > waitMs + 30_000;
       if (gap) { await append(store, mission, PREFIX + 'gap', { fromMs, toMs: now, reason: 'possible-suspension-or-clock-change' }); obligations.push('night-watch:continuity-gap'); }
-      else await append(store, mission, PREFIX + 'wait', { fromMs, toMs: now, waitingMs: activeMs });
+      else {
+        await append(store, mission, PREFIX + 'wait', { fromMs, toMs: now, waitingMs: activeMs });
+        await append(store, mission, 'mission.heartbeat', { utcMs: now, monotonicMs: clock.mono() });
+      }
       continue;
     }
     if (now - nextDueMs >= intervalMs) { const count = Math.floor((now - nextDueMs) / intervalMs); const firstSlot = slot; slot += count; nextDueMs += count * intervalMs; await append(store, mission, PREFIX + 'missed', { firstSlot, count, slot, nextDueMs, reason: 'overdue' }); obligations.push('night-watch:missed-polls'); }
@@ -121,6 +124,7 @@ export async function runNightWatch(input: { store: LedgerStore; missionId: stri
       if (watch.sonarBranch && sonarApproved) await attempt('sonar', async () => { const snap = await publicSonarRevisionReader(config.sonarProjectKey!, mission!.deadlineUtc, send).snapshot(controller.signal); if (snap.branch !== watch.sonarBranch || snap.revision !== config.baselineSha || typeof snap.analysisId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(snap.analysisId)) throw new Error('invalid-sonar-scope'); const gate = await boundedGet(`https://sonarqube.us/api/qualitygates/project_status?analysisId=${encodeURIComponent(snap.analysisId)}`, send, controller.signal, limit, clock); const status = gate?.projectStatus?.status; if (!['OK', 'WARN', 'ERROR', 'NONE'].includes(status)) throw new Error('invalid-quality-gate'); const old = previous.sonar?.analysisId; return { lane: 'sonar', status: !old ? 'initial' : old === snap.analysisId ? 'unchanged' : 'changed', analysisId: snap.analysisId, ...(old ? { previousAnalysisId: old } : {}), gate: status }; });
     } finally { clearTimeout(timer); input.signal?.removeEventListener('abort', abort); }
     const endedAtMs = clock.now(); await append(store, mission, PREFIX + 'complete', { slot, nextDueMs: dueMs + intervalMs, observations, failures, startedAtMs, endedAtMs, activeMs: Math.max(0, clock.mono() - monoStart) });
+    await append(store, mission, 'mission.heartbeat', { utcMs: endedAtMs, monotonicMs: clock.mono() });
     for (const o of observations) previous[o.lane as Lane] = o;
     if (failures.length && observations.length === 0) { consecutiveFailures++; obligations.push('night-watch:poll-failed'); } else consecutiveFailures = 0;
     if (consecutiveFailures >= 3) return stop('consecutive-read-failures');

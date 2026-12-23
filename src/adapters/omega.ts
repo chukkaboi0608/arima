@@ -417,6 +417,7 @@ const OMEGA_TOOL_JOURNAL = false;
 
 const USEFUL_ACTIVITY_EVENT_KINDS = new Set([
   'mission.task-completed',
+  'night-watch.complete',
   'mission.discovery-adjudicated',
   'operation-result',
   'm2.scout-admitted',
